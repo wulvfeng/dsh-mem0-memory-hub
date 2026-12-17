@@ -66,31 +66,7 @@
 
 ## 安装
 
-> ⚠️ **先读这一节再动手。** 本仓库把「插件源码」和「Python 后端 / 安装脚本 / Skill」放在同一个仓库里，而 DSH 的 `dsh plugin add` 只安装**仓库根上的 npm 包**。因此安装分两步：**① 装插件包** + **② 准备 Python 后端**。
-
-### 1）Python 后端：安装时自动装库（无需手动 pip）
-
-插件包的 `postinstall` 会在安装时自动把 Python 依赖装进 `<安装目录>/pylibs/`（`plugin/setup.cjs`，零依赖脚本）：
-
-- 自动挑解释器：优先 `MEM0_PYTHON` → 自带 `runtime/python/` → PATH 里的 `python`/`python3`（Windows 也试 `py`）；
-- 用 `pip install --target <root>/pylibs -r requirements.txt` 安装 `mem0ai`/`zstandard`/`qdrant-client`/`openai`；
-- **幂等**：`pylibs` 里已有 mem0 就跳过；**失败不阻断安装**（只告警，退出码 0）；
-- 离线或想自管时，设 `MEM0_SKIP_SETUP=1` 跳过；强制重装设 `MEM0_FORCE=1`。
-
-运行时 `pythonPath` 同样会回退到系统 Python，所以**机器上只要装了 Python 3.10+ 即可，不必自带 `runtime/`**。要用自带解释器，放到 `runtime/python/` 即可。LLM/embedder 默认复用 DSH 当前模型（见[配置](#配置)）。
-
-> **pnpm 安装脚本授权**：pnpm 10+ 默认不运行第三方包的安装脚本。若 postinstall 没跑（日志里没有 `[dsh-mem0 setup]`），在你的 profile 目录 `pnpm-workspace.yaml` 里放行后重装：
-> ```yaml
-> allowBuilds:
->   dsh-mem0: true
-> ```
-> DSH 首次安装失败时也会提示具体包名，照提示填入即可。
-
-### 2）安装插件包
-
-`dsh plugin --profile <name> add <source>` 本质是把 `<source>` 原样转发给 pnpm，并且**只安装仓库根上的 npm 包**。本仓库的**仓库根就已经是一个完整的 DSH 包**（根 `package.json` 声明 `main=plugin/index.js`、`dsh.bundle.patch`、`dsh.client`、`engines.dsh`，`files` 含 `plugin/` + `server/` + 依赖清单），因此一行命令即可装齐插件和后端。
-
-**方式 A — 从 GitHub 一行安装（推荐）**
+**一行命令，装完重启 DSH 即用**——插件、后端、Python 依赖全自动，无需手动 pip、无需拆仓库、无需改任何配置文件。
 
 ```bash
 # 桌面版 profile
@@ -103,26 +79,36 @@ dsh plugin --profile web add github:wulvfeng/dsh-mem0-memory-hub
 dsh plugin --profile desktop add github:wulvfeng/dsh-mem0-memory-hub#<40位commit SHA>
 ```
 
-安装时 `postinstall` 会自动装好 Python 依赖（见上一步）。包里同时含 `plugin/`（宿主插件 + 面板）和 `server/`（Python 后端），无需再拆仓库或指定子路径。
+然后**重启 DSH**。就这两步。
 
-**方式 B — 本地目录安装（开发 / 自用）**
+仓库根就是一个完整的 DSH 包（根 `package.json` 声明 `main=plugin/index.js`、`dsh.bundle.patch`、`dsh.client`、`engines.dsh`，`files` 含 `plugin/` + `server/` + 依赖清单），一行命令装齐插件（宿主 + 面板）与 Python 后端。
+
+### Python 依赖怎么自动就绪
+
+机器上装了 **Python 3.10+** 即可（不必自带 `runtime/`）。依赖 `mem0ai`/`zstandard`/`qdrant-client`/`openai` 会自动装进 `<安装目录>/pylibs/`，双保险：
+
+1. **安装时**：若 pnpm 允许运行安装脚本，`postinstall` 立即装好；
+2. **首次加载时**：若安装脚本被 pnpm 跳过（见下），插件 `apply()` 会在启动后端前自动补装一次。
+
+两条路径用的是同一套逻辑（`plugin/setup.cjs`），**幂等**：`pylibs` 里已有 mem0 就直接跳过（0ms），失败只告警、不阻断插件加载。解释器选择顺序：`MEM0_PYTHON` → 自带 `runtime/python/` → PATH 里的 `python`/`python3`（Windows 也试 `py`）。离线或想自管可设 `MEM0_SKIP_SETUP=1`，强制重装设 `MEM0_FORCE=1`。
+
+> **关于 pnpm 的 `allowBuilds`（可选加速，非必需）**：pnpm 10+ 默认不运行第三方包的安装脚本。这**不影响使用**——依赖会在首次加载时自动补装。若你希望安装阶段就装好（首次启动零等待），可在 profile 的 `pnpm-workspace.yaml` 放行，然后重装：
+> ```yaml
+> allowBuilds:
+>   dsh-mem0: true
+> ```
+
+### 其他安装方式
 
 ```bash
-# 指向仓库根（根 package.json 即包清单）
+# 本地源码开发：link 仓库根，改源码后重启 DSH 即生效
 dsh plugin --profile desktop add link:/absolute/path/to/dsh-mem0-memory-hub
-```
 
-用 `link:` 指向仓库根，改源码后重启 DSH 即生效。本机也可用 `install-to-dsh.ps1` 写入 profile 的 patch 片段（见下）。
-
-> 说明：`plugin/package.json` 保留给「只 link 插件半部」的旧开发方式；公开分发与一行安装以**根 `package.json`** 为准。修改插件元数据（版本 / 依赖 / dsh 声明）时两处保持同步。
-
-**方式 C — 发布到 npm 后安装**
-
-```bash
+# 发布到 npm 后
 dsh plugin --profile desktop add dsh-mem0
 ```
 
-前提是已把本仓库作为 npm 包发布（根 `package.json` 已声明 `dsh.bundle.patch`）。
+> `plugin/package.json` 保留给「只 link 插件半部」的旧开发方式；公开分发与一行安装以**根 `package.json`** 为准。改版本 / 依赖 / dsh 声明时两处保持同步。
 
 **安装后验证**（bundle 型需重启 DSH 才生效）：
 
@@ -130,16 +116,18 @@ dsh plugin --profile desktop add dsh-mem0
 dsh --profile desktop --dump-config | grep -B1 -A2 "dsh-mem0"
 ```
 
-### 3）写入 profile patch 片段
+### 可选：profile patch 片段与 hook（多数用户跳过）
 
-记忆工具由插件注册，所以需要一个空的 `mcp-manager.servers` 避免旧的 MCP 条目干扰；自动提炼还需要挂一个 Stop hook。这些由安装脚本追加到 profile 的 `cordis.patch.yml`：
+以下是**可选增强**，不装也能正常使用记忆工具与面板：
+
+- **空 `mcp-manager.servers`**：仅当你从旧版 MCP 方案升级、profile 里残留旧 mem0 MCP 条目时，才需要清空它避免干扰。用 `install-to-dsh.ps1 -SkipHook` 写入。
+- **autosave Stop hook**：实验性的 Claude Code hook 桥接；内置 sweeper 已覆盖自动提炼，一般无需启用。要用时按 `patch-hook.yml` 里的注释填好路径再写入。
 
 ```powershell
 # 普通 PowerShell 窗口运行（DSH 工具沙箱通常不能写 ~/.dsh）
+# 仅当你确实需要上面两项时执行；脚本会先备份再追加，靠 # mem0 标记去重
 powershell -ExecutionPolicy Bypass -File .\install-to-dsh.ps1 -ProfilePath "$env:USERPROFILE\.dsh\profiles\desktop\cordis.patch.yml"
 ```
-
-脚本会先备份再追加（幂等，靠 `# mem0` 标记去重），对应 `patch-block.yml` 与 `patch-hook.yml` 两个片段。若你不需要 hook，可加 `-SkipHook`；不需要空 MCP 块则加 `-SkipMcp`。
 
 ---
 
@@ -303,7 +291,7 @@ dsh-mem0-memory-hub/
 │   ├── package.json              # 旧开发方式用：只 link 插件半部（与根清单保持同步）
 │   ├── index.js                  # 宿主插件：工具注册、人设注入、/mem0/api、活跃会话
 │   ├── client.cjs                # 侧边栏「记忆」面板（React bundle）
-│   ├── setup.cjs                 # postinstall：安装时自动装 pylibs 依赖
+│   ├── setup.cjs                 # 自动装 pylibs：postinstall + apply 兜底（双入口）
 │   ├── requirements.txt          # Python 依赖清单（随包分发）
 │   ├── cordis.patch.yml          # 自动把插件插入 profile
 │   ├── locale/                   # 插件展示元数据（zh / en）
@@ -326,7 +314,7 @@ dsh-mem0-memory-hub/
 └── README.md
 ```
 
-> 仓库根 `package.json` 的 `files` 白名单只把 `plugin/` + `server/` + `skill/` + 依赖清单 + 文档打进 npm 包；`data/`（运行期数据）、`pylibs/`（postinstall 装出）、`runtime/`（可选自带 Python）都不进包。根 `requirements.txt` 与 `plugin/requirements.txt` 内容一致——前者留档，后者供包内 postinstall 读取。
+> 仓库根 `package.json` 的 `files` 白名单只把 `plugin/` + `server/` + `skill/` + 依赖清单 + 文档打进 npm 包；`data/`（运行期数据）、`pylibs/`（自动装出）、`runtime/`（可选自带 Python）都不进包。根 `requirements.txt` 与 `plugin/requirements.txt` 内容一致——前者留档，后者供包内自动安装读取。
 
 ---
 
@@ -346,7 +334,7 @@ dsh-mem0-memory-hub/
 
 - [x] 移除 `mem0_config.json` 里的内网网关与密钥；LLM/embedder 默认复用 DSH 当前模型（见 `server/dsh_llm.py`）。
 - [x] 清除全部开发者硬编码路径与用户名；`root` 由插件自身位置推导，`userId` 走 DSH 匿名 id，`patch-hook.yml` 改为占位示例。
-- [x] Python 依赖改为安装时自动装库：`postinstall` → `setup.cjs` → `pip install --target pylibs`，无需手动 pip / 自带 `runtime/`。
+- [x] Python 依赖全自动：`postinstall` + `apply()` 兜底双入口 → `setup.cjs` → `pip install --target pylibs`；未授权 allowBuilds 也能首次加载自动装，无需手动 pip / 自带 `runtime/`。
 - [x] 仓库根补齐权威 `package.json`（`files` 含 `plugin/`+`server/`），支持 `dsh plugin add github:…` 一行装齐插件与后端。
 - [x] 补充 `LICENSE`（MIT）。
 
@@ -354,7 +342,7 @@ dsh-mem0-memory-hub/
 
 - [x] 根 `package.json` 的 `repository.url` 与安装命令已填入 `wulvfeng`。
 - [ ] 确认 `plugin/node_modules` 是否随包分发（当前为扁平化真实目录，解压即用；也可用 `pnpm install --prod` 重建）。
-- [ ] 在 README/发布页提醒用户在 profile 的 `pnpm-workspace.yaml` 里加 `allowBuilds: { dsh-mem0: true }`，否则 pnpm 10+ 不跑 postinstall。
+- [ ] （可选加速）发布页可提示：在 profile 的 `pnpm-workspace.yaml` 加 `allowBuilds: { dsh-mem0: true }` 可让依赖在安装阶段就装好、首次启动零等待；不加也会在首次加载时自动补装。
 - [ ] 用干净环境按上面的安装步骤实测一遍，尤其确认后端能被定位、工具可用。
 
 ---

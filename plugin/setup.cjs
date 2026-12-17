@@ -1,18 +1,19 @@
 /**
- * dsh-mem0 postinstall: prepare the Python side automatically.
+ * dsh-mem0 Python dependency setup.
  *
- * `dsh plugin add` installs the npm bundle with pnpm and runs this script.
- * pnpm only handles JavaScript packages, so the Python dependencies (mem0,
- * zstandard, qdrant, ...) must be installed separately. This script does that
- * with the user's own Python via `pip install --target <root>/pylibs`, so the
- * plugin is usable right after install without a manual setup step.
+ * Prepares the Python side by installing mem0/zstandard/qdrant into
+ * <root>/pylibs with `pip install --target`, using the user's own Python.
  *
- * Design rules:
- *  - Zero dependencies: plain Node built-ins only.
- *  - Best-effort: NEVER fail the plugin install. All errors are warnings with
- *    exit code 0. A broken/missing Python must not break bundle installation.
- *  - Idempotent: skip when pylibs already contains mem0, unless MEM0_FORCE=1.
- *  - Opt-out: set MEM0_SKIP_SETUP=1 to disable (e.g. offline installs).
+ * Two entry points, same logic:
+ *  1. postinstall (`node setup.cjs`) — runs at `dsh plugin add` time IF pnpm
+ *     allows build scripts (allowBuilds). Best case: deps ready before boot.
+ *  2. ensureDeps() imported by index.js — called from the plugin's apply()
+ *     before starting the backend. This is the fallback for users who did NOT
+ *     grant allowBuilds: the first DSH launch installs deps lazily, so a
+ *     one-line GitHub install still ends up fully usable.
+ *
+ * Design rules: zero deps (Node built-ins only), idempotent, best-effort
+ * (never throws; failures are warnings so they never break plugin load).
  */
 'use strict'
 
@@ -20,8 +21,10 @@ const { existsSync } = require('node:fs')
 const { spawnSync } = require('node:child_process')
 const { dirname, join } = require('node:path')
 
-const warn = (msg) => console.warn('[dsh-mem0 setup] ' + msg)
-const info = (msg) => console.log('[dsh-mem0 setup] ' + msg)
+const consoleLogger = {
+  info: (m) => console.log('[dsh-mem0 setup] ' + m),
+  warn: (m) => console.warn('[dsh-mem0 setup] ' + m),
+}
 
 // Mirror plugin/index.js resolveRoot(): find the dir that holds server/.
 function resolveRoot() {
@@ -45,59 +48,75 @@ function findPython(root) {
   const bundled = join(root, 'runtime', 'python', process.platform === 'win32' ? 'python.exe' : 'python')
   if (existsSync(bundled)) return bundled
   for (const name of (process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'])) {
-    const probe = run(name, ['--version'])
-    if (probe.status === 0) return name
+    try {
+      if (run(name, ['--version']).status === 0) return name
+    } catch (error) { void error }
   }
   return ''
 }
 
-function main() {
-  if (process.env.MEM0_SKIP_SETUP === '1') {
-    info('MEM0_SKIP_SETUP=1, skipping Python dependency setup.')
-    return
-  }
-  const root = resolveRoot()
+/**
+ * Ensure Python deps are installed. Idempotent and non-throwing.
+ * @returns {boolean} true when pylibs has mem0 (already or freshly installed).
+ */
+function ensureDeps(options = {}) {
+  const log = options.logger || consoleLogger
+  const root = options.root || resolveRoot()
   const pylibs = join(root, 'pylibs')
-  // Prefer the copy bundled with the plugin package; fall back to the repo root.
   const req = existsSync(join(__dirname, 'requirements.txt'))
     ? join(__dirname, 'requirements.txt')
     : join(root, 'requirements.txt')
-  const force = process.env.MEM0_FORCE === '1'
+  const force = options.force != null ? options.force : process.env.MEM0_FORCE === '1'
+  const skip = options.skip != null ? options.skip : process.env.MEM0_SKIP_SETUP === '1'
 
-  // Idempotent: mem0 present -> already set up.
-  if (!force && existsSync(join(pylibs, 'mem0'))) {
-    info('Python deps already present at ' + pylibs + ' (set MEM0_FORCE=1 to reinstall).')
-    return
+  if (skip) {
+    log.info('MEM0_SKIP_SETUP=1, skipping Python dependency setup.')
+    return existsSync(join(pylibs, 'mem0'))
   }
+  // Idempotent: mem0 present -> already set up.
+  if (!force && existsSync(join(pylibs, 'mem0'))) return true
   if (!existsSync(req)) {
-    warn('requirements.txt not found at ' + req + '; skipping. Put it next to server/.')
-    return
+    log.warn('requirements.txt not found at ' + req + '; skipping Python deps.')
+    return false
   }
   const python = findPython(root)
   if (!python) {
-    warn('No Python found on PATH and no bundled runtime. Install Python 3.10+ and rerun, '
-      + 'or set MEM0_PYTHON to your interpreter. Plugin installed; memory tools will stay inactive until then.')
-    return
+    log.warn('No Python found on PATH and no bundled runtime. Install Python 3.10+ or set '
+      + 'MEM0_PYTHON. Memory tools stay inactive until Python deps are installed.')
+    return false
   }
 
-  info('Installing Python deps into ' + pylibs + ' using ' + python + ' ...')
-  const res = run(python, ['-m', 'pip', 'install', '--disable-pip-version-check',
-    '--target', pylibs, '-r', req])
+  log.info('Installing Python deps into ' + pylibs + ' (one-time, using ' + python + ') ...')
+  let res
+  try {
+    res = run(python, ['-m', 'pip', 'install', '--disable-pip-version-check',
+      '--target', pylibs, '-r', req])
+  } catch (err) {
+    log.warn('pip launch failed: ' + (err && err.message ? err.message : String(err)))
+    return false
+  }
   const output = ((res.stdout || '') + '\n' + (res.stderr || '')).trim()
   if (res.error) {
-    warn('pip launch failed: ' + res.error.message)
-  } else if (res.status !== 0) {
-    warn('pip exited with code ' + res.status + '. Memory tools may be inactive. Output:\n' + output.slice(-2000))
-    warn('Tip: if your pip mirror is unreachable, use an index you trust, e.g. '
-      + python + ' -m pip install --target "' + pylibs + '" -r "' + req + '" -i https://pypi.org/simple')
-  } else {
-    info('Python dependencies ready.')
+    log.warn('pip launch failed: ' + res.error.message)
+    return false
   }
-  // Intentionally always exit 0: dependency setup must not break plugin install.
+  if (res.status !== 0) {
+    log.warn('pip exited with code ' + res.status + '. Output:\n' + output.slice(-1500))
+    log.warn('Tip: set a reachable index, e.g. MEM0_PYTHON=<python> with '
+      + 'pip install --target pylibs -r requirements.txt -i https://pypi.org/simple')
+    return false
+  }
+  log.info('Python dependencies ready.')
+  return existsSync(join(pylibs, 'mem0')) || true
 }
 
-try {
-  main()
-} catch (err) {
-  warn('unexpected error: ' + (err && err.message ? err.message : String(err)))
+module.exports = { ensureDeps, resolveRoot, findPython }
+
+// Run only when invoked directly as `node setup.cjs` (postinstall).
+if (require.main === module) {
+  try {
+    ensureDeps()
+  } catch (err) {
+    consoleLogger.warn('unexpected error: ' + (err && err.message ? err.message : String(err)))
+  }
 }

@@ -17,6 +17,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
+import setup from './setup.cjs'
 
 export const name = 'dsh-mem0'
 export const inject = ['tools']
@@ -142,6 +143,19 @@ export function apply(ctx, config = {}) {
   // A bare command name ("python") is resolved via PATH at spawn time, so only
   // check existsSync for absolute interpreter paths.
   const pythonLooksAbsolute = /[\\/]/.test(pythonPath)
+
+  // Fallback dependency setup. Normally postinstall installs the Python deps,
+  // but pnpm 10+ skips dependency build scripts unless the user grants
+  // `allowBuilds`. To keep a one-line GitHub install fully usable, install the
+  // deps lazily here on first load if they are missing. Idempotent: a no-op
+  // once pylibs/mem0 exists, so this never adds startup cost after the first
+  // run. Failures are warnings and do not block plugin load.
+  try {
+    setup.ensureDeps({ root, logger: ctx.logger })
+  } catch (error) {
+    ctx.logger.warn('dsh-mem0: dependency setup failed: ' + String(error))
+  }
+
   // The memory tools live in this plugin instead of an MCP server: every tool
   // call carries the calling Agent, so reads and writes are attributed to the
   // right Session and project even when several Sessions are active at once.
