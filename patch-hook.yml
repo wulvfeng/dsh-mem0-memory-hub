@@ -1,0 +1,15 @@
+# mem0 autosave (OPTIONAL): run the Stop-hook bridge against your hooks.json.
+#
+# This is an example patch block. Replace the two paths below with your own
+# before appending it to your profile's cordis.patch.yml (install-to-dsh.ps1
+# appends it verbatim). If you do not use the Claude Code hook bridge, skip this
+# block with -SkipHook: the in-process sweeper already distills finished turns.
+#
+#   configPath - absolute path to your .claude/hooks.json
+#   projectDir - the workspace the hook belongs to
+- id: hooks-claude-code
+  name: '@deepseek-ai/dsh-hooks-claude-code'
+  config:
+    configPath: '<ABSOLUTE_PATH_TO>/.claude/hooks.json'
+    projectDir: '<ABSOLUTE_PATH_TO_YOUR_WORKSPACE>'
+    defaultTimeoutMs: 60000

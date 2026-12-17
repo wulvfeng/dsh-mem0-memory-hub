@@ -1,0 +1,24 @@
+# Python runtime / generated dependencies (recreated by postinstall or self-supplied)
+pylibs/
+runtime/
+
+# Runtime data (qdrant, history.db, snapshots, logs) — never commit personal memories
+data/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# WorkBuddy internal notes (agent memory, session logs) — not part of the project
+.workbuddy/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# NOTE: plugin/node_modules/ is intentionally NOT ignored — it is shipped with
+# the package (bundled schemastery) so installs work without a network fetch.

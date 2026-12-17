@@ -1,0 +1,7 @@
+# mem0 long-term memory: the plugin registers memory_search / memory_list /
+# memory_add / memory_delete as host tools, so no MCP server is needed.
+# This block keeps mcp-manager from registering an old mem0 stdio server;
+# the plugin starts its own loopback service instead.
+- id: mcp-manager
+  config:
+    servers: {}

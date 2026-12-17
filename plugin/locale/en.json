@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "mem0 long-term memory",
+    "description": "Adds a Memory panel to the sidebar with three-tier long-term memory (session, project, global) and per-session assistant personas. All memories groups entries by project and session, and the configure button on any session sets its persona, instructions, and private memories. The assistants view lists only sessions that have a persona. Finished turns are distilled into memories in the background. Limitation: the vector store is local Qdrant, so only one process writes at a time; restart DeepSeek Harness after host or panel changes.",
+    "detail": "docs/DETAIL.md"
+  }
+}

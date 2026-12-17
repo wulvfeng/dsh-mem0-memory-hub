@@ -1,0 +1,7 @@
+# Python dependencies for the dsh-mem0 backend.
+# Installed into <root>/pylibs by plugin/setup.cjs (postinstall).
+# Pin mem0 to the version this integration was developed against.
+mem0ai==2.2.1
+zstandard
+qdrant-client
+openai
