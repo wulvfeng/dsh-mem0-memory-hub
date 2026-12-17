@@ -22,3 +22,14 @@ Thumbs.db
 
 # NOTE: plugin/node_modules/ is intentionally NOT ignored — it is shipped with
 # the package (bundled schemastery) so installs work without a network fetch.
+
+# Local dev leftovers (never part of the package)
+.pipcache/
+.tmp*/
+_backup*/
+*.tgz
+plugin/node_modules.bak/
+client.cjs
+
+# pnpm virtual store of the dev checkout
+plugin/node_modules/.pnpm/

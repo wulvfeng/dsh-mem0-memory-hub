@@ -140,6 +140,16 @@ def credential(name: str) -> str:
             text = fh.read()
     except OSError:
         return ""
+    # DSH writes refs either as an inline flow map (`refs: { NAME: value }`)
+    # or as an indented block; accept both forms.
+    inline = re.search(r"refs\s*:\s*\{([^}]*)\}", text, re.S)
+    if inline:
+        for part in inline.group(1).split(","):
+            if ":" not in part:
+                continue
+            key, value = part.split(":", 1)
+            if key.strip() == name:
+                return value.strip().strip("\"'")
     # Match the "refs:" block entry: two-space indent, NAME: value.
     match = re.search(rf"^\s{{2}}{re.escape(name)}\s*:\s*([^\s,}}]+)", text, re.M)
     return match.group(1) if match else ""
