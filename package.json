@@ -19,9 +19,6 @@
     "README.md",
     "LICENSE"
   ],
-  "scripts": {
-    "postinstall": "node plugin/setup.cjs"
-  },
   "engines": {
     "dsh": "^0.3.0-rc.1"
   },
