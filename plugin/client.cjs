@@ -1,4 +1,4 @@
-window.__ModuleLoader__.load({id:"dsh-mem0",factory:(require)=>{var module={exports:{}};var exports=module.exports;
+window.__ModuleLoader__.load({id:"dsh-mem0-memory-hub",factory:(require)=>{var module={exports:{}};var exports=module.exports;
 const React = require('react')
 const h = React.createElement
 const { useState, useEffect, useCallback, useMemo, useRef } = React
