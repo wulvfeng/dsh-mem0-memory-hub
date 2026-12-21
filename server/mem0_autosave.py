@@ -23,6 +23,10 @@ sys.path.insert(0, HERE)
 
 import mem0_mcp_server as mem  # noqa: E402
 
+# Distiller writes may merge/rewrite; `add_auto` puts curated (project/global)
+# memories back if the inference step removed them.
+_add_auto = getattr(mem, "add_auto", mem.add)
+
 STATE_DIR = os.path.join(ROOT, "data", "autosave")
 STATE_PATH = os.path.join(STATE_DIR, "state.json")
 LOG_PATH = os.path.join(STATE_DIR, "autosave.log")
@@ -201,7 +205,7 @@ def run_worker(session: str, cwd: str, limit: int = 3) -> int:
                 messages.append({"role": "user", "content": user})
             if assistant:
                 messages.append({"role": "assistant", "content": assistant})
-            result = mem.add(
+            result = _add_auto(
                 messages,
                 session=session,
                 project=project,
@@ -453,7 +457,7 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                     messages.append({"role": "user", "content": user})
                 if assistant:
                     messages.append({"role": "assistant", "content": assistant})
-                result = mem.add(
+                result = _add_auto(
                     messages,
                     session=session,
                     project=project,
