@@ -1,0 +1,94 @@
+{
+  "format": 1,
+  "title": {
+    "en": "dsh-mem0 Memory Hub",
+    "zh": "dsh-mem0 长期记忆中心"
+  },
+  "description": {
+    "en": "Three-tier long-term memory (session/project/global), layered personas, and a sidebar memory manager for DeepSeek Harness.",
+    "zh": "DeepSeek Harness 长期记忆（会话/项目/全局三层隔离）、分层人设注入与侧边栏记忆管理面板。"
+  },
+  "metadata": {
+    "categories": {
+      "memory": {
+        "title": {
+          "en": "Memory & Persona",
+          "zh": "记忆与人设"
+        }
+      }
+    },
+    "labels": {
+      "localFirst": {
+        "title": {
+          "en": "Local Qdrant",
+          "zh": "本地向量库"
+        }
+      },
+      "autoDistill": {
+        "title": {
+          "en": "Auto Distill",
+          "zh": "自动提炼"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-mem0",
+      "title": {
+        "en": "dsh-mem0 Long-Term Memory",
+        "zh": "dsh-mem0 长期记忆"
+      },
+      "description": {
+        "en": "mem0 long-term memory, per-session persona, and a sidebar memory manager for DeepSeek Harness",
+        "zh": "自动沉淀对话记忆（会话/项目/全局三层严格隔离）、分层人设管理与侧边栏可视化记忆面板。"
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9Im1lbTAgbWVtb3J5Ij4NCiAgPGRlZnM+DQogICAgPGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+DQogICAgICA8c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM0ZjdjZmYiLz4NCiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzdiNWNmZiIvPg0KICAgIDwvbGluZWFyR3JhZGllbnQ+DQogIDwvZGVmcz4NCiAgPHJlY3QgeD0iNCIgeT0iNCIgd2lkdGg9IjU2IiBoZWlnaHQ9IjU2IiByeD0iMTQiIGZpbGw9InVybCgjZykiLz4NCiAgPGcgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS13aWR0aD0iMy4yIiBvcGFjaXR5PSIwLjk1Ij4NCiAgICA8cmVjdCB4PSIxNyIgeT0iMTgiIHdpZHRoPSIzMCIgaGVpZ2h0PSI5IiByeD0iNC41Ii8+DQogICAgPHJlY3QgeD0iMTciIHk9IjI5LjUiIHdpZHRoPSIyMiIgaGVpZ2h0PSI5IiByeD0iNC41IiBvcGFjaXR5PSIwLjgiLz4NCiAgICA8cmVjdCB4PSIxNyIgeT0iNDEiIHdpZHRoPSIxNCIgaGVpZ2h0PSI3IiByeD0iMy41IiBvcGFjaXR5PSIwLjYiLz4NCiAgPC9nPg0KICA8Y2lyY2xlIGN4PSI0NSIgY3k9IjQ0LjUiIHI9IjQuNSIgZmlsbD0iI2ZmZmZmZiIgb3BhY2l0eT0iMC45MiIvPg0KPC9zdmc+DQo=",
+      "author": "wulvfeng",
+      "homepage": "https://github.com/wulvfeng/dsh-mem0-memory-hub",
+      "repository": {
+        "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git"
+      },
+      "metadata": {
+        "category": "memory",
+        "keywords": [
+          "mem0",
+          "memory",
+          "qdrant",
+          "persona",
+          "long-term-memory"
+        ],
+        "labels": [
+          "localFirst",
+          "autoDistill"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.3.1",
+          "publishTimestamp": 1797833724,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
+            "commit": "56106977ebc292b19c5467eb73bdb552a566a383"
+          },
+          "engines": {
+            "dsh": "^0.3.0-rc.1"
+          }
+        },
+        {
+          "version": "0.3.0",
+          "publishTimestamp": 1797825000,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
+            "commit": "5caba20b1f1f2948046138dd7947c3a39f7f0b7b"
+          },
+          "engines": {
+            "dsh": "^0.3.0-rc.1"
+          }
+        }
+      ]
+    }
+  ]
+}
