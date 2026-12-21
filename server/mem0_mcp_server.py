@@ -202,11 +202,18 @@ def _is_embed_route_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     if name in ("PermissionDeniedError", "NotFoundError", "AuthenticationError"):
         return True
-    return any(tok in msg for tok in ("403", "404", "not available", "model name is invalid", "does not exist", "permission"))
+    # A chat-only gateway answers an embeddings call with 501 "not implemented"
+    # (or 400/422 "unsupported"), so the route must be retried elsewhere too.
+    tokens = (
+        "403", "404", "501", "not implemented", "not_implemented",
+        "not available", "model name is invalid", "does not exist",
+        "does not support", "unsupported", "permission",
+    )
+    return any(tok in msg for tok in tokens)
 
 
 def _wrap_embedder(mem) -> None:
-    """Add a TTL vector cache + automatic cross-provider fallback on 403/404."""
+    """Add a TTL vector cache + automatic cross-provider fallback."""
     emb = getattr(mem, "embedding_model", None)
     if emb is None or getattr(emb, "_dsh_wrapped", False):
         return
@@ -218,9 +225,11 @@ def _wrap_embedder(mem) -> None:
         from openai import OpenAI
         model = str(getattr(emb.config, "model", "") or "bge-m3")
         cur_base = str(getattr(emb.config, "openai_base_url", "") or "")
+        attempts: list[str] = []
         for pkey, base_url, api_key in dsh_llm.embedder_candidates(model):
             if base_url == cur_base:
                 continue
+            attempts.append(pkey)
             try:
                 probe = OpenAI(api_key=api_key, base_url=base_url)
                 kwargs = {"input": ["ok"], "model": model, "encoding_format": "float"}
@@ -234,6 +243,7 @@ def _wrap_embedder(mem) -> None:
                 return True
             except Exception:
                 continue
+        emb._dsh_last_attempts = attempts
         return False
 
     def cached_embed(text, memory_action=None):
@@ -248,8 +258,13 @@ def _wrap_embedder(mem) -> None:
         try:
             vec = orig_embed(text, memory_action)
         except Exception as exc:
-            if not _is_embed_route_error(exc) or not _try_fallback(exc):
+            if not _is_embed_route_error(exc):
                 raise
+            if not _try_fallback(exc):
+                tried = getattr(emb, "_dsh_last_attempts", [])
+                hint = (" tried: " + ", ".join(tried)) if tried else \
+                    " no alternative provider is configured; set MEM0_EMBED_BASE_URL and MEM0_EMBED_API_KEY to an embeddings-capable endpoint"
+                raise RuntimeError("embeddings endpoint unusable (" + type(exc).__name__ + "): " + str(exc) + " |" + hint) from exc
             base = str(getattr(emb.config, "openai_base_url", "") or "")
             key = (model, base, norm)
             vec = emb.client.embeddings.create(
@@ -268,8 +283,13 @@ def _wrap_embedder(mem) -> None:
         try:
             return orig_batch(texts, memory_action)
         except Exception as exc:
-            if not _is_embed_route_error(exc) or not _try_fallback(exc):
+            if not _is_embed_route_error(exc):
                 raise
+            if not _try_fallback(exc):
+                tried = getattr(emb, "_dsh_last_attempts", [])
+                hint = (" tried: " + ", ".join(tried)) if tried else \
+                    " no alternative provider is configured; set MEM0_EMBED_BASE_URL and MEM0_EMBED_API_KEY to an embeddings-capable endpoint"
+                raise RuntimeError("embeddings endpoint unusable (" + type(exc).__name__ + "): " + str(exc) + " |" + hint) from exc
             clean = [str(t).replace("\n", " ") for t in texts]
             kwargs = {"input": clean, "model": emb.config.model, "encoding_format": "float"}
             if getattr(emb, "_pass_dimensions_to_api", False):
