@@ -502,7 +502,78 @@ def _merge(results, limit: int):
     return merged[:limit]
 
 
-def add(text, user_id: str = "", metadata: dict | None = None, session: str = "", project: str = "", scope: str = "", about: str = "") -> str:
+def _text_hash(text: str) -> str:
+    import hashlib
+    return hashlib.md5(str(text).encode("utf-8")).hexdigest()
+
+
+def _find_existing(mem, user_id: str, text: str):
+    """Return the memory already storing exactly this text, if any."""
+    try:
+        res = mem.get_all(filters={"user_id": user_id, "hash": _text_hash(text)}, top_k=5)
+    except Exception:
+        return None
+    for row in (res or {}).get("results") or []:
+        if str(row.get("memory") or "") == str(text):
+            return row
+    return None
+
+
+_VOLATILE_META = {
+    "data", "hash", "created_at", "updated_at", "text_lemmatized",
+    "user_id", "agent_id", "actor_id", "role", "attributed_to",
+    "expiration_date", "linked_memory_ids",
+}
+
+
+def _protected_snapshot(mem, user_id: str) -> dict:
+    """Ids of curated (project/global) memories, captured before an inference write."""
+    snapshot = {}
+    for scope_name in ("project", "global"):
+        try:
+            res = mem.get_all(filters={"user_id": user_id, "scope": scope_name}, top_k=1000)
+        except Exception:
+            continue
+        for row in (res or {}).get("results") or []:
+            snapshot[str(row.get("id"))] = {
+                "memory": str(row.get("memory") or ""),
+                "metadata": {k: v for k, v in (row.get("metadata") or {}).items() if k not in _VOLATILE_META},
+            }
+    return snapshot
+
+
+def _restore_protected(mem, user_id: str, before: dict) -> int:
+    """Re-create curated memories an inference write removed, verbatim (no inference)."""
+    if not before:
+        return 0
+    alive = set()
+    for scope_name in ("project", "global"):
+        try:
+            res = mem.get_all(filters={"user_id": user_id, "scope": scope_name}, top_k=1000)
+        except Exception:
+            continue
+        for row in (res or {}).get("results") or []:
+            alive.add(str(row.get("id")))
+    restored = 0
+    for memory_id, entry in before.items():
+        if memory_id in alive or not entry.get("memory"):
+            continue
+        meta = dict(entry.get("metadata") or {})
+        try:
+            mem.add(
+                entry["memory"],
+                user_id=user_id,
+                run_id=str(meta.get("session_id") or "") or None,
+                metadata=meta,
+                infer=False,
+            )
+            restored += 1
+        except Exception:
+            pass
+    return restored
+
+
+def add(text, user_id: str = "", metadata: dict | None = None, session: str = "", project: str = "", scope: str = "", about: str = "", auto: bool = False) -> str:
     try:
         sid = current_session(session)
         proj = current_project(project)
@@ -524,16 +595,47 @@ def add(text, user_id: str = "", metadata: dict | None = None, session: str = ""
         meta["scope"] = scope
         meta["about"] = about if about in ("user", "agent") else "user"
         with memory_session() as mem:
+            # Only the background distiller is allowed to rewrite or replace
+            # existing memories. Everything a person writes is stored verbatim,
+            # so promotion and hand-written facts can never be deleted by it.
+            infer = auto and meta.get("about") != "agent"
+            if not infer and isinstance(text, str):
+                existing = _find_existing(mem, user_id or DEFAULT_USER, text)
+                if existing is not None:
+                    return _json({"ok": True, "deduplicated": True, "session_id": sid or None,
+                                  "project": proj or None, "scope": scope,
+                                  "result": {"results": [existing]}})
             res = mem.add(
                 text,
                 user_id=user_id or DEFAULT_USER,
                 run_id=sid or None,
                 metadata=meta,
-                # Agent notes are authored text: store verbatim instead of letting the
-                # extractor rewrite them as "the user wants...".
-                infer=meta.get("about") != "agent",
+                infer=infer,
             )
         return _json({"ok": True, "session_id": sid or None, "project": proj or None, "scope": scope, "result": res})
+    except Exception as exc:
+        return _error(exc)
+
+
+def add_auto(text, user_id: str = "", metadata: dict | None = None, session: str = "", project: str = "", scope: str = "", about: str = "") -> str:
+    """Distiller write: may merge/rewrite, but curated memories are put back."""
+    try:
+        uid = user_id or DEFAULT_USER
+        before = {}
+        with memory_session() as mem:
+            before = _protected_snapshot(mem, uid)
+        result = add(text, user_id, metadata, session, project, scope, about, auto=True)
+        if before:
+            with memory_session() as mem:
+                restored = _restore_protected(mem, uid, before)
+            if restored:
+                try:
+                    doc = _json.loads(result)
+                    doc["restored"] = restored
+                    result = _json(doc)
+                except ValueError:
+                    pass
+        return result
     except Exception as exc:
         return _error(exc)
 
