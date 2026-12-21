@@ -66,6 +66,14 @@
 
 ## 安装
 
+### 方式一：通过 DSH「发现（Discover）」安装（支持界面内一键升级，推荐）
+
+1. 在 DSH 左侧「插件」页启用实验性「插件市场（Discover）」后，进入「发现」页签；
+2. 添加插件市场源地址：`https://github.com/wulvfeng/dsh-mem0-memory-hub`（仓库根目录自带符合 DSH format-1 规范的 `index.json`）；
+3. 点击安装即可。以后仓库发布新版本并更新 `index.json` 后，DSH 界面里会直接显示 **「更新」** 按钮，可一键升级。
+
+### 方式二：命令行一行安装
+
 **一行命令，装完重启 DSH 即用**——插件、后端、Python 依赖全自动，无需手动 pip、无需拆仓库、无需改任何配置文件。
 
 ```bash
@@ -110,10 +118,20 @@ node plugin/setup.cjs
 dsh plugin --profile desktop add link:/absolute/path/to/dsh-mem0-memory-hub
 
 # 发布到 npm 后
-dsh plugin --profile desktop add dsh-mem0
+dsh plugin --profile desktop add @wulvfeng/dsh-mem0   # 注：npm 上 `dsh-mem0` 已被他人注册，发布 npm 需改名同步包名
 ```
 
 > `plugin/package.json` 保留给「只 link 插件半部」的旧开发方式；公开分发与一行安装以**根 `package.json`** 为准。改版本 / 依赖 / dsh 声明时两处保持同步。
+
+### 发版与同步（维护者用）
+
+每次改完代码后执行下面命令，会自动递增版本号、提交代码、更新 `index.json` 里的精确 commit SHA 并推送：
+
+```powershell
+node scripts/release.mjs patch --push
+```
+
+如果要同时发布到 npm（推荐用 `@wulvfeng/dsh-mem0` 或 `dsh-mem0-memory-hub`，避开已被占用的 `dsh-mem0`）：将 `package.json`、`plugin/package.json` 和 `plugin/cordis.patch.yml` 的包名改一致并更新 `index.json` 后执行 `npm login && npm publish`（`publishConfig.access = public` 已预置）。
 
 **安装后验证**（bundle 型需重启 DSH 才生效）：
 
