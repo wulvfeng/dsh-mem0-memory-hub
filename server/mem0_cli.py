@@ -13,6 +13,32 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mem0_mcp_server as mem  # noqa: E402
 
 FETCH_LIMIT = 2000
+_DIR_SIZE_CACHE = {"at": 0.0, "mb": 0.0}
+_PANEL_MEM_CACHE = {"at": 0.0, "user": "", "payload": None}
+
+
+def _invalidate_panel_cache() -> None:
+    _PANEL_MEM_CACHE["at"] = 0.0
+    _PANEL_MEM_CACHE["payload"] = None
+
+
+def _release_server_lock() -> None:
+    """Ask any running loopback service to yield the Qdrant file lock."""
+    try:
+        import urllib.request
+        port_file = os.path.join(mem.ROOT, "data", "http-port.txt")
+        with open(port_file, "r", encoding="utf-8") as fh:
+            port = int(fh.read().strip())
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/admin/release",
+            data=b"{}",
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            resp.read()
+    except Exception:
+        pass
 
 
 def _fetch(user_id: str, attempts: int | None = None):
@@ -66,6 +92,16 @@ def _dir_size(path: str) -> int:
     return total
 
 
+def _cached_store_mb() -> float:
+    now = time.monotonic()
+    if now - _DIR_SIZE_CACHE["at"] < 30.0 and _DIR_SIZE_CACHE["at"] > 0:
+        return _DIR_SIZE_CACHE["mb"]
+    mb = round(_dir_size(os.path.join(mem.ROOT, "data")) / 1048576, 1)
+    _DIR_SIZE_CACHE["at"] = now
+    _DIR_SIZE_CACHE["mb"] = mb
+    return mb
+
+
 
 def _rows(user, project="", scope="all", about="all", contains="", limit=1000, session="", attempts=None):
     items = _fetch(user, attempts)
@@ -116,6 +152,9 @@ def cmd_panel(args) -> int:
 
 
 def panel_payload(user: str, attempts: int = 2) -> dict:
+    now = time.monotonic()
+    if _PANEL_MEM_CACHE["payload"] is not None and _PANEL_MEM_CACHE["user"] == user and now - _PANEL_MEM_CACHE["at"] < 5.0:
+        return _PANEL_MEM_CACHE["payload"]
     rows = _rows(user, limit=1000, attempts=attempts)
     counts = {}
     projects = {}
@@ -144,7 +183,7 @@ def panel_payload(user: str, attempts: int = 2) -> dict:
         "by_session": by_session,
         "oldest": created[0] if created else None,
         "newest": created[-1] if created else None,
-        "store_mb": round(_dir_size(os.path.join(mem.ROOT, "data")) / 1048576, 1),
+        "store_mb": _cached_store_mb(),
     }
     try:
         payload["sessions"] = _session_rows(counts, projects)
@@ -183,6 +222,9 @@ def panel_payload(user: str, attempts: int = 2) -> dict:
                 pass
     payload["titles"] = titles
     payload["at"] = int(time.time() * 1000)
+    _PANEL_MEM_CACHE["at"] = time.monotonic()
+    _PANEL_MEM_CACHE["user"] = user
+    _PANEL_MEM_CACHE["payload"] = payload
     return payload
 
 
@@ -258,6 +300,7 @@ def cmd_set(args) -> int:
 
 
 def _purge_panel_cache(deleted_ids):
+    _invalidate_panel_cache()
     try:
         cache_path = os.path.join(mem.ROOT, "data", "panel-cache.json")
         if not os.path.exists(cache_path):
@@ -278,6 +321,7 @@ def _purge_panel_cache(deleted_ids):
 
 
 def _update_panel_cache(patches_map: dict):
+    _invalidate_panel_cache()
     try:
         cache_path = os.path.join(mem.ROOT, "data", "panel-cache.json")
         if not os.path.exists(cache_path):

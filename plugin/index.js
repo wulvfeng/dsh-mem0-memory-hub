@@ -12,7 +12,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import http from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, promises as fsPromises, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -21,6 +21,7 @@ import setup from './setup.cjs'
 
 export const name = 'dsh-mem0'
 export const inject = ['tools']
+const loopbackAgent = new http.Agent({ keepAlive: true, maxSockets: 8 })
 
 // Resolve the install root from this file's own location instead of a
 // hard-coded developer path. Layout: <root>/plugin/index.js + <root>/server/.
@@ -65,6 +66,9 @@ export const Config = z.object({
   pythonPath: z.string().description('Python executable; only used when cordis.patch.yml has no mcp-manager servers.mem0 entry'),
   serverPath: z.string().description('MCP server script; only used when cordis.patch.yml has no mcp-manager servers.mem0 entry'),
   userId: z.string().description('mem0 user id for the MCP registration; only used when cordis.patch.yml has no servers.mem0 entry'),
+  embedBaseUrl: z.string().description('Optional dedicated OpenAI-compatible base URL for embeddings (overrides DSH gateway)'),
+  embedApiKey: z.string().description('Optional API key for the dedicated embedding gateway'),
+  embedModel: z.string().description('Optional embedding model id; defaults to mem0_config.json / bge-m3'),
 })
 
 const MAX_PERSONA = 4000
@@ -144,34 +148,33 @@ export function apply(ctx, config = {}) {
   // check existsSync for absolute interpreter paths.
   const pythonLooksAbsolute = /[\\/]/.test(pythonPath)
 
-  // Fallback dependency setup. Normally postinstall installs the Python deps,
-  // but pnpm 10+ skips dependency build scripts unless the user grants
-  // `allowBuilds`. To keep a one-line GitHub install fully usable, install the
-  // deps lazily here on first load if they are missing. Idempotent: a no-op
-  // once pylibs/mem0 exists, so this never adds startup cost after the first
-  // run. Failures are warnings and do not block plugin load.
-  try {
-    setup.ensureDeps({ root, logger: ctx.logger })
-  } catch (error) {
-    ctx.logger.warn('dsh-mem0: dependency setup failed: ' + String(error))
-  }
-
   // The memory tools live in this plugin instead of an MCP server: every tool
   // call carries the calling Agent, so reads and writes are attributed to the
   // right Session and project even when several Sessions are active at once.
   // The Python process below serves those tools plus the panel over loopback.
-  const mem0Process = (() => {
+  let cachedPort = 0
+  let cachedPortAt = 0
+  let installingDeps = false
+  let mem0Child = null
+
+  function startService() {
+    if (mem0Child) return mem0Child
     if ((pythonLooksAbsolute && !existsSync(pythonPath)) || !existsSync(serverPath)) {
       ctx.logger.warn('dsh-mem0: mem0 runtime missing (python=' + pythonPath + ', server=' + serverPath + ')')
       return null
     }
     try {
+      cachedPort = 0
+      cachedPortAt = 0
       const child = spawn(pythonPath, [serverPath], {
         cwd: root,
         env: Object.assign({}, process.env, {
           MEM0_HTTP_ONLY: '1',
           MEM0_DIR: join(root, 'data', 'home'),
           ...(config.userId ? { MEM0_USER_ID: config.userId } : {}),
+          ...(config.embedBaseUrl ? { MEM0_EMBED_BASE_URL: config.embedBaseUrl } : {}),
+          ...(config.embedApiKey ? { MEM0_EMBED_API_KEY: config.embedApiKey } : {}),
+          ...(config.embedModel ? { MEM0_EMBED_MODEL: config.embedModel } : {}),
           MEM0_TELEMETRY: 'False',
           PYTHONUTF8: '1',
           PYTHONIOENCODING: 'utf-8',
@@ -183,35 +186,65 @@ export function apply(ctx, config = {}) {
         ctx.logger.warn('dsh-mem0: mem0 service failed to start: ' + String(error))
       })
       child.unref()
-      ctx.effect(function () {
-        return function () {
-          try { child.kill() } catch (error) { void error }
-        }
-      }, 'dsh-mem0: mem0 service')
+      mem0Child = child
       ctx.logger.info('dsh-mem0: started loopback memory service')
       return child
     } catch (error) {
       ctx.logger.warn('dsh-mem0: mem0 service spawn failed: ' + String(error))
       return null
     }
-  })()
+  }
 
-  function memoryPort() {
+  let depTask = { status: 'idle', cancel: function () {} }
+  try {
+    depTask = setup.ensureDepsAsync({
+      root,
+      logger: ctx.logger,
+      onReady: function (ok) {
+        installingDeps = false
+        if (ok) startService()
+      },
+    })
+    if (depTask.status === 'installing') installingDeps = true
+  } catch (error) {
+    ctx.logger.warn('dsh-mem0: dependency setup failed: ' + String(error))
+  }
+
+  ctx.effect(function () {
+    return function () {
+      try { depTask.cancel() } catch (error) { void error }
+      try { if (mem0Child) mem0Child.kill() } catch (error) { void error }
+      mem0Child = null
+    }
+  }, 'dsh-mem0: mem0 service')
+
+  function memoryPort(forceFresh) {
+    const now = Date.now()
+    if (!forceFresh && cachedPort > 0 && now - cachedPortAt < 10000) return cachedPort
     try {
       const port = Number(readFileSync(join(root, 'data', 'http-port.txt'), 'utf8').trim())
-      return Number.isFinite(port) && port > 0 ? port : 0
+      if (Number.isFinite(port) && port > 0) {
+        cachedPort = port
+        cachedPortAt = now
+        return port
+      }
+      return 0
     } catch (error) {
       return 0
     }
   }
 
-  function memoryRequest(path, payload) {
+  function memoryRequest(path, payload, retried) {
     return new Promise(function (resolve, reject) {
-      const port = memoryPort()
+      if (installingDeps) {
+        return resolve({ ok: false, error: 'mem0 Python dependencies are installing in the background; please retry shortly.' })
+      }
+      const port = memoryPort(!!retried)
       if (!port) return reject(new Error('mem0 service is not ready'))
       const body = JSON.stringify(payload || {})
       const req = http.request({
         host: '127.0.0.1', port: port, path: path, method: 'POST', timeout: 30000,
+        agent: loopbackAgent,
         headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
       }, function (res) {
         let raw = ''
@@ -222,7 +255,13 @@ export function apply(ctx, config = {}) {
         })
       })
       req.on('timeout', function () { req.destroy(new Error('mem0 service timed out')) })
-      req.on('error', reject)
+      req.on('error', function (err) {
+        cachedPort = 0
+        if (!retried && err && err.code === 'ECONNREFUSED') {
+          return memoryRequest(path, payload, true).then(resolve, reject)
+        }
+        reject(err)
+      })
       req.write(body)
       req.end()
     })
@@ -423,6 +462,7 @@ export function apply(ctx, config = {}) {
   ].join('\n')
 
   const personaHashes = new Map()
+  const personaStatSigs = new Map()
   let lastActiveSession = ''
 
   function debugLog(line) {
@@ -453,21 +493,13 @@ export function apply(ctx, config = {}) {
   let lastGcAt = 0
 
 
-  function httpPort() {
-    try {
-      const raw = readFileSync(join(root, 'data', 'http-port.txt'), 'utf8').trim()
-      const port = Number(raw)
-      return Number.isFinite(port) && port > 0 ? port : 0
-    } catch (error) {
-      return 0
-    }
-  }
+  function httpPort(forceFresh) { return memoryPort(forceFresh) }
 
   function httpJson(path, timeoutMs) {
     return new Promise(function (resolve) {
       const port = httpPort()
       if (!port) return resolve(null)
-      const req = http.get({ host: '127.0.0.1', port: port, path: path, timeout: timeoutMs || 20000 }, function (res) {
+      const req = http.get({ host: '127.0.0.1', port: port, path: path, agent: loopbackAgent, timeout: timeoutMs || 20000 }, function (res) {
         let body = ''
         res.setEncoding('utf8')
         res.on('data', function (chunk) { body += chunk })
@@ -481,7 +513,7 @@ export function apply(ctx, config = {}) {
         })
       })
       req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { resolve(null) })
+      req.on('error', function () { cachedPort = 0; resolve(null) })
     })
   }
 
@@ -495,6 +527,7 @@ export function apply(ctx, config = {}) {
         port: port,
         path: path,
         method: 'POST',
+        agent: loopbackAgent,
         headers: {
           'content-type': 'application/json; charset=utf-8',
           'content-length': payload.length,
@@ -514,7 +547,7 @@ export function apply(ctx, config = {}) {
         })
       })
       req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { resolve(null) })
+      req.on('error', function () { cachedPort = 0; resolve(null) })
       req.write(payload)
       req.end()
     })
@@ -709,44 +742,55 @@ export function apply(ctx, config = {}) {
    * Python side has the same reader, but resolving here keeps the panel in sync
    * with the sidebar even when the MCP process is older.
    */
-  let titlesCache = { at: 0, map: {} }
+  let titlesCache = { at: 0, map: {}, pending: null }
+  let archivedCache = { at: 0, ids: new Set(), pending: null }
+  const FS_CACHE_TTL_MS = 15000
 
-  let archivedCache = { at: 0, ids: new Set() }
+  async function refreshHiddenSessions() {
+    if (archivedCache.pending) return archivedCache.pending
+    archivedCache.pending = (async function () {
+      const hidden = new Set()
+      try {
+        const raw = await fsPromises.readFile(join(home, 'storages', 'workspace.json'), 'utf8')
+        const doc = JSON.parse(raw)
+        const archived = (doc && doc.global && doc.global.archivedSessionIds) || []
+        for (const id of archived) hidden.add(String(id))
+      } catch (error) {
+        void error
+      }
+      try {
+        const sessionsRoot = join(home, 'sessions')
+        const buckets = await fsPromises.readdir(sessionsRoot)
+        const alive = new Set()
+        await Promise.all(buckets.map(async function (bucket) {
+          try {
+            const names = await fsPromises.readdir(join(sessionsRoot, bucket))
+            for (const name of names) alive.add(name)
+          } catch (error) { void error }
+        }))
+        if (alive.size > 0 && panelCache.data && Array.isArray(panelCache.data.sessions)) {
+          for (const item of panelCache.data.sessions) {
+            if (item && item.id && !alive.has(String(item.id))) hidden.add(String(item.id))
+          }
+        }
+      } catch (error) {
+        void error
+      }
+      archivedCache.at = Date.now()
+      archivedCache.ids = hidden
+      return hidden
+    })().finally(function () {
+      archivedCache.pending = null
+    })
+    return archivedCache.pending
+  }
 
-  /** Sessions the sidebar no longer lists: archived in workspace.json, or whose
-   *  log directory is gone. Cheapest possible freshness signal for the panel. */
+  /** Non-blocking hidden session set: returns cache immediately, refreshes in background. */
   function readHiddenSessions() {
-    if (Date.now() - archivedCache.at < 3000) return archivedCache.ids
-    const hidden = new Set()
-    try {
-      const doc = JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'))
-      const archived = (doc && doc.global && doc.global.archivedSessionIds) || []
-      for (const id of archived) hidden.add(String(id))
-    } catch (error) {
-      void error
+    if (Date.now() - archivedCache.at >= FS_CACHE_TTL_MS) {
+      refreshHiddenSessions().catch(function () {})
     }
-    try {
-      const sessionsRoot = join(home, 'sessions')
-      const alive = new Set()
-      for (const bucket of readdirSync(sessionsRoot)) {
-        let names = []
-        try {
-          names = readdirSync(join(sessionsRoot, bucket))
-        } catch (error) {
-          continue
-        }
-        for (const name of names) alive.add(name)
-      }
-      if (alive.size > 0 && panelCache.data && Array.isArray(panelCache.data.sessions)) {
-        for (const item of panelCache.data.sessions) {
-          if (item && item.id && !alive.has(String(item.id))) hidden.add(String(item.id))
-        }
-      }
-    } catch (error) {
-      void error
-    }
-    archivedCache = { at: Date.now(), ids: hidden }
-    return hidden
+    return archivedCache.ids
   }
 
   function dropHidden(data) {
@@ -762,28 +806,43 @@ export function apply(ctx, config = {}) {
     return Object.assign({}, data, { results: results, sessions: sessions })
   }
 
-  function readProjectionTitles() {
-    if (Date.now() - titlesCache.at < 3000) return titlesCache.map
-    const titles = {}
-    const folder = join(home, 'storages', 'session_projcache', 'sessions')
-    let names = []
-    try {
-      names = readdirSync(folder)
-    } catch (error) {
-      return titles
-    }
-    for (const name of names) {
-      if (!name.endsWith('.json')) continue
+  async function refreshProjectionTitles() {
+    if (titlesCache.pending) return titlesCache.pending
+    titlesCache.pending = (async function () {
+      const titles = {}
+      const folder = join(home, 'storages', 'session_projcache', 'sessions')
+      let names = []
       try {
-        const doc = JSON.parse(readFileSync(join(folder, name), 'utf8'))
-        const value = doc && doc.record && doc.record.rows && doc.record.rows.title && doc.record.rows.title.val
-        if (typeof value === 'string' && value.trim()) titles[name.slice(0, -5)] = value.trim()
+        names = (await fsPromises.readdir(folder)).filter(function (n) { return n.endsWith('.json') })
       } catch (error) {
-        void error
+        titlesCache.at = Date.now()
+        return titlesCache.map
       }
+      const BATCH = 32
+      for (let i = 0; i < names.length; i += BATCH) {
+        const slice = names.slice(i, i + BATCH)
+        await Promise.all(slice.map(async function (name) {
+          try {
+            const doc = JSON.parse(await fsPromises.readFile(join(folder, name), 'utf8'))
+            const value = doc && doc.record && doc.record.rows && doc.record.rows.title && doc.record.rows.title.val
+            if (typeof value === 'string' && value.trim()) titles[name.slice(0, -5)] = value.trim()
+          } catch (error) { void error }
+        }))
+      }
+      titlesCache.at = Date.now()
+      titlesCache.map = titles
+      return titles
+    })().finally(function () {
+      titlesCache.pending = null
+    })
+    return titlesCache.pending
+  }
+
+  function readProjectionTitles() {
+    if (Date.now() - titlesCache.at >= FS_CACHE_TTL_MS) {
+      refreshProjectionTitles().catch(function () {})
     }
-    titlesCache = { at: Date.now(), map: titles }
-    return titles
+    return titlesCache.map
   }
 
   function readPanelDiskCache() {
@@ -1038,9 +1097,8 @@ export function apply(ctx, config = {}) {
             return send(res, 200, { ok: true, session: lastActiveSession })
           }
           if (path === '/panel') {
-            if (Date.now() - lastGcAt > 60000) {
-              lastGcAt = Date.now()
-              runCli(['gc', '--yes']).catch(function () {})
+            if (archivedCache.at === 0 || titlesCache.at === 0) {
+              await Promise.all([refreshHiddenSessions(), refreshProjectionTitles()])
             }
             // Never block the UI on the store: serve whatever we have and
             // refresh in the background. A busy store can take ~25s.
@@ -1192,6 +1250,14 @@ export function apply(ctx, config = {}) {
       try {
         const header = agent.session && agent.session.header
         if (!header) continue
+        const statSig = [
+          ...personaPaths(header.cwd, header.id, home).map(function (item) { return item.path }),
+          personaFile('session', '', header.id, 'instructions'),
+        ].map(function (file) {
+          try { const st = statSync(file); return st.mtimeMs + ':' + st.size } catch (e) { return '0' }
+        }).join('|')
+        if (personaStatSigs.get(header.id) === statSig) continue
+        personaStatSigs.set(header.id, statSig)
         const combined = buildContext(header)
         const hash = hashText(combined)
         if (personaHashes.get(header.id) === hash) continue

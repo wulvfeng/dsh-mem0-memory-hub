@@ -86,12 +86,13 @@ dsh plugin --profile desktop add github:wulvfeng/dsh-mem0-memory-hub#<40位commi
 ### Python 依赖怎么自动就绪
 
 机器上装了 **Python 3.10+** 即可（不必自带 `runtime/`）。第一次加载插件时，`plugin/setup.cjs` 的
-`ensureDeps()` 会用 `pip install --target` 把 `mem0ai`/`zstandard`/`qdrant-client`/`openai` 装进
-`<安装目录>/pylibs/`（一次性，约 1–2 分钟）。
+`ensureDepsAsync()` 会在后台非阻塞把 `mem0ai`/`zstandard`/`qdrant-client`/`openai` 装进
+`<安装目录>/pylibs/`（有 `uv` 时自动走 `uv pip install --no-compile`，约 20 秒；否则回落 `pip --prefer-binary --no-compile`），
+装完自动拉起服务，不卡住 DSH 启动。
 
 幂等：`pylibs` 里已有 mem0 就直接跳过（0ms），失败只告警、不阻断插件加载。解释器选择顺序：
 `MEM0_PYTHON` → 自带 `runtime/python/` → PATH 里的 `python`/`python3`（Windows 也试 `py`）。
-离线或想自管可设 `MEM0_SKIP_SETUP=1`，强制重装设 `MEM0_FORCE=1`。
+离线或想自管可设 `MEM0_SKIP_SETUP=1`，强制重装设 `MEM0_FORCE=1`，自定义源可设 `MEM0_PIP_INDEX`。
 
 也可以提前手动装好：
 

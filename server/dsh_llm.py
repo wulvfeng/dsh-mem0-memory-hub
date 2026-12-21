@@ -180,11 +180,8 @@ def _iter_patch_files():
         pass
 
 
-def read_dsh_model():
-    """Return (provider_key, provider_config, model_id) for the active model.
-
-    Returns ``({}, {}, "")`` when DSH has no usable configuration.
-    """
+def read_dsh_providers():
+    """Return ``(active_key, active_model, providers_dict)`` from DSH patch files."""
     for path in _iter_patch_files():
         try:
             with open(path, "r", encoding="utf-8") as fh:
@@ -205,21 +202,31 @@ def read_dsh_model():
             continue
         provider_key = str(default_model.get("provider") or "")
         if provider_key not in providers:
-            # First provider with at least one model is a reasonable fallback.
             provider_key = next(
                 (k for k, v in providers.items() if isinstance(v, dict) and v.get("models")),
                 "",
             )
         if not provider_key:
             continue
+        model_id = str(default_model.get("model") or "")
         provider = providers.get(provider_key) or {}
         models = provider.get("models") or []
-        model_id = str(default_model.get("model") or "")
         if not model_id and models and isinstance(models[0], dict):
             model_id = str(models[0].get("id") or "")
         if provider.get("baseURL"):
-            return provider_key, provider, model_id
-    return {}, {}, ""
+            return provider_key, model_id, providers
+    return "", "", {}
+
+
+def read_dsh_model():
+    """Return (provider_key, provider_config, model_id) for the active model.
+
+    Returns ``({}, {}, "")`` when DSH has no usable configuration.
+    """
+    key, model_id, providers = read_dsh_providers()
+    if not key:
+        return {}, {}, ""
+    return key, (providers.get(key) or {}), model_id
 
 
 def llm_config() -> dict:
@@ -240,31 +247,137 @@ def llm_config() -> dict:
     return {"provider": "openai", "config": config}
 
 
-def embedder_config() -> dict:
+_EMBED_ROUTE_CACHE: dict[str, tuple[str, str, str]] = {}
+
+
+def _embed_route_file() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(root, "data", "embed-route.json")
+
+
+def remember_embed_provider(model: str, provider_key: str, base_url: str) -> None:
+    """Persist which provider successfully served ``model`` embeddings."""
+    if not model or not base_url:
+        return
+    _EMBED_ROUTE_CACHE[model] = (provider_key, base_url, "")
+    try:
+        path = _embed_route_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = {}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                import json as _json
+                data = _json.load(fh) or {}
+        except (OSError, ValueError):
+            data = {}
+        data[model] = {"provider": provider_key, "base_url": base_url}
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            import json as _json
+            _json.dump(data, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _remembered_embed_provider(model: str) -> str:
+    cached = _EMBED_ROUTE_CACHE.get(model)
+    if cached and cached[0]:
+        return cached[0]
+    try:
+        import json as _json
+        with open(_embed_route_file(), "r", encoding="utf-8") as fh:
+            data = _json.load(fh) or {}
+        entry = data.get(model) or {}
+        return str(entry.get("provider") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def embedder_candidates(model: str = "") -> list[tuple[str, str, str]]:
+    """Ordered ``(provider_key, base_url, api_key)`` candidates for embeddings."""
+    embed_model = model or os.environ.get("MEM0_EMBED_MODEL", "bge-m3")
+    explicit_base = os.environ.get("MEM0_EMBED_BASE_URL", "")
+    explicit_key = os.environ.get("MEM0_EMBED_API_KEY", "")
+    if explicit_base and explicit_key:
+        return [("explicit", explicit_base, explicit_key)]
+
+    active_key, _, providers = read_dsh_providers()
+    if not providers:
+        if explicit_base or explicit_key:
+            return [("explicit", explicit_base, explicit_key)]
+        return []
+
+    preferred_key = os.environ.get("MEM0_EMBED_PROVIDER") or _remembered_embed_provider(embed_model)
+    ordered_keys = []
+    # 1. Explicit MEM0_EMBED_PROVIDER or previously proven provider
+    if preferred_key and preferred_key in providers:
+        ordered_keys.append(preferred_key)
+    # 2. Any provider whose models list explicitly names embed_model
+    for k, v in providers.items():
+        if k in ordered_keys or not isinstance(v, dict):
+            continue
+        models = [str(m.get("id") or "") for m in (v.get("models") or []) if isinstance(m, dict)]
+        if embed_model in models:
+            ordered_keys.append(k)
+    # 3. Active chat provider
+    if active_key and active_key not in ordered_keys:
+        ordered_keys.append(active_key)
+    # 4. Remaining configured providers with usable credentials
+    for k in providers:
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+
+    out = []
+    for k in ordered_keys:
+        prov = providers.get(k) or {}
+        if not isinstance(prov, dict):
+            continue
+        base_url = explicit_base or str(prov.get("baseURL") or "")
+        api_key = explicit_key or credential(str(prov.get("apiKeyEnv") or ""))
+        if base_url and api_key:
+            out.append((k, base_url, api_key))
+    return out
+
+
+def embedder_config(preferred_provider: str = "") -> dict:
     """Build a mem0 ``embedder`` config block.
 
-    DSH rarely declares an embedding endpoint, so this inherits the chat base
-    URL and key (many OpenAI-compatible gateways expose /embeddings too) and
-    uses a configurable model id. Override any field via MEM0_EMBED_*.
+    Inherits DSH provider credentials while supporting dedicated
+    MEM0_EMBED_* overrides and multi-provider fallback when the active chat
+    gateway does not host the configured embedding model.
     """
-    _, provider, _ = read_dsh_model()
-    chat_base = os.environ.get("MEM0_LLM_BASE_URL") or str(provider.get("baseURL") or "")
-    chat_key = os.environ.get("MEM0_LLM_API_KEY") or credential(str(provider.get("apiKeyEnv") or ""))
-    base_url = os.environ.get("MEM0_EMBED_BASE_URL") or chat_base
-    api_key = os.environ.get("MEM0_EMBED_API_KEY") or chat_key
+    embed_model = os.environ.get("MEM0_EMBED_MODEL", "bge-m3")
     dims = os.environ.get("MEM0_EMBED_DIMS", "1024")
     try:
         dims = int(dims)
     except ValueError:
         dims = 1024
-    config = {
-        "model": os.environ.get("MEM0_EMBED_MODEL", "bge-m3"),
-        "embedding_dims": dims,
-    }
-    if base_url:
-        config["openai_base_url"] = base_url
-    if api_key:
-        config["api_key"] = api_key
+    config = {"model": embed_model, "embedding_dims": dims}
+
+    candidates = embedder_candidates(embed_model)
+    chosen = None
+    if preferred_provider:
+        for cand in candidates:
+            if cand[0] == preferred_provider:
+                chosen = cand
+                break
+    if chosen is None and candidates:
+        chosen = candidates[0]
+
+    if chosen:
+        config["openai_base_url"] = chosen[1]
+        config["api_key"] = chosen[2]
+    else:
+        _, provider, _ = read_dsh_model()
+        chat_base = os.environ.get("MEM0_LLM_BASE_URL") or str(provider.get("baseURL") or "")
+        chat_key = os.environ.get("MEM0_LLM_API_KEY") or credential(str(provider.get("apiKeyEnv") or ""))
+        base_url = os.environ.get("MEM0_EMBED_BASE_URL") or chat_base
+        api_key = os.environ.get("MEM0_EMBED_API_KEY") or chat_key
+        if base_url:
+            config["openai_base_url"] = base_url
+        if api_key:
+            config["api_key"] = api_key
     return {"provider": "openai", "config": config}
 
 
@@ -275,6 +388,7 @@ if __name__ == "__main__":
     print("model:", model or "<none>")
     print("baseURL:", provider.get("baseURL", "<none>"))
     print("apiKeyEnv:", provider.get("apiKeyEnv", "<none>"))
+    print("embed candidates:", [c[0] for c in embedder_candidates()])
     cfg = embedder_config()
     cfg["config"]["api_key"] = "***" if cfg["config"].get("api_key") else None
     print("embedder:", json.dumps(cfg, ensure_ascii=False))

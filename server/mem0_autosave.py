@@ -28,6 +28,8 @@ STATE_PATH = os.path.join(STATE_DIR, "state.json")
 LOG_PATH = os.path.join(STATE_DIR, "autosave.log")
 
 USER_MAX = 1500
+_FAILED_TURN_BACKOFF: dict[tuple[str, int], float] = {}
+_FAIL_BACKOFF_SEC = 300.0
 # A short prompt is still worth distilling when the answer carries the content
 # (e.g. "嗯" + a long explanation); both short means pure filler.
 MIN_USER_CHARS = 8
@@ -237,6 +239,15 @@ def maybe_collect_garbage(interval: int = 120) -> None:
     if time.time() - float(state.get("lastRun") or 0) < interval:
         return
     script = os.path.join(HERE, "mem0_cli.py")
+    if getattr(mem, "_PERSISTENT_MODE", False):
+        try:
+            import argparse as _ap
+            import mem0_cli as _cli
+            _cli.cmd_gc(_ap.Namespace(user=mem.DEFAULT_USER, yes=True, grace=None, policy="", force=False, all_scopes=False))
+            return
+        except Exception as exc:
+            _log("gc failed: " + type(exc).__name__ + ": " + str(exc))
+            return
     try:
         subprocess.run(
             [sys.executable, script, "gc", "--yes"],
@@ -426,6 +437,10 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
             for turn in turns:
                 if done >= max_turns:
                     break
+                fail_key = (session, int(turn.get("end") or 0))
+                retry_after = _FAILED_TURN_BACKOFF.get(fail_key, 0.0)
+                if retry_after > time.monotonic():
+                    continue
                 done += 1
                 user = "\n".join(turn["user"])[:USER_MAX]
                 assistant = "\n".join(turn["assistant"])[:ASSISTANT_MAX]
@@ -453,6 +468,7 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                     summary = result[:120]
                 _log("sweep " + project + " turn " + str(turn.get("turn")) + " -> " + summary)
                 if '"ok": true' in result:
+                    _FAILED_TURN_BACKOFF.pop(fail_key, None)
                     state.setdefault(session, {})["last_end"] = turn["end"]
                     save_state(state)
                     if global_settings.get("autoAgentNote") and user:
@@ -467,6 +483,7 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                         except Exception:
                             pass
                 else:
+                    _FAILED_TURN_BACKOFF[fail_key] = time.monotonic() + _FAIL_BACKOFF_SEC
                     return done
         finally:
             try:

@@ -115,21 +115,192 @@ def _load_config() -> dict:
 
 
 _STORE_LOCK = threading.RLock()
+_PERSISTENT_MODE = os.environ.get("MEM0_HTTP_ONLY", "0") == "1" or os.environ.get("MEM0_PERSIST_STORE", "0") == "1"
+_MEM_SINGLETON = None
+_MEM_SIG = None
+_MEM_LAST_USED = 0.0
+_IDLE_RELEASE_SEC = float(os.environ.get("MEM0_IDLE_RELEASE_SEC", "300"))
+
+# Short-lived query vector cache: (model, base_url, text) -> (expires_at, vector)
+_EMBED_CACHE: dict[tuple[str, str, str], tuple[float, list]] = {}
+_EMBED_CACHE_TTL = 60.0
+_EMBED_CACHE_MAX = 128
+
+
+def _config_signature() -> tuple:
+    """Detect config/model/credential changes so a singleton refreshes seamlessly."""
+    home = _dsh_home()
+    profile = os.environ.get("DSH_PROFILE", "desktop")
+    paths = (
+        CONFIG_PATH,
+        os.path.join(home, "profiles", profile, "cordis.patch.yml"),
+        os.path.join(home, ".credentials.yaml"),
+        os.path.join(ROOT, "data", "embed-route.json"),
+    )
+    mtimes = []
+    for item in paths:
+        try:
+            mtimes.append(os.path.getmtime(item))
+        except OSError:
+            mtimes.append(0.0)
+    env_sig = tuple(
+        os.environ.get(k, "")
+        for k in ("MEM0_LLM_PROVIDER", "MEM0_LLM_MODEL", "MEM0_LLM_BASE_URL",
+                  "MEM0_EMBED_MODEL", "MEM0_EMBED_BASE_URL", "MEM0_EMBED_PROVIDER")
+    )
+    return tuple(mtimes) + env_sig
+
+
+def _close_mem(mem) -> None:
+    if mem is None:
+        return
+    try:
+        mem.close()
+    except Exception:
+        pass
+    if hasattr(mem, "vector_store"):
+        client = getattr(mem.vector_store, "client", None)
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def release_persistent_store() -> bool:
+    """Release any held Qdrant handle so an external CLI/backfill can take the lock."""
+    global _MEM_SINGLETON, _MEM_SIG
+    with _STORE_LOCK:
+        if _MEM_SINGLETON is None:
+            return False
+        _close_mem(_MEM_SINGLETON)
+        _MEM_SINGLETON = None
+        _MEM_SIG = None
+        return True
+
+
+def _ask_http_release_lock() -> None:
+    try:
+        import urllib.request
+        port_file = os.path.join(ROOT, "data", "http-port.txt")
+        with open(port_file, "r", encoding="utf-8") as fh:
+            port = int(fh.read().strip())
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/admin/release",
+            data=b"{}",
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            resp.read()
+    except Exception:
+        pass
+
+
+def _is_embed_route_error(exc: Exception) -> bool:
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    if name in ("PermissionDeniedError", "NotFoundError", "AuthenticationError"):
+        return True
+    return any(tok in msg for tok in ("403", "404", "not available", "model name is invalid", "does not exist", "permission"))
+
+
+def _wrap_embedder(mem) -> None:
+    """Add a TTL vector cache + automatic cross-provider fallback on 403/404."""
+    emb = getattr(mem, "embedding_model", None)
+    if emb is None or getattr(emb, "_dsh_wrapped", False):
+        return
+    orig_embed = emb.embed
+    orig_batch = getattr(emb, "embed_batch", None)
+
+    def _try_fallback(exc: Exception) -> bool:
+        import dsh_llm
+        from openai import OpenAI
+        model = str(getattr(emb.config, "model", "") or "bge-m3")
+        cur_base = str(getattr(emb.config, "openai_base_url", "") or "")
+        for pkey, base_url, api_key in dsh_llm.embedder_candidates(model):
+            if base_url == cur_base:
+                continue
+            try:
+                probe = OpenAI(api_key=api_key, base_url=base_url)
+                kwargs = {"input": ["ok"], "model": model, "encoding_format": "float"}
+                if getattr(emb, "_pass_dimensions_to_api", False):
+                    kwargs["dimensions"] = emb.config.embedding_dims
+                probe.embeddings.create(**kwargs)
+                emb.config.openai_base_url = base_url
+                emb.config.api_key = api_key
+                emb.client = probe
+                dsh_llm.remember_embed_provider(model, pkey, base_url)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def cached_embed(text, memory_action=None):
+        norm = str(text).replace("\n", " ")
+        model = str(getattr(emb.config, "model", "") or "")
+        base = str(getattr(emb.config, "openai_base_url", "") or "")
+        key = (model, base, norm)
+        now = time.monotonic()
+        hit = _EMBED_CACHE.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+        try:
+            vec = orig_embed(text, memory_action)
+        except Exception as exc:
+            if not _is_embed_route_error(exc) or not _try_fallback(exc):
+                raise
+            base = str(getattr(emb.config, "openai_base_url", "") or "")
+            key = (model, base, norm)
+            vec = emb.client.embeddings.create(
+                input=[norm],
+                model=emb.config.model,
+                encoding_format="float",
+                **({"dimensions": emb.config.embedding_dims} if getattr(emb, "_pass_dimensions_to_api", False) else {}),
+            ).data[0].embedding
+        if len(_EMBED_CACHE) >= _EMBED_CACHE_MAX:
+            oldest = min(_EMBED_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _EMBED_CACHE.pop(oldest, None)
+        _EMBED_CACHE[key] = (now + _EMBED_CACHE_TTL, vec)
+        return vec
+
+    def wrapped_batch(texts, memory_action="add"):
+        try:
+            return orig_batch(texts, memory_action)
+        except Exception as exc:
+            if not _is_embed_route_error(exc) or not _try_fallback(exc):
+                raise
+            clean = [str(t).replace("\n", " ") for t in texts]
+            kwargs = {"input": clean, "model": emb.config.model, "encoding_format": "float"}
+            if getattr(emb, "_pass_dimensions_to_api", False):
+                kwargs["dimensions"] = emb.config.embedding_dims
+            resp = emb.client.embeddings.create(**kwargs)
+            return [item.embedding for item in sorted(resp.data, key=lambda x: x.index)]
+
+    emb.embed = cached_embed
+    if orig_batch is not None:
+        emb.embed_batch = wrapped_batch
+    emb._dsh_wrapped = True
 
 
 @contextlib.contextmanager
 def memory_session(attempts: int = 14):
-    """Open the store for one operation and release its file lock afterwards.
-
-    Qdrant's on-disk mode allows a single process at a time, so short-lived
-    sessions let the MCP server and the CLI share one data directory.
-    """
+    """Provide a Mem0 Memory handle, reusing a singleton in the long-lived server."""
+    global _MEM_SINGLETON, _MEM_SIG, _MEM_LAST_USED
     from mem0 import Memory
 
-    # Qdrant's on-disk mode allows one holder per storage folder, and the
-    # sweeper thread shares this process with tool calls: serialize here so
-    # in-process callers queue instead of exhausting the retry budget.
     with _STORE_LOCK:
+        sig = _config_signature()
+        if _PERSISTENT_MODE and _MEM_SINGLETON is not None:
+            if sig == _MEM_SIG:
+                _MEM_LAST_USED = time.monotonic()
+                yield _MEM_SINGLETON
+                _MEM_LAST_USED = time.monotonic()
+                return
+            _close_mem(_MEM_SINGLETON)
+            _MEM_SINGLETON = None
+            _MEM_SIG = None
+
         last: Exception | None = None
         mem = None
         for attempt in range(attempts):
@@ -140,29 +311,29 @@ def memory_session(attempts: int = 14):
                 last = exc
                 if "already accessed" not in str(exc):
                     raise
-                # A sweep can hold the store for the length of one LLM call
-                # (15-30s), so back off for a while instead of giving up early.
+                if not _PERSISTENT_MODE and attempt == 0:
+                    _ask_http_release_lock()
+                    time.sleep(0.05)
+                    continue
                 time.sleep(min(0.4 * (attempt + 1), 5.0))
         if mem is None:
             raise last if last else RuntimeError("mem0 store unavailable")
+        _wrap_embedder(mem)
+
+        if _PERSISTENT_MODE:
+            _MEM_SINGLETON = mem
+            _MEM_SIG = sig
+            _MEM_LAST_USED = time.monotonic()
+            yield mem
+            _MEM_LAST_USED = time.monotonic()
+            return
+
         try:
             yield mem
         finally:
-            if mem is not None:
-                try:
-                    mem.close()
-                except Exception:
-                    pass
-                if hasattr(mem, "vector_store"):
-                    client = getattr(mem.vector_store, "client", None)
-                    if client is not None and hasattr(client, "close"):
-                        try:
-                            client.close()
-                        except Exception:
-                            pass
+            _close_mem(mem)
             import gc
             gc.collect()
-
 
 def _json(payload) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -367,21 +538,27 @@ def add(text, user_id: str = "", metadata: dict | None = None, session: str = ""
         return _error(exc)
 
 
+def _combined_filter(filters_list: list[dict], user_id: str, about: str) -> dict:
+    filters: dict = {"user_id": user_id or DEFAULT_USER}
+    if about in ("user", "agent"):
+        filters["about"] = about
+    if len(filters_list) == 1:
+        filters.update(filters_list[0])
+    elif len(filters_list) > 1:
+        filters["OR"] = filters_list
+    return filters
+
+
 def search(query: str, user_id: str = "", limit: int = 5, scope: str = "auto", session: str = "", project: str = "", about: str = "") -> str:
     try:
         filters_list = _scopes_for(scope, project, session)
         if not filters_list:
             return _json({"ok": True, "scope": scope, "result": {"results": []}})
-        collected = []
+        filters = _combined_filter(filters_list, user_id, about)
         with memory_session() as mem:
-            for extra in filters_list:
-                filters = {"user_id": user_id or DEFAULT_USER}
-                filters.update(extra)
-                if about in ("user", "agent"):
-                    filters["about"] = about
-                res = mem.search(query=query, filters=filters, limit=limit)
-                collected.extend((res or {}).get("results") or [])
-        return _json({"ok": True, "scope": scope, "result": {"results": _merge(collected, limit)}})
+            res = mem.search(query=query, filters=filters, limit=limit)
+        rows = _merge((res or {}).get("results") or [], limit)
+        return _json({"ok": True, "scope": scope, "result": {"results": rows}})
     except Exception as exc:
         return _error(exc)
 
@@ -391,20 +568,15 @@ def list_all(user_id: str = "", limit: int = 50, scope: str = "auto", session: s
         filters_list = _scopes_for(scope, project, session)
         if not filters_list:
             return _json({"ok": True, "scope": scope, "result": {"results": []}})
-        collected = []
+        filters = _combined_filter(filters_list, user_id, about)
+        fetch_top = min(max(limit * 3, 200), 1000)
         with memory_session() as mem:
-            for extra in filters_list:
-                filters = {"user_id": user_id or DEFAULT_USER}
-                filters.update(extra)
-                if about in ("user", "agent"):
-                    filters["about"] = about
-                res = mem.get_all(filters=filters, top_k=limit)
-                collected.extend((res or {}).get("results") or [])
+            res = mem.get_all(filters=filters, top_k=fetch_top)
+        collected = list((res or {}).get("results") or [])
         collected.sort(key=lambda i: str(i.get("created_at") or ""), reverse=True)
         return _json({"ok": True, "scope": scope, "result": {"results": collected[:limit]}})
     except Exception as exc:
         return _error(exc)
-
 
 def delete(memory_id: str) -> str:
     try:
@@ -609,8 +781,11 @@ def _start_http_api() -> int:
                         str(payload.get("project") or ""),
                         str(payload.get("about") or ""),
                     )))
+                if parsed.path == "/admin/release":
+                    released = release_persistent_store()
+                    return self._send(200, {"ok": True, "released": released})
                 if parsed.path == "/tools/add":
-                    return self._send(200, _json.loads(add(
+                    res_doc = _json.loads(add(
                         str(payload.get("text") or ""),
                         str(payload.get("user_id") or ""),
                         payload.get("metadata") or None,
@@ -618,9 +793,16 @@ def _start_http_api() -> int:
                         str(payload.get("project") or ""),
                         str(payload.get("scope") or ""),
                         str(payload.get("about") or ""),
-                    )))
+                    ))
+                    if res_doc.get("ok"):
+                        cli._invalidate_panel_cache()
+                    return self._send(200, res_doc)
                 if parsed.path == "/tools/delete":
-                    return self._send(200, _json.loads(delete(str(payload.get("memory_id") or ""))))
+                    mid = str(payload.get("memory_id") or "")
+                    res_doc = _json.loads(delete(mid))
+                    if res_doc.get("ok") and mid:
+                        cli._purge_panel_cache([mid])
+                    return self._send(200, res_doc)
                 if parsed.path == "/batch":
                     ids = payload.get("ids") or []
                     if isinstance(ids, str):
@@ -662,15 +844,32 @@ def _start_http_api() -> int:
 
 
 def _sweeper_loop() -> None:
-    """Distill finished turns from recent sessions in a short-lived child process.
+    """Distill finished turns in-process when running as the loopback service.
 
-    Keeping the sweep out of this process means a stuck LLM call or a leaked
-    Qdrant handle dies with the child instead of poisoning the server.
+    Sharing this process means zero Python startup overhead and mutual exclusion
+    via _STORE_LOCK instead of competing on Qdrant's file lock.
     """
     interval = int(os.environ.get("MEM0_SWEEP_INTERVAL", "45"))
     script = os.path.join(HERE, "mem0_autosave.py")
     while True:
         time.sleep(interval)
+        if _PERSISTENT_MODE and _MEM_SINGLETON is not None and _IDLE_RELEASE_SEC > 0:
+            if time.monotonic() - _MEM_LAST_USED > _IDLE_RELEASE_SEC:
+                release_persistent_store()
+        if _PERSISTENT_MODE:
+            try:
+                sys.modules.setdefault("mem0_mcp_server", sys.modules.get("__main__", sys.modules[__name__]))
+                import mem0_autosave
+                done = mem0_autosave.sweep_once(max_turns=3)
+                mem0_autosave._log("sweep cycle done turns=" + str(done))
+                mem0_autosave.maybe_collect_garbage()
+            except Exception as exc:
+                try:
+                    import mem0_autosave
+                    mem0_autosave._log("sweep failed: " + type(exc).__name__ + ": " + str(exc))
+                except Exception:
+                    pass
+            continue
         try:
             subprocess.run(
                 [sys.executable, script, "sweep", "--limit", "3"],
@@ -684,7 +883,6 @@ def _sweeper_loop() -> None:
         except Exception:
             pass
 
-
 if __name__ == "__main__":
     if os.environ.get("MEM0_HTTP", "1") != "0":
         try:
@@ -695,6 +893,13 @@ if __name__ == "__main__":
         threading.Thread(target=_sweeper_loop, daemon=True, name="mem0-sweeper").start()
     if os.environ.get("MEM0_HTTP_ONLY", "0") == "1":
         # Spawned by the plugin to serve tools + panel over loopback only.
+        def _warmup():
+            try:
+                with memory_session():
+                    pass
+            except Exception:
+                pass
+        threading.Thread(target=_warmup, daemon=True, name="mem0-warmup").start()
         while True:
             time.sleep(3600)
     srv = build_server()
