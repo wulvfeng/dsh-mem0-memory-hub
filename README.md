@@ -117,8 +117,8 @@ node plugin/setup.cjs
 # 本地源码开发：link 仓库根，改源码后重启 DSH 即生效
 dsh plugin --profile desktop add link:/absolute/path/to/dsh-mem0-memory-hub
 
-# 发布到 npm 后
-dsh plugin --profile desktop add @wulvfeng/dsh-mem0   # 注：npm 上 `dsh-mem0` 已被他人注册，发布 npm 需改名同步包名
+# 发布到 npm 后（包名为 dsh-mem0-memory-hub）
+dsh plugin --profile desktop add dsh-mem0-memory-hub
 ```
 
 > `plugin/package.json` 保留给「只 link 插件半部」的旧开发方式；公开分发与一行安装以**根 `package.json`** 为准。改版本 / 依赖 / dsh 声明时两处保持同步。
@@ -131,7 +131,12 @@ dsh plugin --profile desktop add @wulvfeng/dsh-mem0   # 注：npm 上 `dsh-mem0`
 node scripts/release.mjs patch --push
 ```
 
-如果要同时发布到 npm（推荐用 `@wulvfeng/dsh-mem0` 或 `dsh-mem0-memory-hub`，避开已被占用的 `dsh-mem0`）：将 `package.json`、`plugin/package.json` 和 `plugin/cordis.patch.yml` 的包名改一致并更新 `index.json` 后执行 `npm login && npm publish`（`publishConfig.access = public` 已预置）。
+如果要发布到 npm（包名已统一为 `dsh-mem0-memory-hub`），登录一次后直接发布即可（`publishConfig.access = public` 已预置）：
+
+```powershell
+npm login
+npm publish
+```
 
 **安装后验证**（bundle 型需重启 DSH 才生效）：
 

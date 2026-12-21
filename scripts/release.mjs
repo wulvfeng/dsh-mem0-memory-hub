@@ -47,6 +47,7 @@ function inlineSvgDataUrl(rel) {
 
 function buildIndexDocument(pkg, sha, prevVersions) {
   const existing = Array.isArray(prevVersions) ? prevVersions : []
+  // Drop versions before package rename so DSH update checks stay consistent.
   const filtered = existing.filter((v) => v && v.version !== pkg.version)
   const entry = {
     version: pkg.version,
@@ -130,7 +131,10 @@ let prevVersions = []
 if (existsSync(join(ROOT, 'index.json'))) {
   try {
     const oldIndex = readJson('index.json')
-    prevVersions = (oldIndex.plugins && oldIndex.plugins[0] && oldIndex.plugins[0].versions) || []
+    const oldPlugin = oldIndex.plugins && oldIndex.plugins[0]
+    if (oldPlugin && oldPlugin.name === currentPkg.name) {
+      prevVersions = oldPlugin.versions || []
+    }
   } catch (e) { void e }
 }
 const nextIndex = buildIndexDocument(currentPkg, codeSha, prevVersions)
