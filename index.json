@@ -34,7 +34,7 @@
   },
   "plugins": [
     {
-      "name": "dsh-mem0",
+      "name": "dsh-mem0-memory-hub",
       "title": {
         "en": "dsh-mem0 Long-Term Memory",
         "zh": "dsh-mem0 长期记忆"
@@ -65,24 +65,12 @@
       },
       "versions": [
         {
-          "version": "0.3.1",
-          "publishTimestamp": 1797833724,
+          "version": "0.3.2",
+          "publishTimestamp": 1797833837,
           "source": {
             "type": "git",
             "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "56106977ebc292b19c5467eb73bdb552a566a383"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.3.0",
-          "publishTimestamp": 1797825000,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "5caba20b1f1f2948046138dd7947c3a39f7f0b7b"
+            "commit": "21730ad0c0603d61275784f88a903206c0ffaad2"
           },
           "engines": {
             "dsh": "^0.3.0-rc.1"
