@@ -47,6 +47,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git"
+    "url": "git+https://github.com/wulvfeng/dsh-mem0-memory-hub.git"
   }
 }
