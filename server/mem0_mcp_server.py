@@ -136,6 +136,7 @@ def _config_signature() -> tuple:
         os.path.join(home, "profiles", profile, "cordis.patch.yml"),
         os.path.join(home, ".credentials.yaml"),
         os.path.join(ROOT, "data", "embed-route.json"),
+        os.path.join(ROOT, "data", "embed-config.json"),
     )
     mtimes = []
     for item in paths:
@@ -200,14 +201,15 @@ def _ask_http_release_lock() -> None:
 def _is_embed_route_error(exc: Exception) -> bool:
     name = type(exc).__name__
     msg = str(exc).lower()
-    if name in ("PermissionDeniedError", "NotFoundError", "AuthenticationError"):
+    if name in ("PermissionDeniedError", "NotFoundError", "AuthenticationError",
+                "APIConnectionError", "APITimeoutError", "InternalServerError"):
         return True
     # A chat-only gateway answers an embeddings call with 501 "not implemented"
     # (or 400/422 "unsupported"), so the route must be retried elsewhere too.
     tokens = (
         "403", "404", "501", "not implemented", "not_implemented",
         "not available", "model name is invalid", "does not exist",
-        "does not support", "unsupported", "permission",
+        "does not support", "unsupported", "permission", "connection",
     )
     return any(tok in msg for tok in tokens)
 
@@ -637,6 +639,94 @@ def add(text, user_id: str = "", metadata: dict | None = None, session: str = ""
         return _error(exc)
 
 
+EMBED_CONFIG_PATH = os.path.join(ROOT, "data", "embed-config.json")
+
+
+def _mask_key(value: str) -> str:
+    text = str(value or "")
+    return "" if not text else ("***" + text[-4:] if len(text) > 4 else "***")
+
+
+def _probe_embedding(base_url: str, api_key: str, model: str) -> dict:
+    if not base_url:
+        return {"ok": False, "error": "base URL is empty"}
+    try:
+        from openai import OpenAI
+        client = OpenAI(api_key=api_key or "none", base_url=base_url, timeout=8)
+        res = client.embeddings.create(model=model, input=["ok"], encoding_format="float")
+        return {"ok": True, "dims": len(res.data[0].embedding)}
+    except Exception as exc:
+        return {"ok": False, "error": (type(exc).__name__ + ": " + str(exc))[:220]}
+
+
+def embed_status() -> dict:
+    import dsh_llm
+    saved = dsh_llm.saved_embed_config()
+    model = str(saved.get("model") or os.environ.get("MEM0_EMBED_MODEL", "bge-m3"))
+    chat_provider, chat_model, providers = dsh_llm.read_dsh_providers()
+    try:
+        candidates = dsh_llm.resolve_embed_route(model)
+    except Exception:
+        candidates = []
+    rows = []
+    for key, base, api_key in candidates:
+        probe = _probe_embedding(base, api_key, model)
+        rows.append({"provider": key, "baseUrl": base, **probe})
+    working = [row for row in rows if row.get("ok")]
+    return {
+        "ok": bool(working),
+        "model": model,
+        "saved": {
+            "baseUrl": str(saved.get("baseUrl") or ""),
+            "model": str(saved.get("model") or ""),
+            "apiKey": _mask_key(saved.get("apiKey") or ""),
+        },
+        "chat": {"provider": chat_provider, "model": chat_model, "providers": list(providers.keys())},
+        "candidates": rows,
+        "needsConfig": not working,
+    }
+
+
+def save_embed_config(base_url: str, model: str, api_key: str) -> dict:
+    import dsh_llm
+    base_url = str(base_url or "").rstrip("/")
+    model = str(model or "").strip() or "bge-m3"
+    if not base_url:
+        return {"ok": False, "error": "接口地址不能为空"}
+    saved = dsh_llm.saved_embed_config()
+    key = str(api_key or "").strip()
+    if not key:
+        for prov in dsh_llm.read_dsh_providers()[2].values():
+            if isinstance(prov, dict) and str(prov.get("baseURL") or "").rstrip("/") == base_url:
+                key = dsh_llm.credential(str(prov.get("apiKeyEnv") or ""))
+                break
+    probe = _probe_embedding(base_url, key, model)
+    if not probe.get("ok"):
+        detail = probe.get("error") or "该端点未通过向量化检测"
+        if not key and any(tok in detail for tok in ("401", "403", "api key", "unauthorized")):
+            detail += "（该端点需要 API Key，请填写后再保存）"
+        return {"ok": False, "error": detail, "probe": probe}
+    expected = int((_load_config().get("embedder", {}).get("config", {}) or {}).get("embedding_dims") or 0)
+    actual = int(probe.get("dims") or 0)
+    if expected and actual and expected != actual:
+        return {"ok": False, "error": f"该模型输出 {actual} 维，而现有记忆库是 {expected} 维，直接使用会写不进去；请换用 {expected} 维的向量模型"}
+    payload = {"baseUrl": base_url, "model": model, "dims": probe.get("dims")}
+    # The key is only stored when the person typed one; a key inherited from a
+    # DSH provider is resolved again from .credentials.yaml at load time.
+    if str(api_key or "").strip():
+        payload["apiKey"] = str(api_key).strip()
+    try:
+        os.makedirs(os.path.dirname(EMBED_CONFIG_PATH), exist_ok=True)
+        tmp = EMBED_CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            import json as _json
+            _json.dump(payload, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, EMBED_CONFIG_PATH)
+    except OSError as exc:
+        return {"ok": False, "error": "写入配置失败: " + str(exc)}
+    release_persistent_store()
+    return {"ok": True, "saved": {"baseUrl": base_url, "model": model, "dims": probe.get("dims"), "apiKey": _mask_key(key)}}
+
 def add_auto(text, user_id: str = "", metadata: dict | None = None, session: str = "", project: str = "", scope: str = "", about: str = "") -> str:
     """Distiller write: may merge/rewrite, but curated memories are put back."""
     try:
@@ -822,6 +912,8 @@ def _start_http_api() -> int:
             try:
                 if parsed.path == "/health":
                     return self._send(200, {"ok": True, "pid": os.getpid()})
+                if parsed.path == "/embed/status":
+                    return self._send(200, embed_status())
                 if parsed.path == "/panel":
                     return self._send(200, cli.panel_payload(user))
                 if parsed.path == "/list":
@@ -884,6 +976,13 @@ def _start_http_api() -> int:
                     if patch:
                         cli._update_panel_cache({mid: patch})
                     return self._send(200, {"ok": True, "result": res})
+                if parsed.path == "/embed/config":
+                    result = save_embed_config(
+                        str(payload.get("baseUrl") or ""),
+                        str(payload.get("model") or ""),
+                        str(payload.get("apiKey") or ""),
+                    )
+                    return self._send(200, result)
                 if parsed.path == "/tools/search":
                     return self._send(200, _json.loads(search(
                         str(payload.get("query") or ""),

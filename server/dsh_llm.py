@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import os
 import re
+import json
 
 
 def _dsh_home() -> str:
@@ -136,7 +137,7 @@ def credential(name: str) -> str:
         return value
     path = os.path.join(_dsh_home(), ".credentials.yaml")
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:
             text = fh.read()
     except OSError:
         return ""
@@ -184,7 +185,7 @@ def read_dsh_providers():
     """Return ``(active_key, active_model, providers_dict)`` from DSH patch files."""
     for path in _iter_patch_files():
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, "r", encoding="utf-8-sig") as fh:
                 doc = parse_yaml_subset(fh.read()) or []
         except (OSError, ValueError):
             continue
@@ -255,6 +256,17 @@ def _embed_route_file() -> str:
     return os.path.join(root, "data", "embed-route.json")
 
 
+def saved_embed_config() -> dict:
+    """Embedding settings chosen in the memory panel (highest precedence)."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(root, "data", "embed-config.json"), "r", encoding="utf-8-sig") as fh:
+            data = json.load(fh) or {}
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def remember_embed_provider(model: str, provider_key: str, base_url: str) -> None:
     """Persist which provider successfully served ``model`` embeddings."""
     if not model or not base_url:
@@ -265,7 +277,7 @@ def remember_embed_provider(model: str, provider_key: str, base_url: str) -> Non
         os.makedirs(os.path.dirname(path), exist_ok=True)
         data = {}
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, "r", encoding="utf-8-sig") as fh:
                 import json as _json
                 data = _json.load(fh) or {}
         except (OSError, ValueError):
@@ -286,7 +298,7 @@ def _remembered_embed_provider(model: str) -> str:
         return cached[0]
     try:
         import json as _json
-        with open(_embed_route_file(), "r", encoding="utf-8") as fh:
+        with open(_embed_route_file(), "r", encoding="utf-8-sig") as fh:
             data = _json.load(fh) or {}
         entry = data.get(model) or {}
         return str(entry.get("provider") or "")
@@ -294,18 +306,41 @@ def _remembered_embed_provider(model: str) -> str:
         return ""
 
 
+def _same_endpoint(left: str, right: str) -> bool:
+    return left.rstrip("/").lower() == right.rstrip("/").lower()
+
+
 def embedder_candidates(model: str = "") -> list[tuple[str, str, str]]:
-    """Ordered ``(provider_key, base_url, api_key)`` candidates for embeddings."""
-    embed_model = model or os.environ.get("MEM0_EMBED_MODEL", "bge-m3")
-    explicit_base = os.environ.get("MEM0_EMBED_BASE_URL", "")
-    explicit_key = os.environ.get("MEM0_EMBED_API_KEY", "")
-    if explicit_base and explicit_key:
-        return [("explicit", explicit_base, explicit_key)]
+    """Ordered ``(provider_key, base_url, api_key)`` candidates for embeddings.
+
+    Precedence for the pinned endpoint: the panel value saved in
+    ``data/embed-config.json`` wins, unless ``MEM0_EMBED_BASE_URL`` is set with
+    its own key. The pinned endpoint is tried first and every discovered
+    provider stays behind it, so a stale value cannot block writes forever.
+    """
+    saved = saved_embed_config()
+    embed_model = model or saved.get("model") or os.environ.get("MEM0_EMBED_MODEL", "bge-m3")
+    saved_base = str(saved.get("baseUrl") or "").rstrip("/")
+    saved_key = str(saved.get("apiKey") or "")
+    env_base = os.environ.get("MEM0_EMBED_BASE_URL", "").rstrip("/")
+    env_key = os.environ.get("MEM0_EMBED_API_KEY", "")
+
+    pinned_base, pinned_key, pinned_label = "", "", ""
+    if saved_base:
+        pinned_base, pinned_key, pinned_label = saved_base, saved_key, "saved"
+    if env_base and (env_key or not saved_base):
+        pinned_base, pinned_key, pinned_label = env_base, env_key, "explicit"
+    if pinned_base and not pinned_key:
+        _, _, pinned_providers = read_dsh_providers()
+        for prov in pinned_providers.values():
+            if isinstance(prov, dict) and _same_endpoint(str(prov.get("baseURL") or ""), pinned_base):
+                pinned_key = credential(str(prov.get("apiKeyEnv") or ""))
+                break
 
     active_key, _, providers = read_dsh_providers()
     if not providers:
-        if explicit_base or explicit_key:
-            return [("explicit", explicit_base, explicit_key)]
+        if pinned_base:
+            return [(pinned_label or "explicit", pinned_base, pinned_key or "none")]
         return []
 
     preferred_key = os.environ.get("MEM0_EMBED_PROVIDER") or _remembered_embed_provider(embed_model)
@@ -328,17 +363,28 @@ def embedder_candidates(model: str = "") -> list[tuple[str, str, str]]:
         if k not in ordered_keys:
             ordered_keys.append(k)
 
+    # When an endpoint is pinned, discovered providers keep their own base URL
+    # so they remain usable as fallbacks.
+    override_base = "" if pinned_base else env_base
     out = []
     for k in ordered_keys:
         prov = providers.get(k) or {}
         if not isinstance(prov, dict):
             continue
-        base_url = explicit_base or str(prov.get("baseURL") or "")
-        api_key = explicit_key or credential(str(prov.get("apiKeyEnv") or ""))
+        base_url = override_base or str(prov.get("baseURL") or "")
+        api_key = ("" if pinned_base else env_key) or credential(str(prov.get("apiKeyEnv") or ""))
         if base_url and api_key:
             out.append((k, base_url, api_key))
+
+    if pinned_base:
+        head = (pinned_label or "explicit", pinned_base, pinned_key or "none")
+        out = [head] + [c for c in out if not _same_endpoint(c[1], pinned_base)]
     return out
 
+
+def resolve_embed_route(model: str = "") -> list[tuple[str, str, str]]:
+    """Alias kept for callers that probe every embedding route."""
+    return embedder_candidates(model)
 
 def embedder_config(preferred_provider: str = "") -> dict:
     """Build a mem0 ``embedder`` config block.

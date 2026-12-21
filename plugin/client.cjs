@@ -585,6 +585,12 @@ function Settings(props) {
   const [draftAgent, setDraftAgent] = useState('')
   const [policy, setPolicy] = useState('delete')
   const [autoAgentNote, setAutoAgentNote] = useState(false)
+  const [embed, setEmbed] = useState(null)
+  const [embedBase, setEmbedBase] = useState('')
+  const [embedModel, setEmbedModel] = useState('bge-m3')
+  const [embedKey, setEmbedKey] = useState('')
+  const [embedMsg, setEmbedMsg] = useState('')
+  const [showEmbedForm, setShowEmbedForm] = useState(false)
   const deletedMemories = useRef(new Set())
 
   const grouped = useMemo(function () {
@@ -601,6 +607,33 @@ function Settings(props) {
 
   const activeGroup = grouped.filter(function (group) { return group.name === project })[0]
   const projectSessions = activeGroup ? activeGroup.items : []
+
+  const loadEmbed = useCallback(function () {
+    setEmbedMsg('检测中…')
+    get('/embed/status').then(function (res) {
+      if (!res) { setEmbedMsg('检测失败'); return }
+      setEmbed(res)
+      setEmbedMsg('')
+      if (res.saved && res.saved.baseUrl) setEmbedBase(res.saved.baseUrl)
+      if (res.saved && res.saved.model) setEmbedModel(res.saved.model)
+    })
+  }, [])
+
+  useEffect(function () { loadEmbed() }, [loadEmbed])
+
+  const saveEmbed = useCallback(function () {
+    if (!embedBase) { setEmbedMsg('请填写接口地址'); return }
+    setEmbedMsg('保存中…')
+    post('/embed/config', { baseUrl: embedBase, model: embedModel, apiKey: embedKey }).then(function (res) {
+      if (!res || !res.ok) { setEmbedMsg((res && res.error) || '保存失败'); return }
+      setEmbedKey('')
+      // Refresh the status without letting the transient "检测中" hide the outcome.
+      get('/embed/status').then(function (next) {
+        if (next) setEmbed(next)
+        setEmbedMsg('已保存并生效')
+      })
+    })
+  }, [embedBase, embedModel, embedKey])
 
   const loadSession = useCallback(function (id) {
     if (!id) return
@@ -919,6 +952,42 @@ function Settings(props) {
                 )
               ),
               h('div', { style: S.hint }, '检测到会话被删除/归档后，按这个策略处理它的会话级记忆。'),
+
+              h('div', { style: S.divider }),
+
+              h('div', { style: S.sectionRow },
+                h('span', { style: S.sectionTitle }, '向量化（Embedding）'),
+                h('span', { style: S.muted }, embed === null
+                  ? '检测中…'
+                  : (embed.ok
+                    ? '已就绪 · ' + ((function () { const w = (embed.candidates || []).filter(function (c) { return c.ok })[0] || {}; return (w.provider || '') + ' · ' + embed.model + ' · ' + (w.dims || '?') + ' 维' })())
+                    : '不可用，记忆无法写入')),
+                h('span', { style: S.spacer }),
+                h('button', { style: S.btn, onClick: function () { setShowEmbedForm(!showEmbedForm) } }, showEmbedForm ? '收起' : '修改'),
+                h('button', { style: S.btn, onClick: loadEmbed }, '重新检测')
+              ),
+              embed && (!embed.ok || showEmbedForm)
+                ? h('div', { style: S.section },
+                    h('div', { style: S.hint }, '记忆写入前必须先做向量化。当前对话网关不提供 /v1/embeddings，请填一个支持它的地址（例如本地 Ollama：http://127.0.0.1:11434/v1，模型 bge-m3）。'),
+                    h('input', {
+                      style: S.input, value: embedBase, placeholder: '接口地址，如 http://127.0.0.1:11434/v1',
+                      onChange: function (e) { setEmbedBase(e.target.value) },
+                    }),
+                    h('input', {
+                      style: S.input, value: embedModel, placeholder: '模型名，如 bge-m3',
+                      onChange: function (e) { setEmbedModel(e.target.value) },
+                    }),
+                    h('input', {
+                      style: S.input, type: 'password', value: embedKey, placeholder: 'API Key（留空则用 DSH 已保存的凭据）',
+                      onChange: function (e) { setEmbedKey(e.target.value) },
+                    }),
+                    h('div', { style: S.sectionRow },
+                      h('span', { style: S.hint }, embedMsg),
+                      h('span', { style: S.spacer }),
+                      h('button', { style: S.btn, onClick: saveEmbed }, '保存并生效')
+                    )
+                  )
+                : (embedMsg ? h('div', { style: S.hint }, embedMsg) : null),
 
               h('div', { style: S.divider }),
 

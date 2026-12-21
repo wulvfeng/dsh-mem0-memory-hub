@@ -218,6 +218,30 @@ export function apply(ctx, config = {}) {
     }
   }, 'dsh-mem0: mem0 service')
 
+  // Probe the embedding route once per launch so a broken endpoint shows up
+  // in the log before the first memory write fails.
+  function probeEmbeddingAtStartup() {
+    let tries = 0
+    const tick = function () {
+      tries += 1
+      if (tries > 12) return
+      httpJsonAll('/embed/status', 45000).then(function (doc) {
+        if (!doc) { setTimeout(tick, 1500); return }
+        const working = (doc.candidates || []).filter(function (c) { return c.ok })
+        if (doc.ok && working.length) {
+          debugLog('embed ready: ' + working.map(function (c) { return c.provider + '@' + (c.dims || '?') }).join(', '))
+          ctx.logger.info('dsh-mem0: embeddings ready via ' + working.map(function (c) { return c.provider }).join(', '))
+        } else {
+          debugLog('embed unavailable: ' + JSON.stringify((doc.candidates || []).map(function (c) { return { p: c.provider, ok: c.ok, e: (c.error || '').slice(0, 80) } })))
+          ctx.logger.warn('dsh-mem0: no embeddings endpoint works; open the memory panel settings to configure one')
+        }
+      })
+    }
+    setTimeout(tick, 2500)
+  }
+
+  probeEmbeddingAtStartup()
+
   function memoryPort(forceFresh) {
     const now = Date.now()
     if (!forceFresh && cachedPort > 0 && now - cachedPortAt < 10000) return cachedPort
@@ -495,6 +519,23 @@ export function apply(ctx, config = {}) {
 
   function httpPort(forceFresh) { return memoryPort(forceFresh) }
 
+  function httpJsonAll(path, timeoutMs) {
+    return new Promise(function (resolve) {
+      const port = httpPort()
+      if (!port) return resolve(null)
+      const req = http.get({ host: '127.0.0.1', port: port, path: path, agent: loopbackAgent, timeout: timeoutMs || 20000 }, function (res) {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', function (chunk) { body += chunk })
+        res.on('end', function () {
+          try { resolve(JSON.parse(body)) } catch (error) { resolve(null) }
+        })
+      })
+      req.on('timeout', function () { req.destroy(); resolve(null) })
+      req.on('error', function () { cachedPort = 0; resolve(null) })
+    })
+  }
+
   function httpJson(path, timeoutMs) {
     return new Promise(function (resolve) {
       const port = httpPort()
@@ -514,6 +555,36 @@ export function apply(ctx, config = {}) {
       })
       req.on('timeout', function () { req.destroy(); resolve(null) })
       req.on('error', function () { cachedPort = 0; resolve(null) })
+    })
+  }
+
+  function httpJsonPostAll(path, data, timeoutMs) {
+    return new Promise(function (resolve) {
+      const port = httpPort()
+      if (!port) return resolve(null)
+      const payload = Buffer.from(JSON.stringify(data || {}), 'utf8')
+      const req = http.request({
+        host: '127.0.0.1',
+        port: port,
+        path: path,
+        method: 'POST',
+        agent: loopbackAgent,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': payload.length,
+        },
+        timeout: timeoutMs || 20000,
+      }, function (res) {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', function (chunk) { body += chunk })
+        res.on('end', function () {
+          try { resolve(JSON.parse(body)) } catch (error) { resolve(null) }
+        })
+      })
+      req.on('timeout', function () { req.destroy(); resolve(null) })
+      req.on('error', function () { cachedPort = 0; resolve(null) })
+      req.end(payload)
     })
   }
 
@@ -1039,6 +1110,16 @@ export function apply(ctx, config = {}) {
               ok = false
             }
             return send(res, ok ? 200 : 500, { ok: ok, path: file })
+          }
+          if (path === '/embed/status') {
+            const data = await httpJsonAll('/embed/status', 120000)
+            return send(res, data ? 200 : 500, data || { ok: false, error: 'embedding probe failed' })
+          }
+          if (path === '/embed/config' && req.method === 'POST') {
+            const body = await readBody(req)
+            const data = await httpJsonPostAll('/embed/config', body, 60000)
+            if (data && data.ok) invalidatePanel()
+            return send(res, data && data.ok ? 200 : 500, data || { ok: false, error: 'save failed' })
           }
           if (path === '/settings') {
             if (req.method === 'GET') {
