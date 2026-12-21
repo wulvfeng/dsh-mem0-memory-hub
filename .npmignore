@@ -1,0 +1,14 @@
+node_modules/
+**/node_modules/
+**/__pycache__/
+*.pyc
+*.pyo
+data/
+pylibs/
+runtime/
+scripts/
+index.json
+.tmp*/
+.pipcache/
+_backup*/
+*.tgz
