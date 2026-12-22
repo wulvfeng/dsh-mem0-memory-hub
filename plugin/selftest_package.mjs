@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Packaging test: the shipped tarball must contain every manifest the runtime
  * looks for, and the copy extracted from that tarball must resolve them.
  *
@@ -93,7 +93,7 @@ try {
   walk(packed, '')
   for (const required of ['plugin/setup.cjs', 'plugin/index.js', 'server/mem0_mcp_server.py',
     'plugin/requirements-wiki.txt', 'plugin/requirements-mem0.txt',
-    'plugin/cli-runner.cjs', 'plugin/service.cjs']) {
+    'plugin/cli-runner.cjs', 'plugin/service.cjs', 'plugin/request-recovery.cjs']) {
     check('extracted package contains ' + required, shipped.includes(required))
   }
 

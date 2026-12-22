@@ -10,7 +10,6 @@
  * plugin loads even when the harness package resolution changes.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import http from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, promises as fsPromises, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -20,10 +19,10 @@ import z from '@deepseek-ai/schemastery'
 import setup from './setup.cjs'
 import cliRunner from './cli-runner.cjs'
 import service from './service.cjs'
+import recovery from './request-recovery.cjs'
 
 export const name = 'dsh-mem0'
 export const inject = ['tools']
-const loopbackAgent = new http.Agent({ keepAlive: true, maxSockets: 8 })
 
 // Resolve the install root from this file's own location instead of a
 // hard-coded developer path. Layout: <root>/plugin/index.js + <root>/server/.
@@ -326,41 +325,24 @@ export function apply(ctx, config = {}) {
     return port
   }
 
-  function memoryRequest(path, payload, retried) {
-    return new Promise(function (resolve, reject) {
-      if (installingDeps) {
-        return resolve({ ok: false, error: 'mem0 Python dependencies are installing in the background; please retry shortly.' })
-      }
-      // Same recovery as the httpJson helpers: when a retry is in progress the
-      // port used by the failed attempt is dropped before asking for a new one.
-      const port = ensureService(retried ? cachedPort : 0)
-      if (!port) {
-        return reject(new Error('mem0 service is not ready'))
-      }
-      const body = JSON.stringify(payload || {})
-      const req = http.request({
-        host: '127.0.0.1', port: port, path: path, method: 'POST', timeout: 30000,
-        agent: loopbackAgent,
-        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
-      }, function (res) {
-        let raw = ''
-        res.setEncoding('utf8')
-        res.on('data', function (chunk) { raw += chunk })
-        res.on('end', function () {
-          try { resolve(JSON.parse(raw)) } catch (error) { reject(error) }
-        })
-      })
-      req.on('timeout', function () { req.destroy(new Error('mem0 service timed out')) })
-      req.on('error', async function (err) {
-        if (!retried) {
-          invalidatePort()
-          const next = await recoverService(port)
-          if (next && next !== port) return memoryRequest(path, payload, true).then(resolve, reject)
-        }
-        reject(err)
-      })
-      req.write(body)
-      req.end()
+  function memoryRequest(path, payload) {
+    if (installingDeps) {
+      return Promise.resolve({ ok: false, error: 'mem0 Python dependencies are installing in the background; please retry shortly.' })
+    }
+    // Delegates to request-recovery.cjs: one request, one verified-port retry.
+    // The retry uses the port recovery just proved healthy, even when it is the
+    // same number (a service restarting in place is the common case), and never
+    // invalidates that port again.
+    return recovery.requestWithRecovery({
+      path: path,
+      method: 'POST',
+      body: payload || {},
+      timeoutMs: 30000,
+      ensure: function () { return ensureService(0) },
+      recover: function (stalePort) { return recoverService(stalePort) },
+    }).then(function (result) {
+      if (result.ok && result.doc) return result.doc
+      throw new Error(result.error || 'mem0 service is not ready')
     })
   }
 
@@ -625,6 +607,10 @@ export function apply(ctx, config = {}) {
     const next = await service.ensureService({
       state: portState,
       stalePort: stalePort || 0,
+      // The Python service answers /health with { ok: true, pid }, which is the
+      // only proof the port still belongs to it rather than to some other
+      // local process that reused the number.
+      verify: { timeoutMs: 2000 },
       start: function () {
         try { return startService() } catch (error) { return null }
       },
@@ -646,71 +632,36 @@ export function apply(ctx, config = {}) {
    * and restarting - the same recovery memoryRequest uses - so a crash does
    * not permanently break the panel.
    */
-  function httpGetJson(path, timeoutMs, raw, retried) {
-    return new Promise(function (resolve) {
-      const port = ensureService(retried ? cachedPort : 0)
-      if (!port) return resolve(null)
-      const req = http.get({ host: '127.0.0.1', port: port, path: path, agent: loopbackAgent, timeout: timeoutMs || 20000 }, function (res) {
-        let body = ''
-        res.setEncoding('utf8')
-        res.on('data', function (chunk) { body += chunk })
-        res.on('end', function () {
-          let doc = null
-          try { doc = JSON.parse(body) } catch (error) { doc = null }
-          if (raw) return resolve(doc)
-          resolve(doc && doc.ok ? doc : null)
-        })
-      })
-      req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', async function () {
-        if (!retried) {
-          invalidatePort()
-          const next = await recoverService(port)
-          if (next && next !== port) return httpGetJson(path, timeoutMs, raw, true).then(resolve, resolve)
-        }
-        resolve(null)
-      })
+  // Both helpers delegate to request-recovery.cjs so the panel and the memory
+  // tools share one retry rule: any verified port is retried once, including
+  // the same number.
+  function httpGetJson(path, timeoutMs, raw) {
+    return recovery.requestWithRecovery({
+      path: path,
+      method: 'GET',
+      timeoutMs: timeoutMs || 20000,
+      ensure: function () { return ensureService(0) },
+      recover: function (stalePort) { return recoverService(stalePort) },
+    }).then(function (result) {
+      if (!result.ok || !result.doc) return null
+      if (raw) return result.doc
+      return result.doc.ok ? result.doc : null
     })
   }
 
-  /** Shared POST helper with the same service recovery semantics. */
-  function httpPostJson(path, data, timeoutMs, raw, retried) {
-    return new Promise(function (resolve) {
-      const port = ensureService(retried ? cachedPort : 0)
-      if (!port) return resolve(null)
-      const payload = Buffer.from(JSON.stringify(data || {}), 'utf8')
-      const req = http.request({
-        host: '127.0.0.1',
-        port: port,
-        path: path,
-        method: 'POST',
-        agent: loopbackAgent,
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          'content-length': payload.length,
-        },
-        timeout: timeoutMs || 20000,
-      }, function (res) {
-        let body = ''
-        res.setEncoding('utf8')
-        res.on('data', function (chunk) { body += chunk })
-        res.on('end', function () {
-          let doc = null
-          try { doc = JSON.parse(body) } catch (error) { doc = null }
-          if (raw) return resolve(doc)
-          resolve(doc && doc.ok ? doc : null)
-        })
-      })
-      req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', async function () {
-        if (!retried) {
-          invalidatePort()
-          const next = await recoverService(port)
-          if (next && next !== port) return httpPostJson(path, data, timeoutMs, raw, true).then(resolve, resolve)
-        }
-        resolve(null)
-      })
-      req.end(payload)
+  /** Shared POST helper with the same recovery semantics. */
+  function httpPostJson(path, data, timeoutMs, raw) {
+    return recovery.requestWithRecovery({
+      path: path,
+      method: 'POST',
+      body: data || {},
+      timeoutMs: timeoutMs || 20000,
+      ensure: function () { return ensureService(0) },
+      recover: function (stalePort) { return recoverService(stalePort) },
+    }).then(function (result) {
+      if (!result.ok || !result.doc) return null
+      if (raw) return result.doc
+      return result.doc.ok ? result.doc : null
     })
   }
 

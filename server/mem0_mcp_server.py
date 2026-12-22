@@ -754,13 +754,14 @@ def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
         wiki = _wiki()
         sid = current_session(session)
         proj = current_project(project)
-        if sid:
-            # A session-scoped memory belongs to the project that session was
-            # opened in, whatever project a caller passed. The panel sends the
-            # project it happens to have selected, which in a multi-project
-            # install is often a different one - the memory would then be filed
-            # under that project and become invisible to auto/all queries made
-            # from the session it was written in.
+        # Only a SESSION-scoped memory is tied to the session's own project. A
+        # project- or global-scoped write must respect the project the caller
+        # named: `memory_add(scope="project", project="beta")` from a session
+        # that happens to live in alpha belongs in beta, and `mem0.cmd add
+        # --project beta` must not silently land in alpha. Note that `sid` is
+        # populated even when no session was passed (it falls back to the most
+        # recently active one), so it cannot be used as the trigger.
+        if scope == "session" and sid:
             own = _project_name(_cwd_for_session(sid))
             if own:
                 proj = own
@@ -1056,7 +1057,12 @@ def migrate_mem0_to_wiki(force: bool = False) -> dict:
     with _MIGRATION_LOCK:
         wiki = _wiki()
         previous = _storage_settings().get("migration") or {}
-        if not force and previous.get("state") in ("done", "skipped", "running"):
+        # "running" only blocks while it plausibly is: a crash mid-migration
+        # would otherwise wedge every later attempt forever.
+        stuck_running = (previous.get("state") == "running"
+                         and int(time.time()) - int(previous.get("at") or 0) > 600)
+        if (not force and previous.get("state") in ("done", "skipped", "running")
+                and not stuck_running):
             return {"ok": True, "skipped": True, "reason": previous.get("state"),
                     "migrated": previous.get("migrated", 0)}
         _mark_migration({"state": "running", "at": int(time.time())})
@@ -1071,10 +1077,17 @@ def migrate_mem0_to_wiki(force: bool = False) -> dict:
         except Exception as exc:
             error = type(exc).__name__ + ": " + str(exc)[:200]
         if not items:
+            # "failed" is a transient condition (store busy, credentials not
+            # ready, ...). Mark it retryable so the caller keeps trying; only a
+            # clean "nothing to migrate" is final.
+            retryable = bool(error)
             state = {"state": "skipped" if not error else "failed", "at": int(time.time()),
-                     "migrated": 0, "error": error}
+                     "migrated": 0, "error": error, "retryable": retryable}
             _mark_migration(state)
-            return {"ok": not error, **state}
+            payload = {"ok": not error, **state}
+            if retryable:
+                payload["retryable"] = True
+            return payload
         migrated = 0
         skipped = 0
         for item in items:
@@ -1731,26 +1744,37 @@ if __name__ == "__main__":
                 pass
 
         def _migration_retry_loop():
-            """Retry the first-run migration after dependencies arrive.
+            """Keep trying the first-run migration while it can still succeed.
 
-            The plugin installs mem0's packages in the background while this
-            process is already running, so the one attempt in _warmup can lose
-            the race. Nothing else would ever call it again until a restart.
-            ensure_wiki_migrated() is a no-op once the vault holds data or the
-            outcome is recorded, so polling here is cheap.
+            Two things can make the single attempt in _warmup miss:
+              - the plugin is still installing mem0's packages in the
+                background, and
+              - the backend is switched to an empty wiki at runtime, which the
+                startup check never saw because it read "mem0" back then.
+            So this loop is backend-agnostic and re-reads the backend each
+            cycle. ensure_wiki_migrated() is a cheap no-op once the vault holds
+            data or the outcome is recorded.
             """
             interval = float(os.environ.get("MEM0_MIGRATION_RETRY_SEC", "60"))
-            if interval <= 0 or storage_backend() != "wiki":
+            if interval <= 0:
                 return
+            attempt = 0
             while True:
                 time.sleep(interval)
+                attempt += 1
                 try:
+                    if storage_backend() != "wiki":
+                        continue
                     result = ensure_wiki_migrated()
                 except Exception:
+                    # A transient failure is retried; the loop is the retry.
                     continue
-                # retryable is only set while mem0 is still missing: keep
-                # polling until the background install lands.
+                # retryable is set while mem0's dependencies are still missing.
                 if not result.get("retryable"):
+                    return
+                # Give up only after a long, bounded number of attempts so a
+                # permanently broken install does not poll forever.
+                if attempt > 240:
                     return
 
         threading.Thread(target=_warmup, daemon=True, name="mem0-warmup").start()

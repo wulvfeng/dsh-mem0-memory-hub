@@ -472,6 +472,33 @@ function SessionsView(props) {
 
 
 
+/**
+ * Build the /add request body for one scope.
+ *
+ * Kept as a pure function so the rules can be tested without a DOM:
+ * - session: sends `session` only; the store derives the project from it.
+ * - project: requires and sends `project`.
+ * - global: sends neither - a global memory belongs to no project, and
+ *   demanding one made the dialog unusable on an empty vault.
+ */
+function buildAddPayload(input) {
+  const text = String((input && input.text) || '').trim()
+  const scope = String((input && input.scope) || 'project')
+  const about = String((input && input.about) || 'user')
+  const project = String((input && input.project) || '')
+  const session = String((input && input.session) || '')
+  if (!text) return { error: '请先填写记忆内容' }
+  if (scope === 'session') {
+    if (!session) return { error: '没有可用的当前会话，请先打开一个会话，或改选「本项目」/「全局」' }
+    return { payload: { text: text, scope: scope, about: about, session: session } }
+  }
+  if (scope === 'global') {
+    return { payload: { text: text, scope: scope, about: about } }
+  }
+  if (!project) return { error: '请选择项目，或改选「全局」' }
+  return { payload: { text: text, scope: scope, about: about, project: project } }
+}
+
 function AddDialog(props) {
   const [text, setText] = useState('')
   const [scope, setScope] = useState('project')
@@ -494,23 +521,16 @@ function AddDialog(props) {
   const save = useCallback(function () {
     if (!text.trim()) return
     setError('')
-    const payload = { text: text.trim(), scope: scope, about: about }
-    if (scope === 'session') {
-      // Deliberately no project: the store files a session memory under the
-      // project that session belongs to. Sending the dialog's default project
-      // would misfile it whenever more than one project is known.
-      if (!session) {
-        setError('没有可用的当前会话，请先打开一个会话，或改选「本项目」')
-        return
-      }
-      payload.session = session
-    } else {
-      if (!project) {
-        setError('请选择项目，或改选「全局」')
-        return
-      }
-      payload.project = project
+    // Scope decides what the request may carry:
+    //   session -> only the session; the store derives the project from it
+    //   project -> requires and sends a project
+    //   global  -> sends neither (it belongs to no project)
+    const built = buildAddPayload({ text: text, scope: scope, about: about, project: project, session: session })
+    if (built.error) {
+      setError(built.error)
+      return
     }
+    const payload = built.payload
     setBusy(true)
     post('/add', payload).then(function (res) {
       setBusy(false)
@@ -548,10 +568,18 @@ function AddDialog(props) {
               h('option', { value: 'project' }, '本项目'),
               h('option', { value: 'global' }, '全局')
             ),
-            scope === 'project' && props.projects.length
-              ? h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) } },
-                  props.projects.map(function (name) { return h('option', { key: name, value: name }, name) })
-                )
+            // Always offer a project when one is required: on an empty vault
+            // props.projects is empty, and hiding the control left the user
+            // unable to save a project-level memory at all.
+            scope === 'project'
+              ? (props.projects.length
+                ? h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) } },
+                    props.projects.map(function (name) { return h('option', { key: name, value: name }, name) })
+                  )
+                : h('input', {
+                    style: S.input, value: project, placeholder: '项目名，如 dsh-mem0-memory-hub',
+                    onChange: function (e) { setProject(e.target.value) },
+                  }))
               : null,
             h('select', { style: S.select, value: about, onChange: function (e) { setAbout(e.target.value) } },
               h('option', { value: 'user' }, '关于我'),
@@ -1669,9 +1697,15 @@ function MemoryPanel() {
 
   const projectNames = useMemo(function () {
     const names = {}
-    for (const row of rows) if (row.project) names[row.project] = (names[row.project] || 0) + 1
+    // Memory rows are the primary source, but a brand-new vault has none while
+    // its sessions still belong to real projects. Include those so a project
+    // can be chosen before the first memory exists.
+    for (const row of rows) if (row.project) names[row.project] = (names[row.project] || 0) + 1000
+    for (const item of sessions) {
+      if (item && item.project) names[item.project] = (names[item.project] || 0) + 1
+    }
     return Object.keys(names).sort(function (a, b) { return names[b] - names[a] })
-  }, [rows])
+  }, [rows, sessions])
 
   const allKeys = useMemo(function () {
     const keys = tree.globals.length ? ['global'] : []
@@ -2077,6 +2111,9 @@ function MemoryPanel() {
 
 exports.name = 'dsh-mem0'
 exports.inject = ['slots', 'locale']
+// Exported for the payload tests: the scope rules must be verified as code,
+// not by grepping the bundle.
+exports.buildAddPayload = buildAddPayload
 
 exports.apply = function apply(ctx) {
   ctx.effect(function () { return ctx.locale.register(NS, DICT) }, 'dsh-mem0: locale')

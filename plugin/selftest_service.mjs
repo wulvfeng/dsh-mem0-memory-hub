@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Service recovery test: a stale port file must not make the plugin believe a
  * dead service is alive.
  *
@@ -14,7 +14,8 @@
  */
 import { createRequire } from 'node:module'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:net'
+import { createServer as createNetServer } from 'node:net'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -31,7 +32,7 @@ function check(name, cond, detail) {
 /** Ask the OS for a TCP port nobody is listening on. */
 function freePort() {
   return new Promise((resolve) => {
-    const server = createServer()
+    const server = createNetServer()
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address()
       server.close(() => resolve(port))
@@ -89,7 +90,17 @@ try {
   check('cooldown reports itself', state3.coolingDown() === true)
 
   // --- a healthy service is used as-is ----------------------------------
-  const liveServer = createServer((socket) => socket.end())
+  // A real HTTP listener that answers the identifying /health shape: a bare
+  // TCP connect is no longer enough to trust a port.
+  const liveServer = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json')
+    if (req.url === '/health') {
+      res.end(JSON.stringify({ ok: true, pid: process.pid }))
+      return
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ ok: false }))
+  })
   const livePort = await new Promise((resolve) => {
     liveServer.listen(0, '127.0.0.1', () => resolve(liveServer.address().port))
   })
@@ -99,25 +110,31 @@ try {
     let starts4 = 0
     const port4 = await service.ensureService({
       state: state4,
+      verify: { timeoutMs: 2000 },
       start: () => { starts4 += 1; return null },
     })
-    check('a listening service is reused', port4 === livePort, port4)
+    check('a healthy service is reused', port4 === livePort, port4)
     check('no restart when the service is healthy', starts4 === 0, starts4)
   } finally {
-    await new Promise((resolve) => liveServer.close(resolve))
+    await new Promise((resolve) => { liveServer.close(); liveServer.closeAllConnections?.(); resolve() })
   }
 
   // --- probePort distinguishes listening from dead ----------------------
   const dead = await freePort()
   check('probePort rejects a closed port', (await service.probePort(dead, 500)) === false)
-  const probeServer = createServer((socket) => socket.end())
+  const probeServer = createNetServer((socket) => socket.end())
   const probePort = await new Promise((resolve) => {
     probeServer.listen(0, '127.0.0.1', () => resolve(probeServer.address().port))
   })
   try {
     check('probePort accepts a listening port', (await service.probePort(probePort, 1000)) === true)
+    // A bare listener is NOT our service: identity requires /health.
+    check('verifyPort rejects a listener that is not the service',
+      (await service.verifyPort(probePort, { timeoutMs: 1000 })) === false)
+    check('verifyPort accepts a TCP-only listener when explicitly allowed',
+      (await service.verifyPort(probePort, { timeoutMs: 1000, allowConnectOnly: true })) === true)
   } finally {
-    await new Promise((resolve) => probeServer.close(resolve))
+    await new Promise((resolve) => { probeServer.close(); probeServer.closeAllConnections?.(); resolve() })
   }
 
   // --- an unreadable port file is treated as absent ---------------------

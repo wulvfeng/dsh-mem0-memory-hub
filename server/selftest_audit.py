@@ -382,6 +382,39 @@ def main() -> int:
         check("project A cannot see it",
               all("只有会话 B 能看到的内容" not in m for m in seen_a), seen_a)
 
+    # ------------------------------------------------- explicit project wins
+    # A project- or global-scoped write must respect the project the caller
+    # named, even when the active session belongs to another one. Only a
+    # session-scoped write is tied to its session's project.
+    if log_a and log_b:
+        bind("projA", "sess-a")
+        explicit = json.loads(srv.add("显式指定 beta 的项目级记忆", session="sess-a",
+                                      project="projB", scope="project", about="user"))
+        rows = (explicit.get("result") or {}).get("results") or []
+        got = rows[0]["metadata"]["project"] if rows else None
+        check("explicit project is honoured for project scope", got == "projB", got)
+
+        # No session passed at all: the active session (projA) must not leak in.
+        no_session = json.loads(srv.add("未传会话的项目级记忆", project="projB",
+                                        scope="project", about="user"))
+        rows = (no_session.get("result") or {}).get("results") or []
+        got = rows[0]["metadata"]["project"] if rows else None
+        check("explicit project wins without a session argument", got == "projB", got)
+
+        # A session-scoped write still follows the session, not the caller.
+        forced = json.loads(srv.add("会话级记忆应当跟随会话", session="sess-a",
+                                    project="projB", scope="session", about="user"))
+        rows = (forced.get("result") or {}).get("results") or []
+        got = rows[0]["metadata"]["project"] if rows else None
+        check("session scope still follows its own session", got == "projA", got)
+
+        # A global memory belongs to no project at all.
+        glob = json.loads(srv.add("全局记忆不应带项目", project="projB",
+                                  scope="global", about="user"))
+        rows = (glob.get("result") or {}).get("results") or []
+        got = rows[0]["metadata"]["project"] if rows else "missing"
+        check("global memory carries no project", got == "", got)
+
     # --------------------------------------------------- user id consistency
     # ingest and backfill used to ignore --user, so a write landed under
     # DEFAULT_USER while reads used the configured id.

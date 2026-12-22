@@ -17,6 +17,7 @@
     "setup.cjs",
     "cli-runner.cjs",
     "service.cjs",
+    "request-recovery.cjs",
     "requirements.txt",
     "requirements-wiki.txt",
     "requirements-mem0.txt",

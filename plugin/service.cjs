@@ -11,6 +11,7 @@
 'use strict'
 
 const { existsSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
+const http = require('node:http')
 const net = require('node:net')
 
 const DEFAULT_COOLDOWN_MS = 5000
@@ -97,6 +98,62 @@ function probePort(port, timeoutMs) {
 }
 
 /**
+ * Confirm a port is served by OUR service, not just by something listening.
+ *
+ * A bare TCP connect is not enough: if the old port number was reused by an
+ * unrelated local process, the plugin would send memory reads and writes to
+ * it. The Python service answers GET /health with JSON that identifies itself,
+ * so require that shape before trusting the port.
+ */
+function probeHealth(port, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!port) return resolve(false)
+    const target = {
+      host: '127.0.0.1',
+      port: port,
+      path: '/health',
+      timeout: timeoutMs || PROBE_TIMEOUT_MS,
+      // No pooled connection: a lingering socket would keep short-lived
+      // callers (and tests) alive after the answer arrived.
+      agent: false,
+    }
+    const req = http.get(target, (res) => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => { if (body.length < 4096) body += chunk })
+      res.on('end', () => {
+        try {
+          const doc = JSON.parse(body)
+          // pid is what the mem0 service reports; its presence is the identity.
+          resolve(Boolean(doc && doc.ok === true && typeof doc.pid === 'number'))
+        } catch (error) {
+          resolve(false)
+        }
+      })
+    })
+    req.on('timeout', () => { req.destroy(); resolve(false) })
+    req.on('error', () => resolve(false))
+  })
+}
+
+/**
+ * Verify a port before trusting it.
+ *
+ * Prefers the identifying /health response and falls back to a TCP connect
+ * only when the caller explicitly accepts a weaker check (used for servers in
+ * tests that do not implement /health).
+ */
+async function verifyPort(port, options) {
+  const opts = options || {}
+  const timeout = opts.timeoutMs || PROBE_TIMEOUT_MS
+  if (await probeHealth(port, timeout)) return true
+  if (opts.allowConnectOnly === false) return false
+  if (opts.allowConnectOnly) return probePort(port, timeout)
+  // Default: a listening service that does not answer /health is not ours.
+  return false
+}
+
+/**
  * Return a usable port, starting the service when none is usable.
  *
  * A port that was just proven dead is dropped first, so the restart cannot
@@ -108,11 +165,12 @@ async function ensureService(options) {
   const state = options.state
   const start = options.start || function () {}
   const stalePort = options.stalePort || 0
+  const verify = options.verify || {}
   if (stalePort) state.invalidate()
   const existing = state.read(!!stalePort)
   if (existing) {
     // The file can outlive the process, so verify before trusting it.
-    if (await probePort(existing)) return existing
+    if (await verifyPort(existing, verify)) return existing
     state.invalidate()
   }
   if (state.coolingDown()) return 0
@@ -126,11 +184,11 @@ async function ensureService(options) {
     state.markFailed()
     return 0
   }
-  // Give the new process a moment to write its port file.
+  // Give the new process a moment to write its port file and answer.
   for (let attempt = 0; attempt < 40; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 100))
     const port = state.read(true)
-    if (port && await probePort(port)) return port
+    if (port && await verifyPort(port, verify)) return port
   }
   state.markFailed()
   return 0
@@ -139,6 +197,8 @@ async function ensureService(options) {
 module.exports = {
   createPortState,
   probePort,
+  probeHealth,
+  verifyPort,
   ensureService,
   DEFAULT_COOLDOWN_MS,
 }

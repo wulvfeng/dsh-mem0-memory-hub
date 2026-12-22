@@ -682,6 +682,10 @@ def write_memory(text: str, scope: str, project: str, session: str, about: str,
                 continue
             if key not in meta and value not in (None, ""):
                 meta[key] = value
+    # A global memory belongs to no project: keeping one would make it show up
+    # in per-project views that filter on the project field.
+    if meta.get("scope") == "global":
+        meta["project"] = ""
     directory = _dir_for(scope, project, session)
     with _WRITE_LOCK:
         os.makedirs(directory, exist_ok=True)

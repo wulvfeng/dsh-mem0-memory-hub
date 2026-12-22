@@ -99,7 +99,9 @@ mem0.cmd health                       # 断链 / 孤立页面
 
 **运行时切到 mem0**：面板切换前会先检查 mem0 依赖。缺失时不会假装成功，而是启动后台安装并返回 409 与缺失的包名，装完再切一次即可；`GET /mem0/api/storage` 的 `deps` 字段能查到当前的安装状态。
 
-**自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，服务启动时会在后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。mem0 依赖是后台安装的，可能与这次尝试赛跑，所以服务会**持续重试**（默认 60 秒一次，`MEM0_MIGRATION_RETRY_SEC=0` 可关闭），直到库里有了数据或迁移完成。想重来用 `mem0.cmd migrate --force`。
+**自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，服务启动时会在后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。
+
+依赖是后台安装的，可能与这次尝试赛跑；也可能你是以 `mem0` 启动、运行中才切到空 wiki。两种情况都由一个常驻检查覆盖：每 60 秒（`MEM0_MIGRATION_RETRY_SEC=0` 关闭）重新读取一次当前后端，遇到可重试的失败（mem0 未装、存储暂不可用）就继续尝试，直到库里有数据或迁移完成。想重来用 `mem0.cmd migrate --force`。
 
 > `expire`（过期时间）只在 `mem0` 后端可用；`wiki` 后端没有 TTL 概念，会直接提示。
 
@@ -486,7 +488,9 @@ dsh-mem0-memory-hub/
 │   ├── selftest_migrate_schema.py # 旧 index.db 升级后 turn/tags 回填
 │   ├── selftest_plugin.mjs       # 面板路由、请求安全边界、依赖判定、runCli 真实调用（node）
 │   ├── selftest_package.mjs      # 真实 npm pack：产物含全部依赖清单（node）
-│   └── selftest_service.mjs      # 端口失效与崩溃恢复（node）
+│   ├── selftest_service.mjs      # 端口失效、身份校验与冷却（node）
+│   ├── selftest_recovery.mjs     # 请求失败后的重试：同端口/不同端口恢复（node）
+│   └── selftest_client_payload.mjs # 新建记忆弹窗的 scope/payload 规则（node）
 ├── sitepatch/sitecustomize.py    # 让 pip 在受限沙箱中可写
 ├── skill/SKILL.md                # 给 agent 的记忆使用技能
 ├── AGENTS-workspace.md           # 工作区约定示例（可并入自己的 AGENTS.md）
