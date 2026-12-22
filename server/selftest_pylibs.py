@@ -83,6 +83,36 @@ report["server_before_pylibs"] = sys.path.index(server_dir) < sys.path.index(srv
 report["win32_present"] = os.path.join(srv.PYLIBS, "win32") in sys.path
 report["win32_lib_present"] = os.path.join(srv.PYLIBS, "win32", "lib") in sys.path
 
+# --- DLL directory registration (Windows only) ---------------------------
+# pywin32 ships native DLLs under pylibs/pywin32_system32. Registering that
+# directory must happen once: os.add_dll_directory returns a handle whose only
+# attribute is .path, so the old de-duplication (which read .name) never matched
+# and appended a handle on every activation.
+report["platform"] = sys.platform
+report["has_add_dll_directory"] = hasattr(os, "add_dll_directory")
+if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+    dll_dir = os.path.join(srv.PYLIBS, "pywin32_system32")
+    os.makedirs(dll_dir, exist_ok=True)
+    srv._PYLIBS_DLL_DIR = dll_dir
+    srv._DLL_HANDLES.clear()
+    srv._DLL_DIRS.clear()
+
+    srv._activate_pylibs()
+    report["dll_after_first"] = len(srv._DLL_HANDLES)
+    srv._activate_pylibs()
+    srv._activate_pylibs()
+    report["dll_after_repeat"] = len(srv._DLL_HANDLES)
+    report["dll_dirs_registered"] = len(srv._DLL_DIRS)
+    report["dll_handle_attrs"] = [sorted(
+        a for a in dir(h) if not a.startswith("_")) for h in srv._DLL_HANDLES]
+    report["dll_dir_is_registered"] = (
+        os.path.normcase(os.path.abspath(dll_dir)) in srv._DLL_DIRS)
+    # A genuinely different directory must still be registered once.
+    other = os.path.join(srv.PYLIBS, "other_dlls")
+    os.makedirs(other, exist_ok=True)
+    report["new_dir_added"] = srv._register_dll_dir(other)
+    report["new_dir_added_again"] = srv._register_dll_dir(other)
+
 # A package whose files exist but whose import raises must surface the real
 # error rather than be reported as missing.
 broken = os.path.join(srv.PYLIBS, "pylibs_broken_pkg")
@@ -102,6 +132,9 @@ print(json.dumps(report))
 
 
 def main() -> int:
+    # Recorded before anything runs: a normal install legitimately has a pylibs
+    # directory, so the test only proves it does not change that.
+    real_pylibs_before = os.path.isdir(os.path.join(ROOT, "pylibs"))
     work = tempfile.mkdtemp(prefix="mem0-pylibs-")
     try:
         # A scratch root with a copy of the server modules and NO pylibs.
@@ -161,9 +194,39 @@ def main() -> int:
               "simulated native dependency failure" in payload["broken_import"],
               payload["broken_import"])
 
-        # The real checkout must be untouched by this run.
-        check("the real checkout's pylibs was not created",
-              not os.path.isdir(os.path.join(ROOT, "pylibs")))
+        # --- DLL directory registration -----------------------------------
+        if payload.get("platform") == "win32" and payload.get("has_add_dll_directory"):
+            check("the DLL directory is registered on the first activation",
+                  payload["dll_after_first"] == 1, payload["dll_after_first"])
+            check("repeated activation does not register it again",
+                  payload["dll_after_repeat"] == payload["dll_after_first"],
+                  {"first": payload["dll_after_first"], "after": payload["dll_after_repeat"]})
+            check("only one directory is tracked",
+                  payload["dll_dirs_registered"] == 1, payload["dll_dirs_registered"])
+            check("the registered directory is recorded by path",
+                  payload["dll_dir_is_registered"] is True)
+            check("handles expose .path, which is why .name never matched",
+                  all("path" in attrs for attrs in payload["dll_handle_attrs"]),
+                  payload["dll_handle_attrs"])
+            check("a different directory is still registered",
+                  payload["new_dir_added"] is True)
+            check("and registering it twice is a no-op",
+                  payload["new_dir_added_again"] is False)
+        else:
+            # Not skipped silently: state why, and assert nothing was faked.
+            print("skip  DLL directory registration "
+                  "(platform=%s, add_dll_directory=%s): Windows-only"
+                  % (payload.get("platform"), payload.get("has_add_dll_directory")))
+            check("no DLL state was produced off Windows",
+                  "dll_after_first" not in payload)
+
+        # The run must not change whether the real checkout has a pylibs
+        # directory. It may legitimately exist (a normal install creates it),
+        # so only the absence of change is asserted - never that it is missing.
+        check("the real checkout's pylibs existence is unchanged by the run",
+              os.path.isdir(os.path.join(ROOT, "pylibs")) == real_pylibs_before,
+              {"before": real_pylibs_before,
+               "after": os.path.isdir(os.path.join(ROOT, "pylibs"))})
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

@@ -26,9 +26,30 @@ if HERE not in sys.path:
 _PYLIBS_DIRS = (PYLIBS, os.path.join(PYLIBS, "win32"), os.path.join(PYLIBS, "win32", "lib"))
 _PYLIBS_DLL_DIR = os.path.join(PYLIBS, "pywin32_system32")
 
-# DLL directories already handed to the loader. os.add_dll_directory returns a
-# handle that must stay referenced while the DLLs are in use.
+# DLL directories already handed to the loader.
+#
+# os.add_dll_directory returns a `_AddedDllDirectory` whose only attribute is
+# `.path` - reading `.name` (as earlier code did) always yielded None, so the
+# duplicate check never matched and every activation appended another handle.
+# Registration is therefore tracked by an explicit set of paths; the handles are
+# kept referenced separately because dropping them removes the directory.
 _DLL_HANDLES = []
+_DLL_DIRS = set()
+
+
+def _register_dll_dir(path: str) -> bool:
+    """Register a DLL search directory once; returns True when newly added."""
+    if not os.path.isdir(path) or not hasattr(os, "add_dll_directory"):
+        return False
+    key = os.path.normcase(os.path.abspath(path))
+    if key in _DLL_DIRS:
+        return False
+    try:
+        _DLL_HANDLES.append(os.add_dll_directory(path))
+    except OSError:
+        return False
+    _DLL_DIRS.add(key)
+    return True
 
 
 def _activate_pylibs() -> None:
@@ -43,8 +64,8 @@ def _activate_pylibs() -> None:
 
     Adding the paths unconditionally is harmless when they do not exist yet
     (the finder simply skips them) and means a package installed later is
-    importable without restarting the service. Idempotent: duplicates are not
-    added.
+    importable without restarting the service. Idempotent: repeated calls add
+    neither paths nor DLL handles.
     """
     # Insert in reverse so the final order is PYLIBS, win32, win32/lib - the
     # most specific package location last, which is what --target produces.
@@ -53,12 +74,8 @@ def _activate_pylibs() -> None:
             continue
         # index 1 keeps `server/` first: its own modules must always win.
         sys.path.insert(1, extra)
-    if os.path.isdir(_PYLIBS_DLL_DIR) and hasattr(os, "add_dll_directory"):
-        if _PYLIBS_DLL_DIR not in [getattr(h, "name", None) for h in _DLL_HANDLES]:
-            try:
-                _DLL_HANDLES.append(os.add_dll_directory(_PYLIBS_DLL_DIR))
-            except OSError:
-                pass
+    # pywin32 ships native DLLs that its extension modules load at import time.
+    _register_dll_dir(_PYLIBS_DLL_DIR)
     # A package may have been installed while an earlier import failed; drop the
     # cached negative results so the next import re-scans the new paths.
     importlib.invalidate_caches()
