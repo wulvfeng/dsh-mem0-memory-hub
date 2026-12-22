@@ -99,6 +99,8 @@ mem0.cmd health                       # 断链 / 孤立页面
 
 **运行时切到 mem0**：面板切换前会先检查 mem0 依赖。缺失时不会假装成功，而是启动后台安装并返回 409 与缺失的包名，装完再切一次即可；`GET /mem0/api/storage` 的 `deps` 字段能查到当前的安装状态。
 
+安装完成后**无需重启服务**：`pylibs/` 及其 `win32`、`win32/lib` 子目录在服务启动时就已加入 `sys.path`（无论目录当时是否存在），每次准备导入 mem0 前还会重新激活并清空导入缓存，因此运行中装好的包会被立刻发现。
+
 **自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，服务启动时会在后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。
 
 依赖是后台安装的，可能与这次尝试赛跑；也可能你是以 `mem0` 启动、运行中才切到空 wiki。两种情况都由一个常驻检查覆盖：每 60 秒（`MEM0_MIGRATION_RETRY_SEC=0` 关闭）重新读取一次当前后端，遇到可重试的失败（mem0 未装、存储暂不可用）就继续尝试，直到库里有数据或迁移完成。
@@ -488,6 +490,7 @@ dsh-mem0-memory-hub/
 │   ├── selftest_audit.py         # 回填归属 / 失败游标 / scope=all / 隔离 / GC / 导入导出
 │   ├── selftest_home.py          # config.home 贯通子进程、历史会话与工作区可见性
 │   ├── selftest_migrate_schema.py # 旧 index.db 升级后 turn/tags 回填
+│   ├── selftest_pylibs.py        # 运行中安装到 pylibs 的包可被服务发现
 │   ├── selftest_plugin.mjs       # 面板路由、请求安全边界、依赖判定、runCli 真实调用（node）
 │   ├── selftest_package.mjs      # 真实 npm pack：产物含全部依赖清单（node）
 │   ├── selftest_service.mjs      # 端口失效、身份校验与冷却（node）

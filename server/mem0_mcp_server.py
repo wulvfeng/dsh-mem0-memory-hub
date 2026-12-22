@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
 import re
@@ -20,13 +21,50 @@ PYLIBS = os.path.join(ROOT, "pylibs")
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-for extra in (PYLIBS, os.path.join(PYLIBS, "win32"), os.path.join(PYLIBS, "win32", "lib")):
-    if os.path.isdir(extra) and extra not in sys.path:
-        sys.path.insert(0, extra)
+# Directories inside pylibs that have to be importable, in order. `win32` and
+# `win32/lib` are where pywin32 lands its modules when installed with --target.
+_PYLIBS_DIRS = (PYLIBS, os.path.join(PYLIBS, "win32"), os.path.join(PYLIBS, "win32", "lib"))
+_PYLIBS_DLL_DIR = os.path.join(PYLIBS, "pywin32_system32")
 
-_dll_dir = os.path.join(PYLIBS, "pywin32_system32")
-if os.path.isdir(_dll_dir) and hasattr(os, "add_dll_directory"):
-    os.add_dll_directory(_dll_dir)
+# DLL directories already handed to the loader. os.add_dll_directory returns a
+# handle that must stay referenced while the DLLs are in use.
+_DLL_HANDLES = []
+
+
+def _activate_pylibs() -> None:
+    """Make <root>/pylibs importable, now and after it is created.
+
+    The plugin installs mem0's packages into pylibs while this process is
+    already running. At startup the directory often does not exist yet (a
+    global zstandard is enough to boot the wiki backend, so nothing is
+    installed), and the old code only touched sys.path when the directory was
+    present - so a later switch to mem0 hit ModuleNotFoundError on
+    `from mem0 import Memory`.
+
+    Adding the paths unconditionally is harmless when they do not exist yet
+    (the finder simply skips them) and means a package installed later is
+    importable without restarting the service. Idempotent: duplicates are not
+    added.
+    """
+    # Insert in reverse so the final order is PYLIBS, win32, win32/lib - the
+    # most specific package location last, which is what --target produces.
+    for extra in reversed(_PYLIBS_DIRS):
+        if extra in sys.path:
+            continue
+        # index 1 keeps `server/` first: its own modules must always win.
+        sys.path.insert(1, extra)
+    if os.path.isdir(_PYLIBS_DLL_DIR) and hasattr(os, "add_dll_directory"):
+        if _PYLIBS_DLL_DIR not in [getattr(h, "name", None) for h in _DLL_HANDLES]:
+            try:
+                _DLL_HANDLES.append(os.add_dll_directory(_PYLIBS_DLL_DIR))
+            except OSError:
+                pass
+    # A package may have been installed while an earlier import failed; drop the
+    # cached negative results so the next import re-scans the new paths.
+    importlib.invalidate_caches()
+
+
+_activate_pylibs()
 
 os.environ.setdefault("MEM0_DIR", os.path.join(ROOT, "data", "home"))
 os.environ.setdefault("MEM0_TELEMETRY", "False")
@@ -389,6 +427,10 @@ def _wrap_embedder(mem) -> None:
 def memory_session(attempts: int = 14):
     """Provide a Mem0 Memory handle, reusing a singleton in the long-lived server."""
     global _MEM_SINGLETON, _MEM_SIG, _MEM_LAST_USED
+    # The plugin may have installed mem0 into pylibs after this process booted
+    # (switching backends does that). Re-activate the paths before importing so
+    # a package that appeared at runtime is found.
+    _activate_pylibs()
     from mem0 import Memory
 
     with _STORE_LOCK:
@@ -1174,6 +1216,9 @@ def ensure_wiki_migrated() -> dict:
     if wiki.stats().get("total", 0) > 0:
         return {"ok": True, "skipped": True, "retryable": False, "reason": "wiki not empty"}
     try:
+        # mem0 may have been installed into pylibs while this process ran; the
+        # migration must see it rather than conclude "not installed".
+        _activate_pylibs()
         import mem0  # noqa: F401
     except Exception:
         return {"ok": True, "skipped": True, "retryable": True, "reason": "mem0 not installed"}
