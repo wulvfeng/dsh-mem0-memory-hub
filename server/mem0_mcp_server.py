@@ -753,7 +753,9 @@ def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
             body = "\n\n".join(lines)
         meta = dict(metadata or {})
         extra = {"source": str(meta.get("source") or "")}
-        if meta.get("turn") is not None:
+        if meta.get("turn") not in (None, ""):
+            # Keep the source turn on the page so provenance survives even when
+            # the transcript index is rebuilt from scratch.
             extra["turn"] = str(meta.get("turn"))
         if not auto:
             existing = wiki.find_by_text(body, sid, proj)
@@ -885,6 +887,12 @@ def save_embed_config(base_url: str, model: str, api_key: str) -> dict:
 
 def add_auto(text, user_id: str = "", metadata: dict | None = None, session: str = "", project: str = "", scope: str = "", about: str = "") -> str:
     """Distiller write: may merge/rewrite, but curated memories are put back."""
+    if storage_backend() == "wiki":
+        # The wiki store never rewrites an existing memory during an inference
+        # write (each turn gets its own page), so there is nothing to snapshot
+        # or restore - and touching mem0 here would fail when it is not
+        # installed, which is the whole point of the wiki backend.
+        return _wiki_add(text, metadata, session, project, scope, about, auto=True)
     try:
         uid = user_id or DEFAULT_USER
         before = {}
@@ -1643,6 +1651,11 @@ if __name__ == "__main__":
         # Spawned by the plugin to serve tools + panel over loopback only.
         def _warmup():
             try:
+                if storage_backend() == "wiki":
+                    # Warm the Markdown index instead of mem0: paying for a
+                    # Qdrant open here would stall startup for an unused store.
+                    _wiki().sync_index()
+                    return
                 with memory_session():
                     pass
             except Exception:

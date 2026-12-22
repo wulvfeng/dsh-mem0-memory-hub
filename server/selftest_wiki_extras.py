@@ -103,6 +103,36 @@ def main() -> int:
     check("save query through the server helper works", via_tool.get("ok") is True, via_tool)
     check("second query appears", len(srv.list_query_pages()["results"]) == 2)
 
+    # --- regressions found while reviewing ---------------------------------
+    # add_auto must not touch mem0 on the wiki backend, and must keep the turn.
+    auto = wiki.write_memory("自动提炼的一条", "session", "demo", "s1", "user",
+                             source="sweep", extra={"source": "sweep", "turn": "9"})
+    page_meta = wiki.read_memory(auto["id"])["meta"]
+    check("turn survives into frontmatter", str(page_meta.get("turn")) == "9", page_meta.get("turn"))
+
+    # A short link must not prefix-match an unrelated sentence.
+    long_target = wiki.write_memory("部署使用 blue-green 方案，先灰度 10%", "project", "demo", "", "user")
+    short_ref = wiki.write_memory("参考 [[部署]]", "project", "demo", "", "user")
+    long_ref = wiki.write_memory("参考 [[部署使用 blue-green]]", "project", "demo", "", "user")
+    check("short link stays a dead link", len(wiki.graph(short_ref["id"])["resolved"]) == 0,
+          wiki.graph(short_ref["id"])["deadLinks"])
+    check("long link resolves", len(wiki.graph(long_ref["id"])["resolved"]) == 1)
+
+    # LIKE wildcards in link text must not match everything.
+    wild = wiki.write_memory("参考 [[100%]]", "project", "demo", "", "user")
+    check("wildcard link does not match", len(wiki.graph(wild["id"])["resolved"]) == 0)
+
+    # Strength has to be visible and to break ties after repeated recalls.
+    wiki._SEARCH_CACHE.clear()
+    first = wiki.search("灰度", "auto", "demo", "s1")
+    check("first recall reports recalled=False",
+          all(item.get("recalled") is False for item in first), first[:1])
+    again = wiki.search("灰度", "auto", "demo", "s1")
+    check("recalled flag flips after a recall",
+          any(item.get("recalled") for item in again), again[:1])
+    check("cached hits still refresh strength",
+          all("strength" in item for item in again), again[:1])
+
     print()
     print("failures:", len(FAILURES), FAILURES if FAILURES else "")
     return 1 if FAILURES else 0

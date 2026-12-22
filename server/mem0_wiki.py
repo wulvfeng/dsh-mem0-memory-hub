@@ -315,16 +315,22 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 
 _LINK_RE = re.compile(r"\[\[([^\[\]|#]{1,120})(?:[|#][^\[\]]*)?\]\]")
 
+# Shortest link text allowed to resolve by prefix; anything shorter must match
+# a memory id or a whole body exactly, otherwise it stays a dead link.
+_MIN_PREFIX_LINK = 6
+
 
 def extract_links(body: str) -> list[str]:
     return sorted({m.strip() for m in _LINK_RE.findall(body or "") if m.strip()})
 
 
 def _resolve_target(conn: sqlite3.Connection, target: str, self_id: str = "") -> str:
-    """Map a [[link]] to a memory id: exact id, exact body, then body prefix.
+    """Map a [[link]] to a memory id: exact id, exact body, then a unique prefix.
 
-    Returns "" when nothing matches. Resolution is stored at index time, so a
-    link that later starts matching gets picked up by `relink_all()`.
+    Returns "" when nothing matches. The prefix rule only applies when exactly
+    one memory starts with the link text: a shared prefix is ambiguous, and
+    guessing there would silently connect a link to an unrelated memory, which
+    is worse than showing it as a dead link.
     """
     target = str(target or "").strip()
     if not target:
@@ -336,12 +342,19 @@ def _resolve_target(conn: sqlite3.Connection, target: str, self_id: str = "") ->
     row = conn.execute("SELECT id FROM memories WHERE body = ? LIMIT 1", (target,)).fetchone()
     if row is not None:
         return str(row["id"])
-    row = conn.execute(
-        "SELECT id FROM memories WHERE body LIKE ? ORDER BY LENGTH(body) LIMIT 1",
-        (target.replace("%", "").replace("_", "") + "%",),
-    ).fetchone()
-    if row is not None:
-        return str(row["id"])
+    # Prefix matching is a convenience for "link by the start of the sentence",
+    # not a search engine: a two-character link would match almost anything, so
+    # require enough text before trusting a prefix.
+    if len(target) < _MIN_PREFIX_LINK:
+        return ""
+    # Escape LIKE wildcards so a memory containing '%' cannot match everything.
+    prefix = target.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = conn.execute(
+        "SELECT id FROM memories WHERE body LIKE ? ESCAPE '\\' LIMIT 2",
+        (prefix + "%",),
+    ).fetchall()
+    if len(rows) == 1:
+        return str(rows[0]["id"])
     return ""
 
 
@@ -947,6 +960,43 @@ def _temporal_hits(conn: sqlite3.Connection, query: str, where: str, params: lis
     return [_row_to_result(row, score) for score, row in scored[:limit]]
 
 
+def _apply_strength(items: list[dict]) -> None:
+    """Fill in live strength/score for a result list.
+
+    Strength is deliberately not cached: it changes on every recall, so it is
+    recomputed from the current rows on each call.
+
+    ``strength`` is the recency-weighted value in [0.05, 1] - 1.0 means "just
+    recalled (or never stored)", lower means fading. The score bonus uses the
+    accumulated raw strength when the memory was actually recalled before, so
+    a memory the agent keeps using really does outrank an equally relevant one
+    it has never touched; a never-recalled memory gets no bonus at all.
+    """
+    ids = [str(item.get("id")) for item in items if item.get("id")]
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, strength, last_hit FROM memories WHERE id IN (" + marks + ")", ids
+        ).fetchall()
+    finally:
+        conn.close()
+    table = {row["id"]: (row["strength"], row["last_hit"]) for row in rows}
+    for item in items:
+        raw, last_hit = table.get(str(item["id"]), (1.0, 0.0))
+        decayed = decay_strength(raw, last_hit)
+        item["strength"] = round(decayed, 3)
+        item["recalled"] = bool(last_hit)
+        # Bonus is 0 for never-recalled memories and up to 1.5x for ones that
+        # have been recalled repeatedly and recently.
+        if last_hit:
+            bonus = min(1.5, max(0.0, (float(raw or 1.0) - 1.0) * decayed))
+            if bonus:
+                item["score"] = round(float(item.get("score") or 0.0) * (1.0 + bonus), 4)
+
+
 def search(query: str, scope: str, project: str, session: str, limit: int = 5,
            about: str = "", foreign_project: bool = False, remember: bool = True) -> list[dict]:
     """Multi-strategy recall: keyword + wikilink graph + temporal, RRF-fused.
@@ -964,7 +1014,11 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
     cached = _SEARCH_CACHE.get(cache_key)
     if cached is not None:
         _CACHE_HITS["count"] += 1
-        return [dict(item) for item in cached]
+        items = [dict(payload) for _id, payload in cached]
+        _apply_strength(items)
+        if remember and items:
+            record_recall([item["id"] for item in items])
+        return items
     _CACHE_MISSES["count"] += 1
     where, params = _build_where(filters, about, project)
     conn = _connect()
@@ -999,21 +1053,20 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
                 for item in lst:
                     merged.append(dict(item, via=[name]))
 
-        strengths = {}
-        for row in conn.execute("SELECT id, strength, last_hit FROM memories"):
-            strengths[row["id"]] = decay_strength(row["strength"], row["last_hit"])
-        for item in merged:
-            item["strength"] = round(strengths.get(str(item["id"]), 1.0), 3)
-            if item["strength"] != 1.0:
-                item["score"] = round(float(item.get("score") or 0.0) * (1.0 + 0.5 * item["strength"]), 4)
-        merged.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
         ranked = merged[:limit]
     finally:
         conn.close()
-
+    # Rank by the strength-adjusted score so a repeatedly used memory wins ties.
+    _apply_strength(ranked)
+    ranked.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
+    # Only the stable part of the answer is cached: the ranked ids and their
+    # snippets. Strength changes on every recall, so it is filled in from the
+    # live row on each call - caching it would hand back a stale number.
+    _SEARCH_CACHE.put(cache_key, [(item["id"], {k: v for k, v in item.items()
+                                                if k not in ("strength", "recalled")})
+                                  for item in ranked])
     if remember and ranked:
         record_recall([item["id"] for item in ranked])
-    _SEARCH_CACHE.put(cache_key, [dict(item) for item in ranked])
     return ranked
 
 

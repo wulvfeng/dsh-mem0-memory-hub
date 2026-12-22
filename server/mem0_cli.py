@@ -1122,6 +1122,12 @@ def cmd_gc(args) -> int:
                 except Exception:
                     pass
         _purge_panel_cache([str(item["id"]) for rows in ready.values() for item in rows])
+        # Drop the transcript index of deleted sessions too, otherwise the raw
+        # conversation of a deleted session stays searchable forever.
+        try:
+            wiki.prune_turns(keep_sessions=_live_sessions())
+        except Exception:
+            pass
         home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
         for sid in ready:
             for folder, ext in (("persona", ".md"), ("instructions", ".md")):
