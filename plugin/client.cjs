@@ -1227,6 +1227,17 @@ function PageView(props) {
     })
   }, [props.id])
 
+  const [queries, setQueries] = useState([])
+  const [cache, setCache] = useState(null)
+  useEffect(function () {
+    get('/queries?limit=10').then(function (res) {
+      if (res && res.ok) setQueries(res.results || [])
+    })
+    get('/cache').then(function (res) {
+      if (res && res.ok) setCache(res)
+    })
+  }, [])
+
   return h('div', { style: S.overlay, onClick: function (e) { if (e.target === e.currentTarget) props.onClose() } },
     h('div', { style: S.modal },
       h('div', { style: S.modalHead },
@@ -1287,11 +1298,31 @@ function PageView(props) {
           ? h('div', { style: S.section },
               h('div', { style: S.sectionTitle }, '记忆库健康'),
               h('div', { style: S.hint },
-                (health.total || 0) + ' 个页面 · 断链 ' + (health.deadLinks || []).length +
+                (health.total || 0) + ' 个页面 · 有效链接 ' + (health.edges || 0) +
+                ' 条 · 断链 ' + (health.deadLinks || []).length +
                 ' 处 · 孤立页面 ' + (health.orphans || []).length + ' 个'),
               (health.deadLinks || []).length
                 ? h('div', { style: S.hint }, '断链目标：' + health.deadLinks.map(function (d) { return d.target }).join('、'))
+                : null,
+              cache
+                ? h('div', { style: S.hint },
+                    '检索缓存 ' + cache.size + '/' + cache.maxsize + ' 条 · 命中率 ' +
+                    (Math.round((cache.hitRate || 0) * 100)) + '%')
                 : null
+            )
+          : null,
+        queries && queries.length
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, '保存的问答'),
+              queries.map(function (item) {
+                return h('div', { style: S.memRow, key: item.id },
+                  h('span', { style: Object.assign({}, S.dot, { background: C.amber, marginTop: '6px' }) }),
+                  h('div', { style: { flex: 1, minWidth: 0 } },
+                    h('div', { style: S.text }, item.question),
+                    h('div', { style: S.meta }, String(item.created_at || '').slice(0, 19))
+                  )
+                )
+              })
             )
           : null
       )

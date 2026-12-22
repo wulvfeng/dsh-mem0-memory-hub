@@ -42,7 +42,9 @@ data/wiki/
 ├── global/<memory-id>.md                    # 全局记忆
 ├── project/<项目>/<memory-id>.md            # 项目级记忆
 ├── session/<项目>/<会话>/<memory-id>.md      # 会话级记忆
-└── index.db                                 # FTS5 + 双链索引（可删，下次查询自动重建）
+├── queries/<日期>-<问题>-<短id>.md          # 保存下来的问答（含依据的记忆链接）
+├── SCHEMA.md                                # 自动生成的记忆库说明
+└── index.db                                 # FTS5 + 双链 + 对话索引（可删，下次查询自动重建）
 ```
 
 三层 `scope` 就是三层目录，读取时按路径前缀 + 会话相等过滤，**跨项目隔离由存储层本身保证**。文件头的 frontmatter 才是数据源，`index.db` 只是缓存，删掉不影响任何记忆。
@@ -295,6 +297,7 @@ powershell -ExecutionPolicy Bypass -File .\install-to-dsh.ps1 -ProfilePath "$env
 | `memory_health()` | 报告断链与孤立页面（wiki 后端） |
 | `memory_transcript(query?, limit?, include_all?)` | 搜索**原始对话轮次**（默认只读本会话） |
 | `memory_provenance(memory_id)` | 查一条记忆是**哪一轮对话**提炼出来的 |
+| `memory_save_query(question, answer, memory_ids?)` | 把一个问答存成 `queries/` 页面 |
 
 会话上下文（session / project）由宿主自动注入，**无需手动传 session 参数**。
 
@@ -314,6 +317,12 @@ powershell -ExecutionPolicy Bypass -File .\install-to-dsh.ps1 -ProfilePath "$env
 - `strength`：**遗忘曲线**强度。记忆被检索一次就提升，久不使用按 `exp(-天后数 / (7 × ln(1+强度)))` 衰减；从未被检索过的记忆保持中性值 1.0，不会被惩罚。
 
 > bigram 只用在 temporal 那一路做覆盖率打分；主索引仍是 trigram 子串匹配，两者互补而不是替代。
+
+**缓存与链接解析**（对应 llmwiki 的 `Cache` 与 `LinkGraph`）：
+
+- 检索结果走 128 条 / 120 秒的 LRU 缓存，**任何写入都会立即让缓存失效**，所以不会读到过期结果。
+- `[[链接]]` 在**建立索引时**一次性解析成目标记忆 id，解析不到记为空（死链）。新写入的记忆会触发一次悬空链接的重新解析，所以「先写引用、后写目标」也能连上；删除目标会把相关边重新标记为死链。
+- `mem0.cmd health` 报告的断链、孤立页面都来自这张已解析的边表，不是每次查询时的模糊猜测。
 
 ### 侧边栏「记忆」面板
 
@@ -353,6 +362,9 @@ mem0.cmd storage [--backend wiki|mem0] [--migrate]   # 查看 / 切换存储后�
 mem0.cmd migrate [--force]                           # 把 mem0 记忆导入 wiki
 mem0.cmd health                                      # wiki 断链 / 孤立页面
 mem0.cmd transcript [关键词] [--session ID] [--all]   # 搜索原始对话轮次
+mem0.cmd save-query "问题" --answer "回答"             # 存成 queries/ 页面
+mem0.cmd queries                                      # 列出保存的问答
+mem0.cmd schema                                       # 重新生成 SCHEMA.md
 ```
 
 ### HTTP API
@@ -362,6 +374,7 @@ mem0.cmd transcript [关键词] [--session ID] [--all]   # 搜索原始对话轮
 - 内置只读：`GET /health`、`GET /panel`、`GET /list?...`
 - 后端与 wiki：`GET /storage`、`GET /wiki/page?id=`、`GET /wiki/graph?id=`、`GET /wiki/health`；`POST /storage`、`POST /migrate`、`POST /wiki/update`、`POST /wiki/sync`
 - 原始对话：`GET /transcript?q=&session=&project=&all=`、`GET /provenance?id=`
+- 缓存 / 文档 / 问答：`GET /cache`、`GET /schema`、`GET /queries`、`POST /queries`
 - 管理接口挂在 DSH web 服务的 `/mem0/api/*`：`panel` / `list` / `sessions` / `current` / `backfill/status`，以及 `POST add` / `delete` / `set` / `batch` / `persona` / `session-config` / `settings` / `gc` / `ingest` / `backfill`。
 
 ---
@@ -441,7 +454,9 @@ dsh-mem0-memory-hub/
 │   ├── dsh_llm.py                # 读取 DSH 的 LLM 配置（零依赖 YAML 子集解析）
 │   ├── mem0_config.json          # use_dsh 开关 + 向量库配置（不含密钥）
 │   ├── selftest_isolation.py     # 隔离自测（带数据，两种后端都能跑）
-│   └── selftest_wiki.py          # wiki 后端端到端自测
+│   ├── selftest_wiki.py          # wiki 后端端到端自测
+│   ├── selftest_recall.py        # 多路检索 / 遗忘曲线 / 对话索引自测
+│   └── selftest_wiki_extras.py   # 缓存 / 链接预解析 / SCHEMA / queries 自测
 ├── sitepatch/sitecustomize.py    # 让 pip 在受限沙箱中可写
 ├── skill/SKILL.md                # 给 agent 的记忆使用技能
 ├── AGENTS-workspace.md           # 工作区约定示例（可并入自己的 AGENTS.md）

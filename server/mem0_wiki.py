@@ -267,10 +267,17 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
             "body, project, session, tags, tokenize='unicode61 remove_diacritics 2')"
         )
+    # Edges are resolved once at index time: `resolved` holds the target memory
+    # id when the link could be matched, and is NULL when it dangles. Storing
+    # the resolution (instead of guessing per query) keeps recall deterministic
+    # and makes `health` report real dead links rather than heuristics.
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS links (src TEXT NOT NULL, dst TEXT NOT NULL, PRIMARY KEY (src, dst))"
+        "CREATE TABLE IF NOT EXISTS links ("
+        " src TEXT NOT NULL, dst TEXT NOT NULL, target TEXT,"
+        " PRIMARY KEY (src, dst))"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS links_dst ON links(dst)")
+    conn.execute("CREATE INDEX IF NOT EXISTS links_target ON links(target)")
     # Raw conversation turns, indexed beside the memories they produced.
     # The transcripts themselves stay in DSH's own session logs; this table is
     # the searchable projection, so a memory can be traced back to the exact
@@ -311,6 +318,73 @@ _LINK_RE = re.compile(r"\[\[([^\[\]|#]{1,120})(?:[|#][^\[\]]*)?\]\]")
 
 def extract_links(body: str) -> list[str]:
     return sorted({m.strip() for m in _LINK_RE.findall(body or "") if m.strip()})
+
+
+def _resolve_target(conn: sqlite3.Connection, target: str, self_id: str = "") -> str:
+    """Map a [[link]] to a memory id: exact id, exact body, then body prefix.
+
+    Returns "" when nothing matches. Resolution is stored at index time, so a
+    link that later starts matching gets picked up by `relink_all()`.
+    """
+    target = str(target or "").strip()
+    if not target:
+        return ""
+    if _valid_id(target):
+        row = conn.execute("SELECT id FROM memories WHERE id = ?", (target,)).fetchone()
+        if row is not None:
+            return str(row["id"])
+    row = conn.execute("SELECT id FROM memories WHERE body = ? LIMIT 1", (target,)).fetchone()
+    if row is not None:
+        return str(row["id"])
+    row = conn.execute(
+        "SELECT id FROM memories WHERE body LIKE ? ORDER BY LENGTH(body) LIMIT 1",
+        (target.replace("%", "").replace("_", "") + "%",),
+    ).fetchone()
+    if row is not None:
+        return str(row["id"])
+    return ""
+
+
+def _write_links(conn: sqlite3.Connection, memory_id: str, body: str) -> int:
+    """Replace this memory's outgoing edges, resolving each target now."""
+    conn.execute("DELETE FROM links WHERE src = ?", (memory_id,))
+    resolved = 0
+    for dst in extract_links(body):
+        target = _resolve_target(conn, dst, memory_id)
+        if target == memory_id:
+            target = ""  # self-links are useless in a graph
+        conn.execute(
+            "INSERT OR IGNORE INTO links (src, dst, target) VALUES (?, ?, ?)",
+            (memory_id, dst, target or None),
+        )
+        if target:
+            resolved += 1
+    return resolved
+
+
+def relink_all(conn: sqlite3.Connection | None = None) -> int:
+    """Re-resolve dangling links; a newly written memory can satisfy old links.
+
+    Cheap because only rows with target IS NULL are retried, and it is skipped
+    entirely when nothing dangles.
+    """
+    own = conn is None
+    conn = _connect() if own else conn
+    try:
+        rows = conn.execute("SELECT src, dst FROM links WHERE target IS NULL").fetchall()
+        fixed = 0
+        for row in rows:
+            target = _resolve_target(conn, str(row["dst"]), str(row["src"]))
+            if target and target != row["src"]:
+                conn.execute("UPDATE links SET target = ? WHERE src = ? AND dst = ?",
+                             (target, row["src"], row["dst"]))
+                fixed += 1
+        if fixed and own:
+            conn.commit()
+        return fixed
+    finally:
+        if own:
+            conn.close()
 
 
 def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: float) -> None:
@@ -359,8 +433,7 @@ def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: f
         ),
     )
     conn.execute("DELETE FROM links WHERE src = ?", (memory_id,))
-    for dst in extract_links(body):
-        conn.execute("INSERT OR IGNORE INTO links (src, dst) VALUES (?, ?)", (memory_id, dst))
+    _write_links(conn, memory_id, body)
 
 
 def _all_files() -> list[tuple[str, str, float]]:
@@ -433,8 +506,13 @@ def sync_index(force: bool = False) -> dict:
                 changed += 1
             # Drop FTS rows whose memory disappeared.
             conn.execute("DELETE FROM memories_fts WHERE rowid NOT IN (SELECT rowid FROM memories)")
+            fixed = relink_all(conn)
             conn.commit()
-            return {"ok": True, "changed": changed, "total": len(current), "removed": len(removed)}
+            _invalidate_cache()
+            result = {"ok": True, "changed": changed, "total": len(current),
+                      "removed": len(removed), "relinked": fixed}
+            write_schema(stats())
+            return result
         finally:
             conn.close()
 
@@ -500,9 +578,11 @@ def write_memory(text: str, scope: str, project: str, session: str, about: str,
         conn = _connect()
         try:
             _upsert(conn, meta, body, path, os.path.getmtime(path))
+            relink_all(conn)
             conn.commit()
         finally:
             conn.close()
+    _invalidate_cache()
     return {"id": meta["id"], "path": path, "meta": meta, "body": body}
 
 
@@ -556,9 +636,11 @@ def update_memory(memory_id: str, text: str | None = None, patch: dict | None = 
                 conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
                 conn.execute("DELETE FROM memories_fts WHERE rowid NOT IN (SELECT rowid FROM memories)")
             _upsert(conn, meta, body, new_path, os.path.getmtime(new_path))
+            relink_all(conn)
             conn.commit()
         finally:
             conn.close()
+    _invalidate_cache()
     return {"id": str(meta["id"]), "path": new_path, "meta": meta, "body": body}
 
 
@@ -575,9 +657,11 @@ def delete_memory(memory_id: str) -> bool:
         try:
             conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             conn.execute("DELETE FROM memories_fts WHERE rowid NOT IN (SELECT rowid FROM memories)")
+            conn.execute("UPDATE links SET target = NULL WHERE target = ?", (memory_id,))
             conn.commit()
         finally:
             conn.close()
+    _invalidate_cache()
     return True
 
 
@@ -763,64 +847,32 @@ def rrf_fusion(ranked_lists: list[list[dict]], k: int = 60) -> list[dict]:
     return fused
 
 
-def _resolve_link(conn: sqlite3.Connection, target: str) -> str:
-    """Resolve a [[link]] to a memory id: exact id, then body prefix, then title line."""
-    target = str(target or "").strip()
-    if not target:
-        return ""
-    if _valid_id(target):
-        row = conn.execute("SELECT id FROM memories WHERE id = ?", (target,)).fetchone()
-        if row is not None:
-            return str(row["id"])
-    row = conn.execute("SELECT id FROM memories WHERE body = ? LIMIT 1", (target,)).fetchone()
-    if row is not None:
-        return str(row["id"])
-    row = conn.execute("SELECT id FROM memories WHERE body LIKE ? ORDER BY LENGTH(body) LIMIT 1",
-                       (target + "%",)).fetchone()
-    if row is not None:
-        return str(row["id"])
-    return ""
-
-
 def _neighborhood(conn: sqlite3.Connection, memory_id: str, hops: int = 2) -> dict[str, float]:
-    """Weighted BFS over the wikilink edges: forward 1.0, backlink 0.8, hop-2 0.5.
-
-    Edges are stored with the raw link text; resolve each one to a memory so
-    a link written as a full sentence still connects when it names a memory.
-    """
+    """Weighted BFS over resolved wikilink edges: forward 1.0, backlink 0.8, hop-2 0.5."""
     out: dict[str, float] = {}
     forward: list[str] = []
-    resolved_cache: dict[str, str] = {}
-
-    def resolve(target: str) -> str:
-        if target not in resolved_cache:
-            resolved_cache[target] = _resolve_link(conn, target)
-        return resolved_cache[target]
-
-    for row in conn.execute("SELECT dst FROM links WHERE src = ?", (memory_id,)):
-        dst = resolve(str(row["dst"]))
-        if dst and dst != memory_id:
+    for row in conn.execute(
+        "SELECT target FROM links WHERE src = ? AND target IS NOT NULL", (memory_id,)
+    ):
+        dst = str(row["target"])
+        if dst != memory_id:
             out[dst] = max(out.get(dst, 0.0), 1.0)
             forward.append(dst)
-    for row in conn.execute("SELECT src FROM links WHERE dst IN (?, ?)",
-                            (memory_id, _first_line(conn, memory_id))):
+    for row in conn.execute(
+        "SELECT src FROM links WHERE target = ?", (memory_id,)
+    ):
         src = str(row["src"])
         if src != memory_id:
             out[src] = max(out.get(src, 0.0), 0.8)
     if hops >= 2:
         for hop1 in forward:
-            for row in conn.execute("SELECT dst FROM links WHERE src = ?", (hop1,)):
-                dst = resolve(str(row["dst"]))
-                if dst and dst != memory_id and dst not in out:
+            for row in conn.execute(
+                "SELECT target FROM links WHERE src = ? AND target IS NOT NULL", (hop1,)
+            ):
+                dst = str(row["target"])
+                if dst != memory_id and dst not in out:
                     out[dst] = 0.5
     return out
-
-
-def _first_line(conn: sqlite3.Connection, memory_id: str) -> str:
-    row = conn.execute("SELECT body FROM memories WHERE id = ?", (memory_id,)).fetchone()
-    if row is None:
-        return ""
-    return str(row["body"] or "").split("\n", 1)[0].strip("# ").strip()
 
 
 def _keyword_hits(conn: sqlite3.Connection, query: str, where: str, params: list, limit: int) -> list[dict]:
@@ -907,6 +959,13 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
     filters = _filters_for(scope, project, session, foreign_project)
     if not filters:
         return []
+    cache_key = ("search", str(query), scope, project or "", session or "", int(limit),
+                 about or "", bool(foreign_project), bool(remember))
+    cached = _SEARCH_CACHE.get(cache_key)
+    if cached is not None:
+        _CACHE_HITS["count"] += 1
+        return [dict(item) for item in cached]
+    _CACHE_MISSES["count"] += 1
     where, params = _build_where(filters, about, project)
     conn = _connect()
     try:
@@ -954,6 +1013,7 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
 
     if remember and ranked:
         record_recall([item["id"] for item in ranked])
+    _SEARCH_CACHE.put(cache_key, [dict(item) for item in ranked])
     return ranked
 
 
@@ -1029,25 +1089,39 @@ def list_everything(limit: int = 5000, contains: str = "", scope: str = "", abou
 # --------------------------------------------------------------------------
 
 def backlinks(memory_id: str) -> list[dict]:
-    """Memories whose body links to this one (by id or by title)."""
+    """Memories whose body links to this one."""
     sync_index()
     conn = _connect()
     try:
-        targets = {str(memory_id)}
-        row = conn.execute("SELECT body FROM memories WHERE id = ?", (memory_id,)).fetchone()
-        if row is not None:
-            targets |= set(extract_links(str(row["body"] or "")))
-        res = []
-        for target in targets:
-            for link in conn.execute("SELECT src FROM links WHERE dst = ?", (target,)):
-                res.append(str(link["src"]))
-        if not res:
-            return []
-        marks = ",".join("?" * len(set(res)))
-        rows = conn.execute("SELECT * FROM memories WHERE id IN (" + marks + ")", list(set(res))).fetchall()
+        rows = conn.execute(
+            "SELECT m.* FROM links l JOIN memories m ON m.id = l.src WHERE l.target = ?",
+            (str(memory_id),),
+        ).fetchall()
     finally:
         conn.close()
     return [_row_to_result(r) for r in rows]
+
+
+def outlinks(memory_id: str) -> list[dict]:
+    """Memories this one links to, with the raw link text kept."""
+    sync_index()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT m.*, l.dst AS raw_link FROM links l JOIN memories m ON m.id = l.target "
+            "WHERE l.src = ? AND l.target IS NOT NULL",
+            (str(memory_id),),
+        ).fetchall()
+        dangling = [str(r["dst"]) for r in conn.execute(
+            "SELECT dst FROM links WHERE src = ? AND target IS NULL", (str(memory_id),))]
+    finally:
+        conn.close()
+    items = []
+    for row in rows:
+        item = _row_to_result(row)
+        item["raw_link"] = str(row["raw_link"])
+        items.append(item)
+    return items, dangling
 
 
 def graph(memory_id: str) -> dict:
@@ -1055,41 +1129,36 @@ def graph(memory_id: str) -> dict:
     current = read_memory(memory_id)
     if current is None:
         return {"ok": False, "error": "memory not found"}
-    outgoing = extract_links(current["body"])
+    linked, dangling = outlinks(memory_id)
     return {
         "ok": True,
         "id": memory_id,
-        "links": outgoing,
+        "links": extract_links(current["body"]),
+        "resolved": [{k: v for k, v in item.items() if k != "raw_link"} for item in linked],
+        "deadLinks": dangling,
         "backlinks": backlinks(memory_id),
     }
 
 
 def health() -> dict:
-    """Dead wikilinks and orphan pages - the same checks a wiki needs."""
+    """Dead wikilinks and orphan pages, from the pre-resolved edge table."""
     sync_index()
     conn = _connect()
     try:
         total = conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"]
         ids = {row["id"] for row in conn.execute("SELECT id FROM memories")}
-        titles = {}
-        for row in conn.execute("SELECT id, body FROM memories"):
-            first = str(row["body"] or "").split("\n", 1)[0].strip("# ").strip()
-            if first:
-                titles[first] = row["id"]
-        dead = []
-        for row in conn.execute("SELECT src, dst FROM links"):
-            dst = str(row["dst"])
-            if dst in ids or dst in titles:
-                continue
-            if _find_path(dst):
-                continue
-            dead.append({"from": row["src"], "target": dst})
-        linked = {row["src"] for row in conn.execute("SELECT DISTINCT src FROM links")}
-        linked |= {row["dst"] for row in conn.execute("SELECT DISTINCT dst FROM links")}
-        orphans = [i for i in ids if i not in linked and i not in titles.values()]
+        dead = [{"from": row["src"], "target": row["dst"]} for row in conn.execute(
+            "SELECT src, dst FROM links WHERE target IS NULL OR target = ''")]
+        linked = {row["id"] for row in conn.execute(
+            "SELECT target AS id FROM links WHERE target IS NOT NULL")}
+        linked |= {row["src"] for row in conn.execute("SELECT src FROM links")}
+        orphans = [i for i in ids if i not in linked]
+        resolved = conn.execute(
+            "SELECT COUNT(*) AS n FROM links WHERE target IS NOT NULL").fetchone()["n"]
     finally:
         conn.close()
-    return {"ok": True, "total": total, "deadLinks": dead[:50], "orphans": orphans[:50]}
+    return {"ok": True, "total": total, "edges": resolved, "deadLinks": dead[:50],
+            "orphans": orphans[:50]}
 
 
 def stats() -> dict:
@@ -1306,6 +1375,240 @@ def prune_turns(keep_sessions: set | None = None, before: str = "") -> int:
 # --------------------------------------------------------------------------
 
 DECAY_BASE_DAYS = 7.0
+
+
+# --------------------------------------------------------------------------
+# result cache
+# --------------------------------------------------------------------------
+
+class _TTLCache:
+    """Small thread-safe LRU with a TTL - repeated identical queries are free.
+
+    Invalidated on every write so a cached answer can never outlive the data
+    it was computed from; the TTL only bounds how long an untouched entry
+    stays around when the vault is edited outside this process.
+    """
+
+    def __init__(self, maxsize: int = 128, ttl: float = 120.0):
+        self.maxsize = maxsize
+        self.ttl = ttl
+        self._data: dict = {}
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        now = time.monotonic()
+        with self._lock:
+            hit = self._data.get(key)
+            if hit is None:
+                return None
+            expires, value = hit
+            if expires <= now:
+                self._data.pop(key, None)
+                return None
+            self._data[key] = (expires, value)
+            return value
+
+    def put(self, key, value) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._data[key] = (now + self.ttl, value)
+            while len(self._data) > self.maxsize:
+                oldest = min(self._data.items(), key=lambda kv: kv[1][0])[0]
+                self._data.pop(oldest, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"size": len(self._data), "maxsize": self.maxsize, "ttl": self.ttl}
+
+
+_SEARCH_CACHE = _TTLCache(maxsize=128, ttl=120.0)
+_CACHE_HITS = {"count": 0}
+_CACHE_MISSES = {"count": 0}
+
+
+def _invalidate_cache() -> None:
+    _SEARCH_CACHE.clear()
+
+
+def cache_stats() -> dict:
+    hits, misses = _CACHE_HITS["count"], _CACHE_MISSES["count"]
+    total = hits + misses
+    return dict(_SEARCH_CACHE.stats(), hits=hits, misses=misses,
+                hitRate=round(hits / total, 3) if total else 0.0)
+
+
+# --------------------------------------------------------------------------
+# vault documentation: SCHEMA.md
+# --------------------------------------------------------------------------
+
+SCHEMA_NAME = "SCHEMA.md"
+
+
+def write_schema(stats_doc: dict | None = None) -> str:
+    """Maintain a README for the vault so any agent (or person) understands it.
+
+    Written on index sync, and only rewritten when the content changes, so it
+    does not churn the mtime on every scan.
+    """
+    doc = stats_doc or stats()
+    by_scope = doc.get("by_scope") or {}
+    transcript = doc.get("transcript") or {}
+    lines = [
+        "# 记忆库说明",
+        "",
+        "这个目录是 dsh-mem0 的 Markdown 记忆库。每条记忆是一个独立的 `.md` 文件，",
+        "可以直接用编辑器打开、用 git 管理；`index.db` 只是检索索引，删掉会自动重建。",
+        "",
+        "## 目录结构",
+        "",
+        "```",
+        "global/                 # 全局记忆：所有项目可见",
+        "project/<项目>/         # 项目级记忆：该项目下所有会话可见",
+        "session/<项目>/<会话>/  # 会话级记忆：仅该会话可见",
+        "queries/                # 保存下来的提问与回答",
+        "index.db                # FTS5 全文索引 + 双链边表 + 原始对话索引（可删）",
+        "SCHEMA.md               # 本文件，自动生成",
+        "```",
+        "",
+        "## 文件格式",
+        "",
+        "```markdown",
+        "---",
+        "id: 195948a63558412ba283     # 记忆 id，同时是文件名",
+        "scope: project               # session | project | global",
+        "project: my-project          # 项目名",
+        'session: ""                 # 会话 id，仅 scope=session 时有值',
+        "about: user                  # user 关于用户 | agent 助手自己的笔记",
+        "turn: 12                     # 诞生自哪一轮对话（自动提炼的记忆才有）",
+        "created_at: 2026-12-22 21:32:04",
+        "updated_at: 2026-12-22 21:32:04",
+        "source: sweep                # manual | sweep | autosave | backfill | migrated",
+        "tags: []",
+        "---",
+        "记忆正文，一条只表达一个事实。",
+        "```",
+        "",
+        "## 链接",
+        "",
+        "在正文里写 `[[目标]]` 就能连到另一条记忆。目标是记忆 id 或它的正文开头；",
+        "链接在建立索引时解析一次，解析不到的就是断链，用 `mem0.cmd health` 查看。",
+        "",
+        "## 当前统计",
+        "",
+        "| 范围 | 数量 |",
+        "|---|---|",
+        "| 全局 | " + str(by_scope.get("global", 0)) + " |",
+        "| 项目 | " + str(by_scope.get("project", 0)) + " |",
+        "| 会话 | " + str(by_scope.get("session", 0)) + " |",
+        "| **合计** | **" + str(doc.get("total", 0)) + "** |",
+        "",
+        "原始对话轮次：" + str(transcript.get("turns", 0)) + " 条，来自 "
+        + str(transcript.get("sessions", 0)) + " 个会话。",
+        "",
+        "> 本文件由 dsh-mem0 自动维护，手改会在下次索引同步时被覆盖。",
+        "",
+    ]
+    text = "\n".join(lines)
+    path = os.path.join(_root(), SCHEMA_NAME)
+    try:
+        os.makedirs(_root(), exist_ok=True)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                if fh.read() == text:
+                    return path
+        except OSError:
+            pass
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return path
+
+
+# --------------------------------------------------------------------------
+# saved questions: queries/
+# --------------------------------------------------------------------------
+
+QUERIES_DIR = "queries"
+
+
+def _safe_page_name(title: str) -> str:
+    text = re.sub(r'[\\/:*?"<>|#\[\]\x00-\x1f]+', "-", str(title or "")).strip(" .-")
+    text = re.sub(r"\s+", "-", text)
+    return (text or "query")[:60]
+
+
+def save_query(question: str, answer: str, scope: str = "project", project: str = "",
+               session: str = "", memory_ids: list[str] | None = None) -> dict:
+    """Store a question and its answer as a page under queries/.
+
+    The page keeps the sources it was derived from, so an answer stays
+    traceable even after the underlying memories change.
+    """
+    question = str(question or "").strip()
+    if not question:
+        raise ValueError("empty question")
+    answer = str(answer or "").strip()
+    source_scope = _check_scope(scope, project, session)
+    day = time.strftime("%Y-%m-%d")
+    slug = _safe_page_name(question[:40])
+    name = day + "-" + slug + "-" + uuid.uuid4().hex[:6]
+    body_lines = ["# " + question, "", "## 回答", "", answer or "（没有记录回答）"]
+    if memory_ids:
+        body_lines += ["", "## 依据的记忆", ""]
+        for memory_id in memory_ids:
+            body_lines.append("- [[" + str(memory_id) + "]]")
+    meta = {
+        "id": name,
+        "scope": "global" if source_scope == "global" else source_scope,
+        "project": project or "",
+        "session": session or "",
+        "about": "user",
+        "created_at": _now(),
+        "updated_at": _now(),
+        "source": "query",
+    }
+    directory = os.path.join(_root(), QUERIES_DIR)
+    with _WRITE_LOCK:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name + ".md")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(render_markdown(meta, "\n".join(body_lines)))
+        os.replace(tmp, path)
+    _invalidate_cache()
+    return {"id": name, "path": path, "question": question}
+
+
+def list_queries(limit: int = 50) -> list[dict]:
+    directory = os.path.join(_root(), QUERIES_DIR)
+    try:
+        names = [n for n in os.listdir(directory) if n.endswith(".md")]
+    except OSError:
+        return []
+    names.sort(reverse=True)
+    out = []
+    for name in names[:limit]:
+        path = os.path.join(directory, name)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                meta, body = parse_markdown(fh.read())
+        except OSError:
+            continue
+        out.append({
+            "id": os.path.splitext(name)[0],
+            "path": path,
+            "question": body.split("\n", 1)[0].lstrip("# ").strip(),
+            "created_at": str(meta.get("created_at") or ""),
+            "project": str(meta.get("project") or ""),
+        })
+    return out
 
 
 def record_recall(ids: list[str]) -> int:

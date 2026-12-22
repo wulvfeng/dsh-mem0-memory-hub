@@ -1221,6 +1221,27 @@ def cmd_transcript(args) -> int:
     return 0
 
 
+def cmd_queries(args) -> int:
+    print(json.dumps(mem.list_query_pages(int(getattr(args, "limit", 50) or 50)),
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_save_query(args) -> int:
+    question = " ".join(getattr(args, "question", []) or [])
+    answer = getattr(args, "answer", "") or ""
+    result = mem.save_query_page(question, answer,
+                                 project=getattr(args, "project", "") or "",
+                                 session=getattr(args, "session", "") or "")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def cmd_schema(args) -> int:
+    print(json.dumps(mem.ensure_schema(), ensure_ascii=False, indent=2))
+    return 0
+
+
 def legacy(argv) -> int:
     parser = argparse.ArgumentParser(prog="mem0", description="mem0 long-term memory for DeepSeek Harness")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1278,6 +1299,9 @@ def legacy(argv) -> int:
         ("storage", cmd_storage, {}),
         ("health", cmd_wiki_health, {}),
         ("transcript", cmd_transcript, {}),
+        ("queries", cmd_queries, {}),
+        ("save-query", cmd_save_query, {}),
+        ("schema", cmd_schema, {}),
     ):
         sp = sub.add_parser(name, help=kwargs.get("help", name))
         sp.set_defaults(func=fn)
@@ -1288,7 +1312,8 @@ def legacy(argv) -> int:
                sub.choices["backfill"], sub.choices["promote"], sub.choices["expire"],
                sub.choices["dedupe"], sub.choices["panel"], sub.choices["gc"],
                sub.choices["migrate"], sub.choices["storage"], sub.choices["health"],
-               sub.choices["transcript"]):
+               sub.choices["transcript"], sub.choices["queries"], sub.choices["save-query"],
+               sub.choices["schema"]):
         sp.add_argument("--user", default="")
     sub.choices["ls"].add_argument("--project", default="")
     sub.choices["ls"].add_argument("--source", default="")
@@ -1348,10 +1373,15 @@ def legacy(argv) -> int:
     sub.choices["transcript"].add_argument("--limit", type=int, default=20)
     sub.choices["transcript"].add_argument("--all", action="store_true",
                                            help="search outside the current session")
+    sub.choices["queries"].add_argument("--limit", type=int, default=50)
+    sub.choices["save-query"].add_argument("question", nargs="*", default=[])
+    sub.choices["save-query"].add_argument("--answer", default="")
+    sub.choices["save-query"].add_argument("--project", default="")
+    sub.choices["save-query"].add_argument("--session", default="")
 
     args = parser.parse_args(argv)
 
-    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health", "transcript"):
+    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health", "transcript", "queries", "save-query", "schema"):
         if not args.user:
             args.user = mem.DEFAULT_USER
         return args.func(args)

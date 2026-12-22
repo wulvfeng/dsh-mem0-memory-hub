@@ -92,9 +92,25 @@ def save_storage_backend(backend: str) -> dict:
     return {"ok": True, "backend": backend}
 
 
+_SCHEMA_READY = {"done": False}
+
+
+def _ensure_schema_once() -> None:
+    """Write SCHEMA.md the first time the wiki backend is actually used."""
+    if _SCHEMA_READY["done"]:
+        return
+    _SCHEMA_READY["done"] = True
+    try:
+        if storage_backend() == "wiki":
+            _wiki().write_schema()
+    except Exception:
+        pass
+
+
 def _wiki():
     """Lazy import: the mem0 backend must still work if this module is absent."""
     import mem0_wiki
+    _ensure_schema_once()
     return mem0_wiki
 
 
@@ -1128,6 +1144,37 @@ def memory_provenance(memory_id: str) -> dict:
     return {"ok": True, "memory": _wiki_item(page), "turns": turns}
 
 
+def save_query_page(question: str, answer: str, scope: str = "",
+                    project: str = "", session: str = "", memory_ids=None) -> dict:
+    """Persist a question/answer pair (and its sources) as a queries/ page."""
+    try:
+        wiki = _wiki()
+        result = wiki.save_query(
+            question,
+            answer,
+            scope=scope or "project",
+            project=project or current_project(),
+            session=session or current_session(),
+            memory_ids=memory_ids or None,
+        )
+        return {"ok": True, **result}
+    except Exception as exc:
+        return {"ok": False, "error": type(exc).__name__ + ": " + str(exc)}
+
+
+def list_query_pages(limit: int = 50) -> dict:
+    return {"ok": True, "results": _wiki().list_queries(limit=limit)}
+
+
+def ensure_schema() -> dict:
+    """Create or refresh SCHEMA.md so the vault documents itself."""
+    try:
+        path = _wiki().write_schema()
+        return {"ok": True, "path": path}
+    except Exception as exc:
+        return {"ok": False, "error": type(exc).__name__ + ": " + str(exc)}
+
+
 def build_server():
     from mcp.server.mcpserver import MCPServer
 
@@ -1248,6 +1295,20 @@ def build_server():
         """
         return _json(memory_provenance(memory_id))
 
+    @server.tool()
+    def memory_save_query(question: str, answer: str, memory_ids: list[str] | None = None) -> str:
+        """Save a question and its answer as a page under queries/.
+
+        Use it when an answer is worth keeping and would otherwise have to be
+        rediscovered from scratch.
+
+        Args:
+            question: The question that was answered.
+            answer: The answer, written as the reader will use it.
+            memory_ids: Ids of the memories the answer was based on, for traceability.
+        """
+        return _json(save_query_page(question, answer, memory_ids=memory_ids))
+
     return server
 
 
@@ -1312,6 +1373,13 @@ def _start_http_api() -> int:
                     ))
                 if parsed.path == "/provenance":
                     return self._send(200, memory_provenance((params.get("id") or [""])[0]))
+                if parsed.path == "/queries":
+                    return self._send(200, list_query_pages(
+                        int((params.get("limit") or ["50"])[0])))
+                if parsed.path == "/schema":
+                    return self._send(200, ensure_schema())
+                if parsed.path == "/cache":
+                    return self._send(200, dict(ok=True, **_wiki().cache_stats()))
                 if parsed.path == "/embed/status":
                     return self._send(200, embed_status())
                 if parsed.path == "/panel":
@@ -1353,6 +1421,15 @@ def _start_http_api() -> int:
                     return self._send(200, migrate_mem0_to_wiki(force=force))
                 if parsed.path == "/wiki/sync":
                     return self._send(200, _wiki().sync_index(force=True))
+                if parsed.path == "/queries":
+                    return self._send(200, save_query_page(
+                        str(payload.get("question") or ""),
+                        str(payload.get("answer") or ""),
+                        scope=str(payload.get("scope") or ""),
+                        project=str(payload.get("project") or ""),
+                        session=str(payload.get("session") or ""),
+                        memory_ids=payload.get("memoryIds") or None,
+                    ))
                 if parsed.path == "/wiki/update":
                     return self._send(200, wiki_update(
                         str(payload.get("id") or ""),
