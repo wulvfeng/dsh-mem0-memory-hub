@@ -487,22 +487,42 @@ def _index_stale(conn: sqlite3.Connection) -> bool:
     return len(seen) != len(known)
 
 
+_SYNC_STATE = {"busy": False}
+
+
 def sync_index(force: bool = False) -> dict:
     """Bring index.db in line with the Markdown files. Cheap when unchanged."""
+    # Guard against re-entry: several helpers called from inside a sync
+    # (write_schema, stats) would otherwise call straight back into it.
+    if _SYNC_STATE["busy"]:
+        return {"ok": True, "changed": 0, "unchanged": True, "reentrant": True}
+    _SYNC_STATE["busy"] = True
+    try:
+        return _sync_index_inner(force)
+    finally:
+        _SYNC_STATE["busy"] = False
+
+
+def _sync_index_inner(force: bool = False) -> dict:
     with _WRITE_LOCK:
         conn = _connect()
         try:
             if not force and not _index_stale(conn):
                 return {"ok": True, "changed": 0, "unchanged": True}
             current = {}
-            for path, _scope, mtime in _all_files():
+            scopes: dict[str, str] = {}
+            for path, file_scope, mtime in _all_files():
                 current[path] = mtime
-            rows = {row["path"]: row for row in conn.execute("SELECT path, mtime FROM memories")}
+                scopes[path] = file_scope
+            rows = {row["path"]: row for row in conn.execute("SELECT id, path, mtime FROM memories")}
             removed = [p for p in rows if p not in current]
             for path in removed:
-                memory_id = rows[path]["id"]
-                conn.execute("DELETE FROM memories WHERE path = ?", (path,))
+                memory_id = str(rows[path]["id"])
+                conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
                 conn.execute("DELETE FROM links WHERE src = ?", (memory_id,))
+                # Edges pointing at the removed memory become dead links again,
+                # exactly as if delete_memory() had been used.
+                conn.execute("UPDATE links SET target = NULL WHERE target = ?", (memory_id,))
             changed = 0
             for path, mtime in current.items():
                 old = rows.get(path)
@@ -515,6 +535,14 @@ def sync_index(force: bool = False) -> dict:
                     continue
                 meta, body = parse_markdown(text)
                 meta.setdefault("id", os.path.splitext(os.path.basename(path))[0])
+                # A file edited by hand can carry anything: normalise the scope
+                # from the directory it actually lives in, and skip empty pages
+                # so a half-written file cannot become an empty memory.
+                meta["scope"] = scopes.get(path, "project")
+                if not str(body).strip():
+                    conn.execute("DELETE FROM memories WHERE id = ?", (str(meta.get("id")),))
+                    conn.execute("DELETE FROM links WHERE src = ?", (str(meta.get("id")),))
+                    continue
                 _upsert(conn, meta, body, path, mtime)
                 changed += 1
             # Drop FTS rows whose memory disappeared.
@@ -524,7 +552,13 @@ def sync_index(force: bool = False) -> dict:
             _invalidate_cache()
             result = {"ok": True, "changed": changed, "total": len(current),
                       "removed": len(removed), "relinked": fixed}
-            write_schema(stats())
+            # stats() calls sync_index(), so it must be read through the
+            # non-reentrant path here - calling the public stats() would
+            # recurse forever.
+            try:
+                write_schema(_stats_locked(conn))
+            except Exception:
+                pass
             return result
         finally:
             conn.close()
@@ -1214,21 +1248,20 @@ def health() -> dict:
             "orphans": orphans[:50]}
 
 
-def stats() -> dict:
-    sync_index()
-    conn = _connect()
-    try:
-        by_scope = {row["scope"]: row["n"] for row in conn.execute("SELECT scope, COUNT(*) AS n FROM memories GROUP BY scope")}
-        by_about = {row["about"]: row["n"] for row in conn.execute("SELECT about, COUNT(*) AS n FROM memories GROUP BY about")}
-        by_project = {row["project"] or "<none>": row["n"] for row in conn.execute(
-            "SELECT project, COUNT(*) AS n FROM memories GROUP BY project")}
-        by_session = {row["session"] or "<none>": row["n"] for row in conn.execute(
-            "SELECT session, COUNT(*) AS n FROM memories WHERE session != '' GROUP BY session")}
-        oldest = conn.execute("SELECT MIN(created_at) AS v FROM memories").fetchone()["v"]
-        newest = conn.execute("SELECT MAX(created_at) AS v FROM memories").fetchone()["v"]
-        total = conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"]
-    finally:
-        conn.close()
+def _stats_locked(conn: sqlite3.Connection) -> dict:
+    """Aggregate counters on an existing connection; never triggers a sync."""
+    by_scope = {row["scope"]: row["n"] for row in conn.execute("SELECT scope, COUNT(*) AS n FROM memories GROUP BY scope")}
+    by_about = {row["about"]: row["n"] for row in conn.execute("SELECT about, COUNT(*) AS n FROM memories GROUP BY about")}
+    by_project = {row["project"] or "<none>": row["n"] for row in conn.execute(
+        "SELECT project, COUNT(*) AS n FROM memories GROUP BY project")}
+    by_session = {row["session"] or "<none>": row["n"] for row in conn.execute(
+        "SELECT session, COUNT(*) AS n FROM memories WHERE session != '' GROUP BY session")}
+    oldest = conn.execute("SELECT MIN(created_at) AS v FROM memories").fetchone()["v"]
+    newest = conn.execute("SELECT MAX(created_at) AS v FROM memories").fetchone()["v"]
+    total = conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"]
+    turns_total = conn.execute("SELECT COUNT(*) AS n FROM turns").fetchone()["n"]
+    turn_sessions = conn.execute("SELECT COUNT(DISTINCT session) AS n FROM turns").fetchone()["n"]
+    turn_newest = conn.execute("SELECT MAX(created_at) AS v FROM turns").fetchone()["v"]
     return {
         "ok": True,
         "backend": "wiki",
@@ -1242,8 +1275,18 @@ def stats() -> dict:
         "newest": newest,
         "vault": _root(),
         "store_mb": round(_dir_size(_root()) / 1048576, 2),
-        "transcript": transcript_stats(),
+        "transcript": {"turns": turns_total, "sessions": turn_sessions, "newest": turn_newest},
     }
+
+
+def stats() -> dict:
+    """Counters for the panel and CLI; syncs the index first."""
+    sync_index()
+    conn = _connect()
+    try:
+        return _stats_locked(conn)
+    finally:
+        conn.close()
 
 
 def _dir_size(path: str) -> int:
@@ -1505,9 +1548,17 @@ def write_schema(stats_doc: dict | None = None) -> str:
     """Maintain a README for the vault so any agent (or person) understands it.
 
     Written on index sync, and only rewritten when the content changes, so it
-    does not churn the mtime on every scan.
+    does not churn the mtime on every scan. Callers inside sync_index must pass
+    ``stats_doc`` - the fallback below calls stats(), which syncs.
     """
-    doc = stats_doc or stats()
+    doc = stats_doc
+    if doc is None:
+        sync_index()
+        conn = _connect()
+        try:
+            doc = _stats_locked(conn)
+        finally:
+            conn.close()
     by_scope = doc.get("by_scope") or {}
     transcript = doc.get("transcript") or {}
     lines = [

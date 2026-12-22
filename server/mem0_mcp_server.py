@@ -1183,6 +1183,15 @@ def ensure_schema() -> dict:
         return {"ok": False, "error": type(exc).__name__ + ": " + str(exc)}
 
 
+def _int_param(params: dict, key: str, default: int) -> int:
+    """Read an integer query parameter, falling back instead of raising."""
+    try:
+        value = int((params.get(key) or [str(default)])[0])
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 def build_server():
     from mcp.server.mcpserver import MCPServer
 
@@ -1376,14 +1385,13 @@ def _start_http_api() -> int:
                         (params.get("q") or [""])[0],
                         session=(params.get("session") or [""])[0],
                         project=(params.get("project") or [""])[0],
-                        limit=int((params.get("limit") or ["20"])[0]),
+                        limit=_int_param(params, "limit", 20),
                         include_all=(params.get("all") or ["0"])[0] in ("1", "true"),
                     ))
                 if parsed.path == "/provenance":
                     return self._send(200, memory_provenance((params.get("id") or [""])[0]))
                 if parsed.path == "/queries":
-                    return self._send(200, list_query_pages(
-                        int((params.get("limit") or ["50"])[0])))
+                    return self._send(200, list_query_pages(_int_param(params, "limit", 50)))
                 if parsed.path == "/schema":
                     return self._send(200, ensure_schema())
                 if parsed.path == "/cache":
@@ -1399,7 +1407,7 @@ def _start_http_api() -> int:
                         (params.get("scope") or ["all"])[0],
                         (params.get("about") or ["all"])[0],
                         (params.get("contains") or [""])[0],
-                        int((params.get("limit") or ["200"])[0]),
+                        _int_param(params, "limit", 200),
                         (params.get("session") or [""])[0],
                     ))
                 if parsed.path.startswith("/tools/"):

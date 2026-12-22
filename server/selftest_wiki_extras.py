@@ -133,6 +133,49 @@ def main() -> int:
     check("cached hits still refresh strength",
           all("strength" in item for item in again), again[:1])
 
+    # --- second review pass -----------------------------------------------
+    # sync_index used to call write_schema(stats()) -> stats() -> sync_index()
+    # and recurse until RecursionError. It must stay callable from itself.
+    try:
+        wiki.sync_index(force=True)
+        ok = True
+    except RecursionError:
+        ok = False
+    check("sync_index does not recurse", ok)
+    check("stats still works", isinstance(wiki.stats().get("total"), int))
+
+    # A file deleted outside the app must drop out of the index, and the
+    # edge that pointed at it must become a dead link again.
+    victim = wiki.write_memory("被外部删除的目标", "project", "demo", "", "user")
+    referrer = wiki.write_memory("引用 [[被外部删除的目标]]", "project", "demo", "", "user")
+    os.remove(victim["path"])
+    resync = wiki.sync_index()
+    check("external delete is picked up", resync.get("removed", 0) >= 1, resync)
+    check("edge to the deleted file is dead",
+          any(d["target"] == "被外部删除的目标" for d in wiki.health()["deadLinks"]),
+          wiki.health()["deadLinks"])
+    check("referrer still lists a dead link",
+          "被外部删除的目标" in wiki.graph(referrer["id"])["deadLinks"])
+
+    # A hand-written page can claim any scope; the directory must win.
+    hand_dir = os.path.join(wiki._root(), "project", "demo")
+    os.makedirs(hand_dir, exist_ok=True)
+    hand = os.path.join(hand_dir, "handmade.md")
+    with open(hand, "w", encoding="utf-8") as fh:
+        fh.write("---\nid: handmade\nscope: global\n---\n手工写的记忆")
+    wiki._invalidate_cache()
+    row = [x for x in wiki.list_everything() if x["id"] == "handmade"]
+    check("hand-written scope follows its directory",
+          bool(row) and row[0]["metadata"]["scope"] == "project", row[:1])
+
+    # An empty page must not become an empty memory.
+    with open(hand, "w", encoding="utf-8") as fh:
+        fh.write("---\nid: handmade\n---\n   \n")
+    os.utime(hand, None)
+    wiki._invalidate_cache()
+    check("empty page is not indexed",
+          not [x for x in wiki.list_everything() if x["id"] == "handmade"])
+
     print()
     print("failures:", len(FAILURES), FAILURES if FAILURES else "")
     return 1 if FAILURES else 0
