@@ -101,7 +101,9 @@ mem0.cmd health                       # 断链 / 孤立页面
 
 **自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，服务启动时会在后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。
 
-依赖是后台安装的，可能与这次尝试赛跑；也可能你是以 `mem0` 启动、运行中才切到空 wiki。两种情况都由一个常驻检查覆盖：每 60 秒（`MEM0_MIGRATION_RETRY_SEC=0` 关闭）重新读取一次当前后端，遇到可重试的失败（mem0 未装、存储暂不可用）就继续尝试，直到库里有数据或迁移完成。想重来用 `mem0.cmd migrate --force`。
+依赖是后台安装的，可能与这次尝试赛跑；也可能你是以 `mem0` 启动、运行中才切到空 wiki。两种情况都由一个常驻检查覆盖：每 60 秒（`MEM0_MIGRATION_RETRY_SEC=0` 关闭）重新读取一次当前后端，遇到可重试的失败（mem0 未装、存储暂不可用）就继续尝试，直到库里有数据或迁移完成。
+
+上限按**真正发起的迁移尝试**计算（`MEM0_MIGRATION_MAX_ATTEMPTS`，默认 240 次，约 4 小时）；停留在 `mem0` 后端的时间不计入，所以切到 wiki 时仍有完整配额。想重来用 `mem0.cmd migrate --force`。
 
 > `expire`（过期时间）只在 `mem0` 后端可用；`wiki` 后端没有 TTL 概念，会直接提示。
 

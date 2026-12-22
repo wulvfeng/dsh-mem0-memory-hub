@@ -706,14 +706,9 @@ def add(text, user_id: str = "", metadata: dict | None = None, session: str = ""
     if storage_backend() == "wiki":
         return _wiki_add(text, metadata, session, project, scope, about, auto)
     try:
-        sid = current_session(session)
-        proj = current_project(project)
-        if session and not project:
-            # Tag with the project the named session actually belongs to, not
-            # with whatever project is active right now.
-            own = _project_name(_cwd_for_session(sid))
-            if own:
-                proj = own
+        # Same rule as the wiki backend, so a memory cannot land in a different
+        # project depending on which store happens to be active.
+        scope, proj, sid = resolve_write_scope(scope, project, session)
         meta = dict(metadata or {})
         if sid:
             meta.setdefault("session_id", sid)
@@ -725,6 +720,11 @@ def add(text, user_id: str = "", metadata: dict | None = None, session: str = ""
             scope = "project" if proj else "session"
         meta["scope"] = scope
         meta["about"] = about if about in ("user", "agent") else "user"
+        # Shared cleanup: a global memory keeps no project, exactly as the wiki
+        # backend enforces inside write_memory.
+        meta = normalize_metadata(meta)
+        if meta["scope"] == "global":
+            proj = ""
         with memory_session() as mem:
             # Only the background distiller is allowed to rewrite or replace
             # existing memories. Everything a person writes is stored verbatim,
@@ -748,23 +748,64 @@ def add(text, user_id: str = "", metadata: dict | None = None, session: str = ""
         return _error(exc)
 
 
+def resolve_write_scope(scope: str, project: str, session: str) -> tuple[str, str, str]:
+    """Decide (scope, project, session) for a write, identically for both backends.
+
+    Rules, in the order a caller can express them:
+
+    - ``session``: follow the session's own workspace. A caller-named project is
+      ignored, because a session memory belongs to the session's project.
+    - ``project``: honour an explicit project; fall back to the active project.
+    - ``global``: no project at all, so the row cannot surface in per-project
+      views.
+    - scope omitted (""): when a session was *explicitly* supplied and no
+      project was named, derive the project from that session. This is the
+      historical case: writing into an old conversation must not be filed under
+      whichever project happens to be active now.
+    """
+    sid = current_session(session)
+    explicit_project = str(project or "").strip()
+    proj = current_project(project)
+    wanted = str(scope or "").strip()
+
+    if wanted == "session":
+        own = _project_name(_cwd_for_session(sid)) if sid else ""
+        return "session", (own or proj), sid
+    if wanted == "global":
+        return "global", "", sid
+    if wanted == "project":
+        return "project", proj, sid
+    # Scope omitted: a session id that the caller passed wins over the active
+    # project, but only when no project was named explicitly.
+    if session and sid and not explicit_project:
+        own = _project_name(_cwd_for_session(sid))
+        if own:
+            return ("project" if own else "session"), own, sid
+    return (("project" if proj else "session"), proj, sid)
+
+
+def normalize_metadata(meta: dict) -> dict:
+    """Final metadata cleanup shared by both backends.
+
+    A global memory carries no project: keeping one makes it show up in
+    per-project views that filter on the project field.
+    """
+    out = dict(meta or {})
+    if str(out.get("scope") or "") == "global":
+        out["project"] = ""
+    return out
+
+
 def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
     """Store a memory as a Markdown page. Same contract as add()."""
     try:
         wiki = _wiki()
-        sid = current_session(session)
-        proj = current_project(project)
-        # Only a SESSION-scoped memory is tied to the session's own project. A
-        # project- or global-scoped write must respect the project the caller
-        # named: `memory_add(scope="project", project="beta")` from a session
-        # that happens to live in alpha belongs in beta, and `mem0.cmd add
-        # --project beta` must not silently land in alpha. Note that `sid` is
-        # populated even when no session was passed (it falls back to the most
-        # recently active one), so it cannot be used as the trigger.
-        if scope == "session" and sid:
-            own = _project_name(_cwd_for_session(sid))
-            if own:
-                proj = own
+        # One shared rule for both backends (see resolve_write_scope):
+        # session follows its session, project honours the caller, global has no
+        # project, and an omitted scope derives from an explicitly named
+        # session rather than from whichever project is active.
+        resolved_scope, proj, sid = resolve_write_scope(scope, project, session)
+        scope = resolved_scope
         body = text
         # mem0 accepts a message list; the wiki stores the distilled sentence,
         # so flatten a conversation into readable 'user / assistant' lines.
@@ -1758,23 +1799,33 @@ if __name__ == "__main__":
             interval = float(os.environ.get("MEM0_MIGRATION_RETRY_SEC", "60"))
             if interval <= 0:
                 return
-            attempt = 0
+            # Counts real migration attempts only. Time spent on the mem0
+            # backend must not consume the budget: a user who stays on mem0 for
+            # a day and then switches to an empty wiki still deserves a full
+            # allowance of attempts.
+            attempts = 0
+            max_attempts = int(os.environ.get("MEM0_MIGRATION_MAX_ATTEMPTS", "240"))
             while True:
                 time.sleep(interval)
-                attempt += 1
                 try:
                     if storage_backend() != "wiki":
+                        # Nothing to migrate while mem0 is the active backend;
+                        # this is not an attempt, so do not count it.
                         continue
+                    attempts += 1
                     result = ensure_wiki_migrated()
                 except Exception:
-                    # A transient failure is retried; the loop is the retry.
+                    if attempts >= max_attempts:
+                        return
                     continue
-                # retryable is set while mem0's dependencies are still missing.
+                # retryable is set while the migration can still succeed later
+                # (dependencies missing, store busy). A finished or skipped
+                # migration ends the loop.
                 if not result.get("retryable"):
                     return
-                # Give up only after a long, bounded number of attempts so a
-                # permanently broken install does not poll forever.
-                if attempt > 240:
+                if attempts >= max_attempts:
+                    # Bounded: a permanently broken install must not poll for
+                    # the lifetime of the process.
                     return
 
         threading.Thread(target=_warmup, daemon=True, name="mem0-warmup").start()

@@ -415,6 +415,52 @@ def main() -> int:
         got = rows[0]["metadata"]["project"] if rows else "missing"
         check("global memory carries no project", got == "", got)
 
+        # --- scope omitted, historical session ---------------------------
+        # No scope given: a session that is NOT the active one must still
+        # decide the project, or an old conversation's memory gets filed under
+        # whichever project happens to be open.
+        omitted = json.loads(srv.add("省略 scope 的历史会话记忆", session="sess-b"))
+        rows = (omitted.get("result") or {}).get("results") or []
+        got = rows[0]["metadata"]["project"] if rows else None
+        check("omitted scope follows the named session", got == "projB", got)
+
+        # ...but an explicit project still wins over the session.
+        omitted_explicit = json.loads(srv.add("省略 scope 但显式指定项目", session="sess-b",
+                                              project="projA"))
+        rows = (omitted_explicit.get("result") or {}).get("results") or []
+        got = rows[0]["metadata"]["project"] if rows else None
+        check("omitted scope still honours an explicit project", got == "projA", got)
+
+        # --- shared resolver, exercised directly -------------------------
+        # Both backends call this, so its rules are asserted without a store.
+        rules = [
+            ("session", "projB", "sess-b", ("session", "projB")),
+            ("project", "projB", "sess-a", ("project", "projB")),
+            # No project named: the documented default (active project) applies.
+            ("project", "", "sess-b", ("project", "projA")),
+            ("global", "projB", "sess-a", ("global", "")),
+            ("", "", "sess-b", ("project", "projB")),
+            ("", "projA", "sess-b", ("project", "projA")),
+        ]
+        for want_scope, want_project, want_session, expected in rules:
+            got_scope, got_project, _ = srv.resolve_write_scope(want_scope, want_project, want_session)
+            ok = (got_scope, got_project) == expected
+            check("resolve_write_scope(%r, %r, %r)" % (want_scope, want_project, want_session),
+                  ok, {"got": (got_scope, got_project), "want": expected})
+
+        # The mem0 branch is not runnable here (no mem0 install), so the cleanup
+        # it applies is asserted through the shared function it now calls.
+        cleaned = srv.normalize_metadata({"scope": "global", "project": "leaked"})
+        check("normalize_metadata drops the project of a global memory",
+              cleaned.get("project") == "", cleaned)
+        kept = srv.normalize_metadata({"scope": "project", "project": "kept"})
+        check("normalize_metadata keeps a project memory's project",
+              kept.get("project") == "kept", kept)
+        # The wiki backend enforces the same rule internally.
+        wiki_global = wiki.write_memory("wiki 的全局记忆", "global", "projB", "", "user")
+        check("wiki clears the project of a global memory",
+              wiki_global["meta"].get("project") == "", wiki_global["meta"].get("project"))
+
     # --------------------------------------------------- user id consistency
     # ingest and backfill used to ignore --user, so a write landed under
     # DEFAULT_USER while reads used the configured id.

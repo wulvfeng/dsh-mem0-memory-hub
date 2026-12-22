@@ -177,8 +177,20 @@ export function apply(ctx, config = {}) {
     return cliRunner.buildChildEnv(process.env, home, config.userId, extra)
   }
 
-  function startService() {
-    if (mem0Child) return mem0Child
+  function startService(options) {
+    const force = Boolean(options && options.force)
+    if (mem0Child && !force) return mem0Child
+    if (mem0Child && force) {
+      // A restart was explicitly requested (the old port was proven dead) but
+      // the child handle still looks alive. Handing it back would not spawn
+      // anything, so the port file the caller just dropped would never be
+      // rewritten. Replace the process instead.
+      ctx.logger.warn('dsh-mem0: restarting memory service on request')
+      try { mem0Child.kill() } catch (error) { void error }
+      mem0Child = null
+      invalidatePort()
+      serviceBackoffAt = 0
+    }
     if (serviceCoolingDown()) return null
     if ((pythonLooksAbsolute && !existsSync(pythonPath)) || !existsSync(serverPath)) {
       ctx.logger.warn('dsh-mem0: mem0 runtime missing (python=' + pythonPath + ', server=' + serverPath + ')')
@@ -338,7 +350,7 @@ export function apply(ctx, config = {}) {
       method: 'POST',
       body: payload || {},
       timeoutMs: 30000,
-      ensure: function () { return ensureService(0) },
+      ensure: function () { return ensureReady() },
       recover: function (stalePort) { return recoverService(stalePort) },
     }).then(function (result) {
       if (result.ok && result.doc) return result.doc
@@ -611,14 +623,41 @@ export function apply(ctx, config = {}) {
       // only proof the port still belongs to it rather than to some other
       // local process that reused the number.
       verify: { timeoutMs: 2000 },
-      start: function () {
-        try { return startService() } catch (error) { return null }
+      start: function (info) {
+        // force=true only when a stale port was proven dead: then the running
+        // child has to be replaced, otherwise it returns the old handle and no
+        // new port file is ever written.
+        try { return startService({ force: Boolean(info && info.force) }) } catch (error) { return null }
       },
     })
     cachedPort = next
     cachedPortAt = next ? Date.now() : 0
     serviceBackoffAt = portState.coolingDown() ? Date.now() : 0
     return next
+  }
+
+  /**
+   * Asynchronous first-port acquisition.
+   *
+   * The synchronous ensureService() starts a process and returns immediately,
+   * but a just-spawned Python service has not written its port file yet, so it
+   * usually returns 0. That made the first request after a crash fail and only
+   * the second one succeed. Here the same start+wait+health loop that recovery
+   * uses is applied, so a single request can wait out a cold start.
+   */
+  async function ensureReady() {
+    if (installingDeps) return 0
+    const port = await service.ensureService({
+      state: portState,
+      stalePort: 0,
+      verify: { timeoutMs: 2000 },
+      start: function () {
+        try { return startService() } catch (error) { return null }
+      },
+    })
+    cachedPort = port
+    cachedPortAt = port ? Date.now() : 0
+    return port
   }
 
   /**
@@ -640,7 +679,7 @@ export function apply(ctx, config = {}) {
       path: path,
       method: 'GET',
       timeoutMs: timeoutMs || 20000,
-      ensure: function () { return ensureService(0) },
+      ensure: function () { return ensureReady() },
       recover: function (stalePort) { return recoverService(stalePort) },
     }).then(function (result) {
       if (!result.ok || !result.doc) return null
@@ -656,7 +695,7 @@ export function apply(ctx, config = {}) {
       method: 'POST',
       body: data || {},
       timeoutMs: timeoutMs || 20000,
-      ensure: function () { return ensureService(0) },
+      ensure: function () { return ensureReady() },
       recover: function (stalePort) { return recoverService(stalePort) },
     }).then(function (result) {
       if (!result.ok || !result.doc) return null

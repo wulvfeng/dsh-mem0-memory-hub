@@ -53,24 +53,48 @@ function requestOnce(options) {
 /**
  * Perform a request with one recovery retry.
  *
- * `recover(stalePort)` must return a verified port (or 0). ANY verified port is
- * accepted for the retry - including the same number, because a service that
- * restarts in place keeps its port and that is the common case. The retry uses
- * that verified port directly instead of going back through ensureService,
- * which would treat it as stale and delete the new service's port file.
+ * Two failure kinds are treated very differently:
+ *
+ * - Transport failure (connection refused/reset, timeout, no listener at all):
+ *   the service is probably gone, so recover once and retry. `recover` gets the
+ *   stale port and must return a verified healthy port (or 0).
+ * - HTTP error response (4xx/5xx): the service answered, so it is alive. A 500
+ *   is a bug in one handler, not a dead process; retrying it after a restart
+ *   would also destroy the port file of a perfectly healthy service. The
+ *   response is returned as-is.
+ *
+ * `ensure` may also be asynchronous and is used when no port is known yet: the
+ * service may still be starting, so give it the same start+wait+health budget
+ * as recovery instead of failing on the first attempt.
  */
 async function requestWithRecovery(options) {
   const {
     ensure, recover, port: knownPort, method, path, body, timeoutMs,
   } = options
-  const firstPort = knownPort || (ensure ? ensure() : 0)
+
+  const firstPort = knownPort || (ensure ? await ensure() : 0)
+  if (!firstPort && recover) {
+    // Nothing usable yet. That is indistinguishable from "it just died", so
+    // recover before giving up - otherwise the first request after a crash
+    // always fails and only the second one succeeds.
+    const recoveredPort = await recover(0)
+    if (recoveredPort) {
+      const result = await requestOnce({ port: recoveredPort, method, path, body, timeoutMs })
+      return Object.assign(result, { recovered: true, port: recoveredPort })
+    }
+    return { ok: false, error: 'service unavailable' }
+  }
   if (!firstPort) return { ok: false, error: 'service unavailable' }
 
   const first = await requestOnce({ port: firstPort, method, path, body, timeoutMs })
-  if (first.ok && first.status && first.status < 500) return first
+  // Any HTTP answer means the process is alive: hand it back untouched.
+  if (first.ok) return first
+  if (!recover) return first
 
-  const nextPort = recover ? await recover(firstPort) : 0
-  if (!nextPort) return { ok: false, error: 'service unavailable after recovery', firstError: first.error }
+  const nextPort = await recover(firstPort)
+  if (!nextPort) {
+    return { ok: false, error: 'service unavailable after recovery', firstError: first.error }
+  }
   const second = await requestOnce({ port: nextPort, method, path, body, timeoutMs })
   return Object.assign(second, { recovered: true, port: nextPort })
 }

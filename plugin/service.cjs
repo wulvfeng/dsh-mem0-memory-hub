@@ -166,17 +166,20 @@ async function ensureService(options) {
   const start = options.start || function () {}
   const stalePort = options.stalePort || 0
   const verify = options.verify || {}
-  if (stalePort) state.invalidate()
+
+  // Verify BEFORE touching the port file. Deleting it first meant a healthy
+  // service lost its advertised port: start() then returned the still-running
+  // child (no new process was spawned to rewrite the file), the wait loop timed
+  // out and every later request saw "no service" even though it was healthy.
   const existing = state.read(!!stalePort)
-  if (existing) {
-    // The file can outlive the process, so verify before trusting it.
-    if (await verifyPort(existing, verify)) return existing
-    state.invalidate()
-  }
+  if (existing && await verifyPort(existing, verify)) return existing
+  // Only now, with the port proven unusable, is it safe to drop it.
+  if (existing) state.invalidate()
+
   if (state.coolingDown()) return 0
   let started = null
   try {
-    started = start()
+    started = start({ stalePort: stalePort, force: Boolean(stalePort) })
   } catch (error) {
     started = null
   }
@@ -188,7 +191,7 @@ async function ensureService(options) {
   for (let attempt = 0; attempt < 40; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 100))
     const port = state.read(true)
-    if (port && await verifyPort(port, verify)) return port
+    if (port && port !== existing && await verifyPort(port, verify)) return port
   }
   state.markFailed()
   return 0

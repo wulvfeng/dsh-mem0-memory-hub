@@ -27,7 +27,8 @@ function check(name, cond, detail) {
 }
 
 /** A fake mem0 service that answers /health and one tool endpoint. */
-function startService(port) {
+function startService(port, options) {
+  const opts = options || {}
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
       res.setHeader('content-type', 'application/json')
@@ -38,7 +39,18 @@ function startService(port) {
       if (req.url === '/tools/search') {
         let body = ''
         req.on('data', (c) => { body += c })
-        req.on('end', () => res.end(JSON.stringify({ ok: true, echo: JSON.parse(body || '{}') })))
+        req.on('end', () => {
+          const reply = () => {
+            if (opts.failTools) {
+              res.statusCode = 500
+              res.end(JSON.stringify({ ok: false, error: 'simulated handler bug' }))
+              return
+            }
+            res.end(JSON.stringify({ ok: true, echo: JSON.parse(body || '{}') }))
+          }
+          if (opts.slowMs) setTimeout(reply, opts.slowMs)
+          else reply()
+        })
         return
       }
       res.statusCode = 404
@@ -164,7 +176,99 @@ try {
   check('cooldown blocks a restart attempt', coolStarts === 0, coolStarts)
   check('cooldown returns no port', coolPort === 0, coolPort)
 
-  // --- 6. a port held by a foreign process is not trusted --------------
+  // --- 7. HTTP 5xx must NOT destroy a healthy service -------------------
+  // A handler bug answers 500 while /health is fine. Recovery used to run
+  // anyway: it invalidated the port file, startService() returned the still
+  // running child, nothing rewrote the file, and every later request lost the
+  // service.
+  const buggy = await startService(0, { failTools: true })
+  live.push(buggy.server)
+  writeFileSync(portFile, String(buggy.port))
+  const fivestate = service.createPortState({ portFile, cooldownMs: 5000 })
+  let fiveStarts = 0
+  const five = await recovery.requestWithRecovery({
+    path: '/tools/search',
+    method: 'POST',
+    body: { query: 'boom' },
+    ensure: async () => buggy.port,
+    recover: async () => { fiveStarts += 1; return buggy.port },
+  })
+  check('a 500 response is returned to the caller', five.ok === true && five.status === 500,
+    { ok: five.ok, status: five.status })
+  check('a 500 does not trigger a restart', fiveStarts === 0, fiveStarts)
+  check('a 500 leaves the port file in place', existsSync(portFile))
+  check('the port file still names the service',
+    Number(readFileSync(portFile, 'utf8').trim()) === buggy.port, readFileSync(portFile, 'utf8').trim())
+  check('the service is still healthy after a 500',
+    (await service.verifyPort(buggy.port, { timeoutMs: 2000 })) === true)
+  check('state still reports the live port', fivestate.read() === buggy.port, fivestate.read())
+  // And a later request still reaches the same live process: the 500 above did
+  // not tear anything down, so the next call is answered (with its own 500,
+  // because this fake fails the tool on purpose) instead of "unavailable".
+  const afterFive = await recovery.requestOnce({ port: buggy.port, path: '/tools/search', method: 'POST', body: { query: 'ok' } })
+  check('a later request still reaches the same service after a 500',
+    afterFive.ok === true && afterFive.status === 500, { ok: afterFive.ok, status: afterFive.status })
+
+  // --- 8. a timeout is a transport failure, and must still recover -------
+  // A slow LLM call over the client timeout looks identical to a dead socket
+  // at the transport layer; recovery must hand back the same healthy port
+  // rather than deleting its file.
+  const slow = await startService(0, { slowMs: 400 })
+  live.push(slow.server)
+  writeFileSync(portFile, String(slow.port))
+  const slowState = service.createPortState({ portFile, cooldownMs: 5000 })
+  let slowStarts = 0
+  const timedOut = await recovery.requestWithRecovery({
+    path: '/tools/search',
+    method: 'POST',
+    body: { query: 'slow' },
+    timeoutMs: 100,
+    ensure: async () => slow.port,
+    recover: async (stalePort) => {
+      slowStarts += 1
+      // The health probe still passes, so a correct recovery returns the same
+      // port without deleting anything.
+      return (await service.verifyPort(stalePort, { timeoutMs: 2000 })) ? stalePort : 0
+    },
+  })
+  check('a timeout enters recovery', slowStarts >= 1, slowStarts)
+  check('recovery keeps the healthy port after a timeout', timedOut.port === slow.port,
+    { wanted: slow.port, got: timedOut.port })
+  check('the port file survives a timeout', existsSync(portFile))
+  check('the healthy service is not restarted for a timeout',
+    (await service.verifyPort(slow.port, { timeoutMs: 2000 })) === true)
+
+  // --- 9. cold start: no port file yet, first request must still work ----
+  // After a real crash died() removes the file. The first request used to give
+  // up ("service unavailable") because the new process had not written it yet.
+  const coldFile = join(work, 'cold-port.txt')
+  rmSync(coldFile, { force: true })
+  const coldState = service.createPortState({ portFile: coldFile, cooldownMs: 5000 })
+  let coldStarts = 0
+  const cold = await recovery.requestWithRecovery({
+    path: '/tools/search',
+    method: 'POST',
+    body: { query: 'cold' },
+    ensure: async () => {
+      // Simulates index.ensureReady(): the service is not up yet.
+      return 0
+    },
+    recover: async () => {
+      coldStarts += 1
+      // The process takes a moment to bind and write its port file.
+      await new Promise((r) => setTimeout(r, 300))
+      const svc = await startService(0)
+      live.push(svc.server)
+      writeFileSync(coldFile, String(svc.port))
+      return svc.port
+    },
+  })
+  check('a cold start is recovered within the first request',
+    cold.ok === true && cold.recovered === true, { ok: cold.ok, error: cold.error })
+  check('the cold-start request reached the service',
+    cold.doc && cold.doc.echo && cold.doc.echo.query === 'cold', cold.doc)
+  check('recovery ran once for the cold start', coldStarts === 1, coldStarts)
+  check('the port file exists after cold-start recovery', existsSync(coldFile))
   // A listener that is NOT our service: it accepts connections but does not
   // answer the identifying /health shape.
   const foreign = await new Promise((resolve) => {
