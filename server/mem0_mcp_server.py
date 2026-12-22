@@ -571,11 +571,14 @@ def _scopes_for(scope: str, project: str, session: str):
     if scope in ("all", "user"):
         # "all" means every session of THIS project plus global. Another
         # project's memories are only reachable by naming that project.
+        # The session filter must NOT be added here: with it the result was
+        # identical to "auto" and other sessions of the same project were
+        # invisible, which contradicts the documented contract. A bare
+        # {"project": proj} matches session-level rows too, because every
+        # memory carries its project tag regardless of scope.
         filters = [{"scope": "global"}]
         if proj:
             filters.append({"project": proj})
-        if sid:
-            filters.append({"session_id": sid})
         return filters
     if scope == "session":
         return [{"scope": "session", "session_id": sid}] if sid else []
@@ -1125,20 +1128,30 @@ def search_transcript(query: str = "", session: str = "", project: str = "",
                       limit: int = 10, include_all: bool = False) -> dict:
     """Search raw conversation turns.
 
-    Without `include_all` the search stays inside the caller's own session or
-    project, so a transcript lookup cannot cross project boundaries.
+    The scope rule matches the memory tools: a call never crosses into another
+    project unless that project is named explicitly.
+
+    - no include_all: this session only.
+    - include_all: every session of THIS project (or the named project).
+    - an explicit `project` always wins, and is the only way to leave the
+      caller's own project.
     """
     wiki = _wiki()
     sid = current_session(session)
     proj = current_project(project)
-    if include_all:
-        rows = wiki.search_turns(query, session=session, project=project, limit=limit)
+    if project:
+        # Explicit project: search exactly that project.
+        rows = wiki.search_turns(query, project=project, session=session, limit=limit)
+    elif include_all:
+        # Widen to the current project, never to the whole store.
+        rows = wiki.search_turns(query, project=proj, limit=limit) if proj \
+            else wiki.search_turns(query, session=sid, limit=limit)
     elif sid:
         rows = wiki.search_turns(query, session=sid, limit=limit)
     elif proj:
         rows = wiki.search_turns(query, project=proj, limit=limit)
     else:
-        rows = wiki.search_turns(query, limit=limit)
+        rows = []
     return {"ok": True, "count": len(rows), "results": rows}
 
 

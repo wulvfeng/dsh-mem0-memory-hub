@@ -442,28 +442,91 @@ def cmd_rm(args) -> int:
     return 0
 
 
+EXPORT_FIELDS = ("scope", "project", "session_id", "about", "source")
+
+
 def cmd_export(args) -> int:
     items = _fetch(args.user)
-    rows = [{"memory": i.get("memory"), "metadata": _meta(i), "created_at": i.get("created_at")} for i in items]
+    rows = []
+    for item in items:
+        meta = _meta(item)
+        row = {
+            "memory": item.get("memory"),
+            "created_at": item.get("created_at"),
+            "metadata": meta,
+        }
+        # Flatten the identity fields so an import does not have to guess
+        # which of them the destination store would otherwise recompute.
+        for key in EXPORT_FIELDS:
+            if meta.get(key) is not None:
+                row[key] = meta.get(key)
+        rows.append(row)
     with open(args.path, "w", encoding="utf-8") as fh:
-        json.dump({"user_id": args.user, "count": len(rows), "memories": rows}, fh, ensure_ascii=False, indent=1)
+        json.dump({"user_id": args.user, "count": len(rows), "memories": rows},
+                  fh, ensure_ascii=False, indent=1)
     print(json.dumps({"ok": True, "exported": len(rows), "path": args.path}, ensure_ascii=False))
     return 0
 
 
 def cmd_import(args) -> int:
+    """Recreate memories with their original identity and timestamps.
+
+    A plain add() lets the store recompute scope/project/session/about from
+    whatever is active right now, and drops created_at - so a backup restored
+    later would silently change ownership and lose its history. The import
+    therefore writes the recorded fields explicitly.
+    """
     with open(args.path, "r", encoding="utf-8") as fh:
         doc = json.load(fh)
-    added = 0
+    imported = 0
+    skipped = 0
+    failed = 0
+    wiki = mem._wiki() if _wiki_backend() else None
     for row in doc.get("memories") or []:
-        text = row.get("memory")
+        text = str(row.get("memory") or "").strip()
         if not text:
+            skipped += 1
             continue
-        out = mem.add(str(text), user_id=args.user, metadata=row.get("metadata") or {})
-        if '"ok": true' in out:
-            added += 1
-    print(json.dumps({"ok": True, "imported": added}, ensure_ascii=False))
-    return 0
+        meta = dict(row.get("metadata") or {})
+        for key in EXPORT_FIELDS:
+            if row.get(key) is not None:
+                meta[key] = row.get(key)
+        scope = str(meta.get("scope") or "project")
+        project = str(meta.get("project") or "")
+        session = str(meta.get("session_id") or "")
+        about = str(meta.get("about") or "user")
+        source = str(meta.get("source") or "")
+        created_at = row.get("created_at") or meta.get("created_at") or ""
+        try:
+            if wiki is not None:
+                extra = {"source": source}
+                if created_at:
+                    extra["created_at"] = str(created_at)
+                if meta.get("turn") not in (None, ""):
+                    extra["turn"] = str(meta.get("turn"))
+                wiki.write_memory(text, scope=scope, project=project, session=session,
+                                  about=about, source=source, extra=extra)
+                imported += 1
+                continue
+            out = mem.add(str(text), user_id=args.user, metadata=dict(meta, scope=scope,
+                                                                      project=project,
+                                                                      session_id=session,
+                                                                      about=about,
+                                                                      source=source),
+                          session=session, project=project, scope=scope, about=about)
+            if '"ok": true' in out:
+                imported += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+    if wiki is not None:
+        _purge_panel_cache([])
+    payload = {"ok": failed == 0, "imported": imported, "skipped": skipped}
+    if failed:
+        payload["failed"] = failed
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if failed == 0 else 1
 
 
 
@@ -670,6 +733,65 @@ def cmd_sessions(args) -> int:
     return 0
 
 
+def _project_from_log(path: str) -> tuple[str, str]:
+    """The (cwd, project) a session log belongs to, read from its own header.
+
+    Ingest and backfill replay sessions that are usually NOT the one running
+    now, so the active project must never be used for them: the store would
+    otherwise file one project's history under another project's memories.
+    """
+    try:
+        events = _read_header_events(path)
+    except Exception:
+        return "", ""
+    for event in events:
+        if event.get("type") == "session":
+            data = event.get("data") or event
+            cwd = str(data.get("cwd") or "")
+            if cwd:
+                return cwd, os.path.basename(cwd.rstrip("\\/"))
+    return "", ""
+
+
+def _read_header_events(path: str) -> list:
+    """Just the events needed to find the session header (first few KB)."""
+    try:
+        import io
+        import zstandard as zstd
+        with open(path, "rb") as fh:
+            raw = fh.read(65536)
+        reader = zstd.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True)
+        text = reader.read().decode("utf-8", "replace")
+    except Exception:
+        return []
+    events = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            continue
+    return events
+
+
+def _write_turn_index(session_id: str, project: str, turn: dict,
+                      user: str, assistant: str, source: str) -> None:
+    """Project a successfully distilled turn into the transcript index."""
+    try:
+        if not _wiki_backend():
+            return
+        mem._wiki().record_turn(
+            session_id, project, turn.get("turn"), user, assistant,
+            start_seq=int(turn.get("start") or 0),
+            end_seq=int(turn.get("end") or 0),
+            source=source,
+        )
+    except Exception:
+        pass
+
+
 def cmd_ingest(args) -> int:
     session_id = args.session
     if not session_id:
@@ -685,29 +807,51 @@ def cmd_ingest(args) -> int:
     cursor = int(state.get(session_id, {}).get("last_end", -1))
     events = auto.read_events(info["path"])
     turns = auto.extract_turns(events, cursor)
+    # The session's own project, never the one that happens to be active now.
+    _cwd, project = _project_from_log(info["path"])
     limit = max(1, int(args.max_turns or 8))
     done = 0
+    skipped = 0
+    failed = 0
     for turn in turns[:limit]:
         user = "\n".join(turn["user"])[:auto.USER_MAX]
         assistant = "\n".join(turn["assistant"])[:auto.ASSISTANT_MAX]
-        state.setdefault(session_id, {})["last_end"] = turn["end"]
         if not auto.worth_remembering(user, assistant):
+            # Nothing worth storing: safe to move past this turn.
+            state.setdefault(session_id, {})["last_end"] = turn["end"]
             auto.save_state(state)
+            skipped += 1
             continue
         messages = []
         if user:
             messages.append({"role": "user", "content": user})
         if assistant:
             messages.append({"role": "assistant", "content": assistant})
-        result = mem.add(messages, session=session_id, scope="session",
+        result = mem.add(messages, session=session_id, project=project, scope="session",
                          metadata={"source": "ingest", "turn": turn.get("turn")})
         auto._log("ingest " + session_id[:20] + " turn " + str(turn.get("turn")) + " -> " + result[:80])
-        auto.save_state(state)
         if '"ok": true' not in result:
+            # Do NOT advance the cursor: this turn must be retried, otherwise a
+            # transient model/embedding failure loses it forever.
+            failed += 1
             break
+        _write_turn_index(session_id, project, turn, user, assistant, "ingest")
+        state.setdefault(session_id, {})["last_end"] = turn["end"]
+        auto.save_state(state)
         done += 1
-    print(json.dumps({"ok": True, "session": session_id, "turns": len(turns), "processed": done}, ensure_ascii=False))
-    return 0
+    payload = {
+        "ok": failed == 0,
+        "session": session_id,
+        "project": project,
+        "turns": len(turns),
+        "processed": done,
+        "skipped": skipped,
+    }
+    if failed:
+        payload["failed"] = failed
+        payload["error"] = "a turn failed to store; the cursor was left before it so it will be retried"
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if failed == 0 else 1
 
 
 
@@ -771,6 +915,10 @@ def cmd_backfill(args) -> int:
         except Exception:
             status["doneSessions"] += 1
             continue
+        # Each session is filed under the project it was opened in. Using the
+        # active project here would move a whole project's history into a
+        # different project's memory space.
+        _cwd, project = _project_from_log(path)
         status["current"] = sid
         for turn in turns:
             if max_turns and processed >= max_turns:
@@ -780,23 +928,32 @@ def cmd_backfill(args) -> int:
                 break
             user = "\n".join(turn["user"])[:auto.USER_MAX]
             assistant = "\n".join(turn["assistant"])[:auto.ASSISTANT_MAX]
+            if not auto.worth_remembering(user, assistant):
+                # Filtered out by the same threshold sweep uses: advance.
+                state.setdefault(sid, {})["last_end"] = turn["end"]
+                auto.save_state(state)
+                status["updatedAt"] = int(_time.time())
+                _write_status(status_path, status)
+                continue
+            messages = []
+            if user:
+                messages.append({"role": "user", "content": user})
+            if assistant:
+                messages.append({"role": "assistant", "content": assistant})
+            result = mem.add(messages, session=sid, project=project, scope="session",
+                             metadata={"source": "backfill", "turn": turn.get("turn")})
+            auto._log("backfill " + sid[:20] + " turn " + str(turn.get("turn")) + " -> " + result[:60])
+            if '"ok": true' not in result:
+                # Leave the cursor untouched so this turn is retried later.
+                status["state"] = "error"
+                status["error"] = "turn " + str(turn.get("turn")) + " failed to store; it will be retried"
+                _write_status(status_path, status)
+                return 1
+            _write_turn_index(sid, project, turn, user, assistant, "backfill")
             state.setdefault(sid, {})["last_end"] = turn["end"]
             auto.save_state(state)
-            if len(user) >= 8:
-                messages = []
-                if user:
-                    messages.append({"role": "user", "content": user})
-                if assistant:
-                    messages.append({"role": "assistant", "content": assistant})
-                result = mem.add(messages, session=sid, scope="session",
-                                 metadata={"source": "backfill", "turn": turn.get("turn")})
-                processed += 1
-                status["turns"] = processed
-                auto._log("backfill " + sid[:20] + " turn " + str(turn.get("turn")) + " -> " + result[:60])
-                if '"ok": true' not in result:
-                    status["state"] = "error"
-                    _write_status(status_path, status)
-                    return 1
+            processed += 1
+            status["turns"] = processed
             status["updatedAt"] = int(_time.time())
             _write_status(status_path, status)
         status["doneSessions"] += 1
@@ -992,6 +1149,12 @@ def cmd_dedupe(args) -> int:
 
 
 def _live_sessions() -> set:
+    """Sessions whose log still exists AND that the user has not archived.
+
+    An archived session keeps its log file on disk, so testing the file alone
+    made every archived session look alive and the gc skipped it forever -
+    archived sessions are exactly what the delete/promote policies are for.
+    """
     home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
     base = os.path.join(home, "sessions")
     live = set()
@@ -1005,7 +1168,7 @@ def _live_sessions() -> set:
                     live.add(session)
     except OSError:
         pass
-    return live
+    return live - _archived_sessions()
 
 
 def _archived_sessions() -> set:
@@ -1122,12 +1285,15 @@ def cmd_gc(args) -> int:
                 except Exception:
                     pass
         _purge_panel_cache([str(item["id"]) for rows in ready.values() for item in rows])
-        # Drop the transcript index of deleted sessions too, otherwise the raw
-        # conversation of a deleted session stays searchable forever.
-        try:
-            wiki.prune_turns(keep_sessions=_live_sessions())
-        except Exception:
-            pass
+        if policy != "promote":
+            # Drop the transcript index of sessions whose memories were really
+            # removed. Under "promote" the session's knowledge is kept, so its
+            # raw conversation stays too. _live_sessions() already excludes
+            # archived sessions, so archived ones are pruned here.
+            try:
+                wiki.prune_turns(keep_sessions=_live_sessions())
+            except Exception:
+                pass
         home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
         for sid in ready:
             for folder, ext in (("persona", ".md"), ("instructions", ".md")):

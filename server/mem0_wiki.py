@@ -487,20 +487,31 @@ def _index_stale(conn: sqlite3.Connection) -> bool:
     return len(seen) != len(known)
 
 
-_SYNC_STATE = {"busy": False}
+# Re-entry guard for sync_index. It must be per thread: the HTTP server runs
+# handlers on separate threads, and a process-wide flag made thread B get
+# "unchanged" (and therefore a stale index) whenever thread A was mid-sync.
+_SYNC_LOCAL = threading.local()
+
+
+def _sync_busy() -> bool:
+    return bool(getattr(_SYNC_LOCAL, "busy", False))
+
+
+def _set_sync_busy(value: bool) -> None:
+    _SYNC_LOCAL.busy = value
 
 
 def sync_index(force: bool = False) -> dict:
     """Bring index.db in line with the Markdown files. Cheap when unchanged."""
     # Guard against re-entry: several helpers called from inside a sync
     # (write_schema, stats) would otherwise call straight back into it.
-    if _SYNC_STATE["busy"]:
+    if _sync_busy():
         return {"ok": True, "changed": 0, "unchanged": True, "reentrant": True}
-    _SYNC_STATE["busy"] = True
+    _set_sync_busy(True)
     try:
         return _sync_index_inner(force)
     finally:
-        _SYNC_STATE["busy"] = False
+        _set_sync_busy(False)
 
 
 def _sync_index_inner(force: bool = False) -> dict:
@@ -746,11 +757,15 @@ def _filters_for(scope: str, project: str, session: str, foreign_project: bool) 
     if foreign_project:
         session = ""
     if scope in ("all", "user"):
+        # "all" covers every session of THIS project plus global, so it must
+        # not narrow to the calling session - doing so silently made it equal
+        # to "auto" and hid memories written by sibling sessions.
         out: list[tuple[str, str]] = [("global", "")]
         if project:
             out.append(("project", project))
-        if session:
-            out.append(("session", session))
+            # Every session of the project: the marker value is ignored for
+            # this kind, the project equality in the WHERE clause does the work.
+            out.append(("project_sessions", project))
         return out
     if scope == "session":
         return [("session", session)] if session else []
@@ -777,6 +792,10 @@ def _build_where(filters: list[tuple[str, str]], about: str, project: str = "") 
             parts.append("scope = 'global'")
         elif kind == "project":
             parts.append("(scope = 'project' AND project = ?)")
+            params.append(value)
+        elif kind == "project_sessions":
+            # Every session memory belonging to this project, whoever wrote it.
+            parts.append("(scope = 'session' AND project = ?)")
             params.append(value)
         else:
             parts.append("(scope = 'session' AND session = ? AND project = ?)")

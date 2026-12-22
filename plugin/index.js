@@ -156,9 +156,16 @@ export function apply(ctx, config = {}) {
   let cachedPortAt = 0
   let installingDeps = false
   let mem0Child = null
+  let serviceBackoffAt = 0
+  const SERVICE_BACKOFF_MS = 5000
+
+  function serviceCoolingDown() {
+    return serviceBackoffAt > 0 && (Date.now() - serviceBackoffAt) < SERVICE_BACKOFF_MS
+  }
 
   function startService() {
     if (mem0Child) return mem0Child
+    if (serviceCoolingDown()) return null
     if ((pythonLooksAbsolute && !existsSync(pythonPath)) || !existsSync(serverPath)) {
       ctx.logger.warn('dsh-mem0: mem0 runtime missing (python=' + pythonPath + ', server=' + serverPath + ')')
       return null
@@ -182,8 +189,23 @@ export function apply(ctx, config = {}) {
         stdio: 'ignore',
         windowsHide: true,
       })
+      // A crashed service must not leave a dead handle behind: clear it so the
+      // next request or poll can start a fresh process, and back off briefly so
+      // a service that dies on every start does not spin.
+      const died = function (reason) {
+        if (mem0Child !== child) return
+        mem0Child = null
+        cachedPort = 0
+        cachedPortAt = 0
+        serviceBackoffAt = Date.now()
+        ctx.logger.warn('dsh-mem0: memory service exited (' + reason + '); will restart on next use')
+      }
       child.on('error', function (error) {
         ctx.logger.warn('dsh-mem0: mem0 service failed to start: ' + String(error))
+        died('spawn error')
+      })
+      child.on('exit', function (code, signal) {
+        died('code=' + code + (signal ? ' signal=' + signal : ''))
       })
       child.unref()
       mem0Child = child
@@ -264,7 +286,16 @@ export function apply(ctx, config = {}) {
         return resolve({ ok: false, error: 'mem0 Python dependencies are installing in the background; please retry shortly.' })
       }
       const port = memoryPort(!!retried)
-      if (!port) return reject(new Error('mem0 service is not ready'))
+      if (!port) {
+        // The service died or never started: try once to bring it back.
+        if (!retried) {
+          try { startService() } catch (error) { void error }
+          const retryPort = memoryPort(true)
+          if (!retryPort) return reject(new Error('mem0 service is not ready'))
+          return memoryRequest(path, payload, true).then(resolve, reject)
+        }
+        return reject(new Error('mem0 service is not ready'))
+      }
       const body = JSON.stringify(payload || {})
       const req = http.request({
         host: '127.0.0.1', port: port, path: path, method: 'POST', timeout: 30000,
@@ -282,6 +313,8 @@ export function apply(ctx, config = {}) {
       req.on('error', function (err) {
         cachedPort = 0
         if (!retried && err && err.code === 'ECONNREFUSED') {
+          // Nothing is listening any more: restart the service, then retry.
+          try { startService() } catch (error) { void error }
           return memoryRequest(path, payload, true).then(resolve, reject)
         }
         reject(err)
@@ -406,8 +439,15 @@ export function apply(ctx, config = {}) {
 
   function runCli(args, cwd) {
     return new Promise((resolve) => {
+      // Every CLI call carries the same user id the panel reads with;
+      // otherwise a write lands under DEFAULT_USER while the list shows the
+      // configured user, and the new row never appears.
+      const argv = [cli]
+      const hasUser = args.indexOf('--user') !== -1
+      if (config.userId && !hasUser) argv.push('--user', String(config.userId))
+      argv.push(...args)
       try {
-        const child = spawn(python, [cli, ...args], {
+        const child = spawn(python, argv, {
           cwd: cwd || root,
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -438,8 +478,11 @@ export function apply(ctx, config = {}) {
 
 
 
-  const settingsPath = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'mem0', 'session-settings.json')
-  const globalSettingsPath = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'mem0', 'settings.json')
+  // Everything below reads the home the plugin was actually configured with.
+  // Using process.env.DSH_HOME here made the panel write to one directory
+  // while persona injection read from another.
+  const settingsPath = join(home, 'mem0', 'session-settings.json')
+  const globalSettingsPath = join(home, 'mem0', 'settings.json')
 
   function readSettings() {
     try { return JSON.parse(readFileSync(globalSettingsPath, 'utf8')) } catch (error) { return {} }
@@ -460,11 +503,20 @@ export function apply(ctx, config = {}) {
   }
 
   function personaFile(scope, cwd, session, kind) {
-    const home = process.env.DSH_HOME || join(homedir(), '.dsh')
     const base = kind === 'instructions' ? 'instructions' : 'persona'
     if (scope === 'global') return join(home, 'mem0', base + '.global.md')
-    if (scope === 'project' && cwd) return join(cwd, '.dsh', base + '.md')
-    if (scope === 'session' && session) return join(home, 'mem0', base, session + '.md')
+    if (scope === 'project') {
+      // A project persona lives in the workspace itself, so the workspace has
+      // to be one this plugin knows about; otherwise a caller could aim the
+      // write at any directory.
+      if (!validCwd(cwd)) return ''
+      return join(String(cwd).replace(/[\\/]+$/, ''), '.dsh', base + '.md')
+    }
+    if (scope === 'session') {
+      const id = safeSessionFileName(session)
+      if (!id) return ''
+      return join(home, 'mem0', base, id + '.md')
+    }
     return ''
   }
 
@@ -970,29 +1022,213 @@ export function apply(ctx, config = {}) {
 
   function send(res, status, body) {
     const text = JSON.stringify(body)
-    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    })
     res.end(text)
+  }
+
+  // --- request safety ----------------------------------------------------
+  //
+  // /mem0/api is reachable from the DSH page, so every mutation has to be
+  // distinguishable from a drive-by request made by some other page or a
+  // local process. Three cheap checks cover that:
+  //   1. a Host allowlist (a rebound DNS name never matches),
+  //   2. an Origin/Referer check for state-changing methods (cross-site
+  //      forms and fetches always carry a foreign Origin),
+  //   3. a content-type and size cap on the body.
+  // The route is registered with an auth function that applies rule 1 to the
+  // whole prefix, so even reads from a foreign origin are refused.
+
+  const MAX_BODY_BYTES = 512 * 1024
+
+  function headerValue(req, name) {
+    const raw = req.headers[name]
+    return Array.isArray(raw) ? String(raw[0] || '') : String(raw || '')
+  }
+
+  function hostAllowed(req) {
+    const host = headerValue(req, 'host').toLowerCase()
+    if (!host) return false
+    // Strip the port; IPv6 literals keep their brackets.
+    const name = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]
+    return name === '127.0.0.1' || name === 'localhost' || name === '[::1]' || name === '::1'
+  }
+
+  /** Same-origin check for state-changing requests. */
+  function originAllowed(req) {
+    const origin = headerValue(req, 'origin')
+    if (origin) {
+      try {
+        const parsed = new URL(origin)
+        return parsed.host.toLowerCase() === headerValue(req, 'host').toLowerCase()
+      } catch {
+        return false
+      }
+    }
+    // No Origin: fall back to Referer, which a browser always sends for
+    // cross-site <img>/<form> style requests we care about.
+    const referer = headerValue(req, 'referer')
+    if (referer) {
+      try {
+        const parsed = new URL(referer)
+        return parsed.host.toLowerCase() === headerValue(req, 'host').toLowerCase()
+      } catch {
+        return false
+      }
+    }
+    // Neither header: a non-browser caller (CLI, test) on loopback.
+    return true
   }
 
   function readBody(req) {
     return new Promise((resolve) => {
+      const type = headerValue(req, 'content-type').toLowerCase()
+      if (type && !type.includes('application/json')) {
+        resolve({ error: 'unsupported content-type', status: 415 })
+        req.resume()
+        return
+      }
+      let size = 0
       let raw = ''
-      req.on('data', (chunk) => { raw += chunk })
+      let failed = false
+      req.on('data', (chunk) => {
+        if (failed) return
+        size += chunk.length
+        if (size > MAX_BODY_BYTES) {
+          failed = true
+          resolve({ error: 'request body too large', status: 413 })
+          req.destroy()
+          return
+        }
+        raw += chunk
+      })
       req.on('end', () => {
+        if (failed) return
         try { resolve(raw ? JSON.parse(raw) : {}) } catch { resolve({}) }
       })
+      req.on('error', () => { if (!failed) resolve({}) })
     })
+  }
+
+  // --- path and identity validation --------------------------------------
+  //
+  // personaFile() builds a filesystem path out of caller-supplied values, so
+  // each value is constrained before it can reach join(): a session must be a
+  // known id, and a cwd must be a workspace DSH itself created a session in.
+
+  const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+  function knownSessions() {
+    const ids = new Set()
+    try {
+      for (const agent of (ctx.agents && ctx.agents.list()) || []) {
+        const id = agent && agent.session && agent.session.header && agent.session.header.id
+        if (id) ids.add(String(id))
+      }
+    } catch (error) { void error }
+    if (lastActiveSession) ids.add(String(lastActiveSession))
+    return ids
+  }
+
+  function knownCwds() {
+    const dirs = new Set()
+    try {
+      for (const agent of (ctx.agents && ctx.agents.list()) || []) {
+        const cwd = agent && agent.session && agent.session.header && agent.session.header.cwd
+        if (cwd) dirs.add(String(cwd).replace(/[\\/]+$/, ''))
+      }
+    } catch (error) { void error }
+    return dirs
+  }
+
+  /** Project names this plugin has seen, derived from active sessions. */
+  function knownProjects() {
+    const names = new Set()
+    try {
+      for (const agent of (ctx.agents && ctx.agents.list()) || []) {
+        const cwd = agent && agent.session && agent.session.header && agent.session.header.cwd
+        if (cwd) names.add(String(cwd).replace(/[\\/]+$/, '').split(/[\\/]/).pop())
+      }
+    } catch (error) { void error }
+    return names
+  }
+
+  /** The project of the session that most recently ran a step. */
+  function currentProject() {
+    try {
+      for (const agent of (ctx.agents && ctx.agents.list()) || []) {
+        const header = agent && agent.session && agent.session.header
+        if (header && String(header.id) === String(lastActiveSession) && header.cwd) {
+          return String(header.cwd).replace(/[\\/]+$/, '').split(/[\\/]/).pop()
+        }
+      }
+    } catch (error) { void error }
+    return ''
+  }
+
+  /** A session id may only be used when this plugin has seen that session. */
+  function validSessionId(value) {
+    const text = String(value || '')
+    if (!SESSION_ID_RE.test(text)) return false
+    return knownSessions().has(text)
+  }
+
+  /**
+   * Weaker rule for reading a session's persona back for display: the id must
+   * be syntactically safe (it becomes a file name), but it may belong to a
+   * session that is no longer running - the panel still lists those.
+   */
+  function safeSessionFileName(value) {
+    const text = String(value || '')
+    return SESSION_ID_RE.test(text) ? text : ''
+  }
+
+  /** Only workspace roots DSH is actually running are writable. */
+  function validCwd(value) {
+    const text = String(value || '')
+    if (!text || text.includes('\u0000')) return false
+    if (text.split(/[\\/]/).includes('..')) return false
+    const normalized = text.replace(/[\\/]+$/, '')
+    const candidates = knownCwds()
+    if (candidates.size === 0) return false
+    for (const known of candidates) {
+      if (normalized === known) return true
+      // A subdirectory of a known workspace is still inside it.
+      if (normalized.startsWith(known + '/') || normalized.startsWith(known + '\\')) {
+        if (!normalized.split(/[\\/]/).includes('..')) return true
+      }
+    }
+    return false
   }
 
   ctx.inject(['webServer'], (scope) => {
     scope.effect(() => scope.webServer.register({
       kind: 'prefix',
       path: '/mem0/api',
-      auth: 'anonymous',
+      // The webServer admits a request by asking this selector; a foreign
+      // Host header (DNS rebinding) is refused before the handler runs.
+      auth: function (request) {
+        const headers = request && request.headers
+        const host = headers && (typeof headers.get === 'function'
+          ? String(headers.get('host') || '')
+          : String(headers.host || ''))
+        const name = host.toLowerCase()
+        const bare = name.startsWith('[') ? name.slice(0, name.indexOf(']') + 1) : name.split(':')[0]
+        const local = bare === '127.0.0.1' || bare === 'localhost' || bare === '[::1]' || bare === '::1'
+        return local ? 'anonymous' : 'deny'
+      },
       handler: async (req, res) => {
         try {
           const url = new URL(req.url, 'http://127.0.0.1')
           const path = url.pathname.replace(/^\/mem0\/api/, '')
+          const method = String(req.method || 'GET').toUpperCase()
+          // State-changing calls must come from the DSH page itself.
+          if (method !== 'GET' && method !== 'HEAD' && !originAllowed(req)) {
+            return send(res, 403, { ok: false, error: 'cross-origin request refused' })
+          }
           if (path === '/stats') {
             const data = await runCli(config.userId ? ['stats', '--user', config.userId] : ['stats'])
             return send(res, data.ok ? 200 : 500, data)
@@ -1048,12 +1284,17 @@ export function apply(ctx, config = {}) {
 
           if (path === '/add' && req.method === 'POST') {
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             if (!body.text) return send(res, 400, { ok: false, error: 'text required' })
             const args = ['add', String(body.text)]
             if (body.scope) args.push('--scope', String(body.scope))
             if (body.about) args.push('--about', String(body.about))
             if (body.project) args.push('--project', String(body.project))
-            if (body.session) args.push('--session', String(body.session))
+            // Without an explicit session the store has to guess one from the
+            // live marker, which can silently turn "this session only" into a
+            // project-wide memory. The panel always knows the session, so use it.
+            const session = body.session ? String(body.session) : (lastActiveSession || '')
+            if (session) args.push('--session', session)
             const data = await runCli(args)
             invalidatePanel()
             return send(res, data.ok ? 200 : 500, data)
@@ -1072,13 +1313,20 @@ export function apply(ctx, config = {}) {
               })
             }
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             if (!body.session) return send(res, 400, { ok: false, error: 'session required' })
+            // Writing a persona is a mutation: only a session this plugin has
+            // actually seen may receive one.
+            if (!validSessionId(body.session)) {
+              return send(res, 400, { ok: false, error: 'unknown session' })
+            }
             const writes = [
               [personaFile('session', '', body.session, 'persona'), String(body.persona || '')],
               [personaFile('session', '', body.session, 'instructions'), String(body.instructions || '')],
             ]
             let ok = true
             for (const [file, value] of writes) {
+              if (!file) { ok = false; continue }
               try {
                 mkdirSync(dirname(file), { recursive: true })
                 writeFileSync(file, value, 'utf8')
@@ -1100,6 +1348,15 @@ export function apply(ctx, config = {}) {
               return send(res, 200, { ok: true, scope: scope, path: file, text: body })
             }
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            // A project persona is written into a workspace directory, so the
+            // directory must be one this plugin is actually running in.
+            if (body.scope === 'project' && !validCwd(body.cwd)) {
+              return send(res, 400, { ok: false, error: 'cwd is not a known workspace' })
+            }
+            if (body.scope === 'session' && !validSessionId(body.session)) {
+              return send(res, 400, { ok: false, error: 'unknown session' })
+            }
             const file = personaFile(body.scope, body.cwd, body.session, body.kind)
             if (!file) return send(res, 400, { ok: false, error: 'bad scope' })
             let ok = true
@@ -1305,6 +1562,85 @@ export function apply(ctx, config = {}) {
             refreshPanel().catch(function () {})
             return send(res, (data && data.ok) ? 200 : 500, data || { ok: false })
           }
+          // --- wiki backend surface used by the panel --------------------
+          //
+          // These are thin proxies onto the loopback service, which owns the
+          // backend switch, the vault and the transcript index. Reporting 404
+          // here left the panel guessing: it fell back to "unknown backend",
+          // hid the per-memory page/transcript buttons and could not switch.
+
+          if (path === '/storage') {
+            if (req.method === 'POST') {
+              const body = await readBody(req)
+              if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+              const data = await httpJsonPostAll('/storage', body, 30000)
+              if (data && data.ok) invalidatePanel()
+              return send(res, data ? 200 : 502, data || { ok: false, error: 'storage switch failed' })
+            }
+            const data = await httpJsonAll('/storage', 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'storage unavailable' })
+          }
+          if (path === '/migrate' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            // Migration opens the old mem0 store; give it room to finish.
+            const data = await httpJsonPostAll('/migrate', { force: body.force === true }, 120000)
+            if (data && data.ok) invalidatePanel()
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'migration failed' })
+          }
+          if (path === '/wiki/page') {
+            const id = url.searchParams.get('id') || ''
+            if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return send(res, 400, { ok: false, error: 'bad id' })
+            const data = await httpJsonAll('/wiki/page?id=' + encodeURIComponent(id), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'page unavailable' })
+          }
+          if (path === '/wiki/graph') {
+            const id = url.searchParams.get('id') || ''
+            if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return send(res, 400, { ok: false, error: 'bad id' })
+            const data = await httpJsonAll('/wiki/graph?id=' + encodeURIComponent(id), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'graph unavailable' })
+          }
+          if (path === '/wiki/health') {
+            const data = await httpJsonAll('/wiki/health', 30000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'health unavailable' })
+          }
+          if (path === '/cache') {
+            const data = await httpJsonAll('/cache', 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'cache unavailable' })
+          }
+          if (path === '/transcript') {
+            // The panel may only widen a transcript search to its own project.
+            let project = url.searchParams.get('project') || ''
+            if (project && !knownProjects().has(project)) project = ''
+            const passthrough = new URLSearchParams()
+            for (const key of ['q', 'session', 'limit']) {
+              const value = url.searchParams.get(key)
+              if (value) passthrough.set(key, value)
+            }
+            if (project) passthrough.set('project', project)
+            if ((url.searchParams.get('all') || '') === '1' && currentProject()) {
+              passthrough.set('project', currentProject())
+            }
+            const data = await httpJsonAll('/transcript?' + passthrough.toString(), 30000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'transcript unavailable' })
+          }
+          if (path === '/provenance') {
+            const id = url.searchParams.get('id') || ''
+            if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return send(res, 400, { ok: false, error: 'bad id' })
+            const data = await httpJsonAll('/provenance?id=' + encodeURIComponent(id), 20000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'provenance unavailable' })
+          }
+          if (path === '/queries') {
+            if (req.method === 'POST') {
+              const body = await readBody(req)
+              if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+              const data = await httpJsonPostAll('/queries', body, 30000)
+              return send(res, data ? 200 : 502, data || { ok: false, error: 'save failed' })
+            }
+            const data = await httpJsonAll('/queries?limit=' + encodeURIComponent(url.searchParams.get('limit') || '50'), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'queries unavailable' })
+          }
+
           return send(res, 404, { ok: false, error: 'unknown endpoint' })
         } catch (error) {
           return send(res, 500, { ok: false, error: String(error) })

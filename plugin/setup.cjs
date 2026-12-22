@@ -100,6 +100,30 @@ function buildInstallCommand(uv, python, pylibs, req) {
   return { cmd: python, args, label: 'pip' }
 }
 
+/**
+ * Which storage backend this install will actually use.
+ *
+ * The wiki backend needs only the Python standard library (sqlite3), so the
+ * mem0/qdrant dependencies must not gate it: that mismatch is what made a
+ * fresh install fail despite the README promising no extra dependencies.
+ * Resolution order mirrors the Python side: env > data/storage.json > config.
+ */
+function resolveBackend(root) {
+  const env = String(process.env.MEM0_BACKEND || '').trim().toLowerCase()
+  if (env === 'wiki' || env === 'mem0') return env
+  try {
+    const saved = JSON.parse(require('node:fs').readFileSync(join(root, 'data', 'storage.json'), 'utf8'))
+    const value = String((saved && saved.backend) || '').trim().toLowerCase()
+    if (value === 'wiki' || value === 'mem0') return value
+  } catch (error) { void error }
+  try {
+    const cfg = JSON.parse(require('node:fs').readFileSync(join(root, 'server', 'mem0_config.json'), 'utf8'))
+    const value = String(((cfg || {}).storage || {}).backend || '').trim().toLowerCase()
+    if (value === 'wiki' || value === 'mem0') return value
+  } catch (error) { void error }
+  return 'wiki'
+}
+
 function prepareContext(options = {}) {
   const log = options.logger || consoleLogger
   const root = options.root || resolveRoot()
@@ -107,7 +131,8 @@ function prepareContext(options = {}) {
   const req = resolveReq(root)
   const force = options.force != null ? options.force : process.env.MEM0_FORCE === '1'
   const skip = options.skip != null ? options.skip : process.env.MEM0_SKIP_SETUP === '1'
-  return { log, root, pylibs, req, force, skip }
+  const backend = options.backend || resolveBackend(root)
+  return { log, root, pylibs, req, force, skip, backend }
 }
 
 function ensureDeps(options = {}) {
@@ -155,8 +180,21 @@ function ensureDeps(options = {}) {
  * spawns installation in the background and calls onReady(ok) when finished.
  */
 function ensureDepsAsync(options = {}) {
-  const { log, root, pylibs, req, force, skip } = prepareContext(options)
+  const { log, root, pylibs, req, force, skip, backend } = prepareContext(options)
   const onReady = typeof options.onReady === 'function' ? options.onReady : function () {}
+  if (backend === 'wiki' && !force) {
+    // The wiki store is Markdown + stdlib sqlite3: nothing to install. The
+    // service still needs an interpreter, which findPython reports on.
+    const python = findPython(root)
+    if (!python) {
+      log.warn('No Python found. Install Python 3.10+ or set MEM0_PYTHON; '
+        + 'the memory service stays inactive until then.')
+      return { status: 'missing-python', cancel: function () {} }
+    }
+    log.info('Storage backend is "wiki": no Python packages are needed.')
+    onReady(true)
+    return { status: 'ready', cancel: function () {} }
+  }
   if (skip) {
     const ready = existsSync(join(pylibs, 'mem0'))
     if (ready) onReady(true)
@@ -226,7 +264,7 @@ function ensureDepsAsync(options = {}) {
   }
 }
 
-module.exports = { ensureDeps, ensureDepsAsync, resolveRoot, findPython, findUv }
+module.exports = { ensureDeps, ensureDepsAsync, resolveRoot, findPython, findUv, resolveBackend }
 
 if (require.main === module) {
   try {

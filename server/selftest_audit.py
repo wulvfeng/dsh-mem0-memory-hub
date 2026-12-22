@@ -1,0 +1,262 @@
+"""Regression tests for the audit fixes.
+
+Covers the behaviours that broke in production use: backfill ownership,
+cursor advance on failure, scope=all, transcript isolation, archived-session
+GC, and export/import round-tripping. Everything runs against a throwaway
+DSH_HOME and vault.
+
+    python server/selftest_audit.py
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+# Isolate everything before importing the server modules.
+TMP = tempfile.mkdtemp(prefix="mem0-audit-")
+DSH_HOME = os.path.join(TMP, "dsh-home")
+VAULT = os.path.join(TMP, "vault")
+os.makedirs(os.path.join(DSH_HOME, "sessions"), exist_ok=True)
+os.environ["DSH_HOME"] = DSH_HOME
+os.environ["MEM0_WIKI_DIR"] = VAULT
+os.environ["MEM0_BACKEND"] = "wiki"
+
+sys.path.insert(0, os.path.join(ROOT, "pylibs"))
+sys.path.insert(0, HERE)
+
+import mem0_mcp_server as srv  # noqa: E402
+import mem0_wiki as wiki  # noqa: E402
+import mem0_autosave as auto  # noqa: E402
+import mem0_cli as cli  # noqa: E402
+
+srv._SETTINGS_PATH = os.path.join(VAULT, "storage.json")
+srv._mark_migration({"state": "done", "migrated": 0})
+
+# The distiller keeps its cursors and logs under <root>/data/autosave. Point
+# that at the throwaway tree too, so a test run never touches real state.
+STATE_DIR = os.path.join(TMP, "autosave")
+os.makedirs(STATE_DIR, exist_ok=True)
+auto.STATE_DIR = STATE_DIR
+auto.STATE_PATH = os.path.join(STATE_DIR, "state.json")
+auto.LOG_PATH = os.path.join(STATE_DIR, "autosave.log")
+
+FAILURES = []
+
+
+def check(name, cond, detail=""):
+    print(("ok   " if cond else "FAIL ") + name + (("  " + str(detail)) if detail else ""))
+    if not cond:
+        FAILURES.append(name)
+
+
+def bind(project, session, cwd=None):
+    state = {"session": session, "cwd": cwd or os.path.join(TMP, project), "project": project}
+    srv._live_state = lambda max_age=600.0, _s=state: dict(_s)
+
+
+def write_session_log(cwd, session_id, turns):
+    """Create a DSH-shaped session log so ingest/backfill can read it."""
+    try:
+        import zstandard as zstd
+    except ImportError:
+        return None
+    stem = "--" + cwd.replace("\\", "-").replace("/", "-").replace(":", "-").strip("-") + "--"
+    folder = os.path.join(DSH_HOME, "sessions", stem, session_id)
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "session.v4.jsonl.zstd")
+    events = []
+    seq = 0
+    events.append({"type": "session", "data": {"id": session_id, "cwd": cwd}})
+    seq += 1
+    for index, (user, assistant) in enumerate(turns):
+        events.append({"type": "turn/start", "seq": seq, "data": {"turn": index}})
+        seq += 1
+        events.append({"type": "user/message", "seq": seq,
+                       "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": user}]}})
+        seq += 1
+        events.append({"type": "assistant/message", "seq": seq,
+                       "data": {"message": {"content": [{"type": "text", "text": assistant}]}}})
+        seq += 1
+        events.append({"type": "turn/end", "seq": seq, "data": {}})
+        seq += 1
+    body = "\n".join(json.dumps(e) for e in events)
+    with open(path, "wb") as fh:
+        fh.write(zstd.ZstdCompressor().compress(body.encode("utf-8")))
+    return path
+
+
+def main() -> int:
+    # ---------------------------------------------------------------- scope all
+    bind("alpha", "s-a1")
+    wiki.write_memory("alpha 一个会话里的秘密", "session", "alpha", "s-a1", "user")
+    wiki.write_memory("alpha 另一个会话里的秘密", "session", "alpha", "s-a2", "user")
+    wiki.write_memory("beta 项目的秘密", "session", "beta", "s-b1", "user")
+    wiki.write_memory("alpha 项目级约定", "project", "alpha", "", "user")
+    wiki.write_memory("全局事实", "global", "", "", "user")
+
+    all_rows = wiki.list_recent("all", "alpha", "s-a1", limit=50)
+    memories = [r["memory"] for r in all_rows]
+    check("scope=all sees sibling sessions of the same project",
+          "alpha 另一个会话里的秘密" in memories, memories)
+    check("scope=all still hides other projects",
+          all("beta" not in m for m in memories), memories)
+    auto_rows = [r["memory"] for r in wiki.list_recent("auto", "alpha", "s-a1", limit=50)]
+    check("scope=auto stays session-scoped",
+          "alpha 另一个会话里的秘密" not in auto_rows, auto_rows)
+
+    scopes_all = srv._scopes_for("all", "alpha", "s-a1")
+    check("mem0 backend: all drops the session filter",
+          not any("session_id" in f for f in scopes_all), scopes_all)
+
+    # --------------------------------------------------- backfill ownership
+    # Fresh session ids: an earlier run of this suite must never leave a
+    # cursor behind that makes these turns look already processed.
+    state = auto.load_state()
+    for stale in ("sess-a", "sess-b", "sess-fail"):
+        state.pop(stale, None)
+    auto.save_state(state)
+    log_a = write_session_log(os.path.join(TMP, "projA"), "sess-a", [
+        ("projA 的历史决定是使用 esbuild 打包", "好的，记下了。"),
+    ])
+    log_b = write_session_log(os.path.join(TMP, "projB"), "sess-b", [
+        ("projB 的历史决定是使用 swc 转译", "好的，记下了。"),
+    ])
+    if log_a and log_b:
+        # Active project is neither A nor B: it must not be used.
+        bind("unrelated", "sess-current")
+        indexed = cli._session_index()
+        check("fixture session logs are discoverable",
+              "sess-a" in indexed and "sess-b" in indexed, list(indexed))
+        out_a = io.StringIO()
+        with contextlib.redirect_stdout(out_a):
+            code_a = cli.cmd_ingest(type("A", (), {"session": "sess-a", "max_turns": 8, "user": ""})())
+        out_b = io.StringIO()
+        with contextlib.redirect_stdout(out_b):
+            code_b = cli.cmd_ingest(type("B", (), {"session": "sess-b", "max_turns": 8, "user": ""})())
+        stored = {r["memory"]: r["metadata"]["project"] for r in wiki.list_everything(limit=500)}
+        check("ingest exit codes are clean", code_a == 0 and code_b == 0,
+              (code_a, code_b, out_a.getvalue().strip(), out_b.getvalue().strip()))
+        entry_a = next((p for m, p in stored.items() if "projA 的历史决定" in m), None)
+        entry_b = next((p for m, p in stored.items() if "projB 的历史决定" in m), None)
+        check("ingest files a session under its own project", entry_a == "projA",
+              (entry_a, out_a.getvalue().strip()))
+        check("ingest keeps a second project separate", entry_b == "projB",
+              (entry_b, out_b.getvalue().strip()))
+        check("ingest never uses the active project",
+              "unrelated" not in (entry_a, entry_b), (entry_a, entry_b))
+    else:
+        check("session log fixture (zstandard available)", False, "zstandard missing")
+
+    # ------------------------------------------------------- failure cursor
+    if log_a:
+        state = auto.load_state()
+        before = int(state.get("sess-a", {}).get("last_end", -1))
+        original_add = cli.mem.add
+        try:
+            cli.mem.add = lambda *a, **k: json.dumps({"ok": False, "error": "boom"})
+            write_session_log(os.path.join(TMP, "projA"), "sess-a", [
+                ("projA 的历史决定是使用 esbuild 打包", "好的，记下了。"),
+                ("projA 又追加了一个新的重要决定内容", "收到，已记录。"),
+            ])
+            code = cli.cmd_ingest(type("A", (), {"session": "sess-a", "max_turns": 8, "user": ""})())
+        finally:
+            cli.mem.add = original_add
+        after = int(auto.load_state().get("sess-a", {}).get("last_end", -1))
+        check("failed ingest reports failure", code != 0, code)
+        check("failed ingest does not advance the cursor", after == before, (before, after))
+
+    # ------------------------------------------------- transcript isolation
+    wiki.record_turn("sess-a", "projA", 1, "projA 的对话内容", "ok", 1, 2, "ingest")
+    wiki.record_turn("sess-b", "projB", 1, "projB 的对话内容", "ok", 1, 2, "ingest")
+    bind("projA", "sess-a")
+    leak = srv.search_transcript("对话内容", include_all=True)
+    check("include_all does not cross projects",
+          all(t["project"] == "projA" for t in leak["results"]), leak["results"])
+    named = srv.search_transcript("对话内容", project="projB")
+    check("explicit project still crosses", [t["project"] for t in named["results"]] == ["projB"], named["results"])
+
+    # --------------------------------------------------- archived session gc
+    archived_id = "sess-archived"
+    write_session_log(os.path.join(TMP, "projA"), archived_id, [("某段历史对话", "好的")])
+    wiki.write_memory("归档会话留下的记忆", "session", "projA", archived_id, "user")
+    os.makedirs(os.path.join(DSH_HOME, "storages"), exist_ok=True)
+    with open(os.path.join(DSH_HOME, "storages", "workspace.json"), "w", encoding="utf-8") as fh:
+        json.dump({"global": {"archivedSessionIds": [archived_id]}}, fh)
+    live = cli._live_sessions()
+    check("archived session is not live", archived_id not in live, archived_id)
+
+    # ------------------------------------------------- export / import round trip
+    original = {
+        "memory": "往返测试的记忆",
+        "scope": "project",
+        "project": "roundtrip",
+        "about": "agent",
+        "source": "manual",
+    }
+    stored = wiki.write_memory(original["memory"], "project", "roundtrip", "", "agent",
+                               source="manual", extra={"created_at": "2020-01-02 03:04:05"})
+    export_path = os.path.join(TMP, "backup.json")
+    cli.cmd_export(type("E", (), {"user": "", "path": export_path})())
+    rows = json.load(open(export_path, encoding="utf-8"))["memories"]
+    row = next((r for r in rows if r["memory"] == original["memory"]), None)
+    check("export keeps identity fields",
+          row is not None and row.get("scope") == "project" and row.get("project") == "roundtrip"
+          and row.get("about") == "agent" and row.get("created_at") == "2020-01-02 03:04:05", row)
+
+    # Wipe and re-import into a fresh vault.
+    shutil.rmtree(VAULT, ignore_errors=True)
+    os.makedirs(VAULT, exist_ok=True)
+    srv._mark_migration({"state": "done", "migrated": 0})
+    cli.cmd_import(type("I", (), {"path": export_path, "user": ""})())
+    restored = [r for r in wiki.list_everything(limit=500) if r["memory"] == original["memory"]]
+    check("import restores the memory", len(restored) == 1, restored)
+    if restored:
+        meta = restored[0]["metadata"]
+        check("import restores scope", meta["scope"] == "project", meta)
+        check("import restores project", meta["project"] == "roundtrip", meta)
+        check("import restores about", meta["about"] == "agent", meta)
+        check("import restores source", meta["source"] == "manual", meta)
+        check("import restores created_at",
+              str(restored[0]["created_at"]).startswith("2020-01-02"), restored[0]["created_at"])
+
+    # --------------------------------------------------- sync re-entry safety
+    try:
+        wiki.sync_index(force=True)
+        ok = True
+    except RecursionError:
+        ok = False
+    check("sync_index stays re-entrant safe", ok)
+
+    # A second thread must not receive a stale "unchanged" while another
+    # thread is inside a sync.
+    import threading
+    results = {}
+
+    def worker(name):
+        results[name] = wiki.sync_index()
+
+    threads = [threading.Thread(target=worker, args=(f"t{i}",)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check("concurrent syncs do not report reentrant", not any(
+        r.get("reentrant") for r in results.values()), results)
+
+    print()
+    print("failures:", len(FAILURES), FAILURES if FAILURES else "")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)

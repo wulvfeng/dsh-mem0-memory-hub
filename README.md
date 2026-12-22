@@ -404,7 +404,21 @@ mem0.cmd schema                                       # 重新生成 SCHEMA.md
 | `global` | 仅全局 |
 | `all` | **本项目所有会话** + 全局（不是全库） |
 
-要读另一个项目，须显式传 `project="<项目名>"`，此时不会混入当前会话记忆。该规则由后端 `_scopes_for()` 强制执行。
+要读另一个项目，须显式传 `project="<项目名>"`。该规则由后端 `_scopes_for()`（mem0）和 `_filters_for()`（wiki）强制执行，两套后端语义一致。
+
+> `all` 会读到同项目其他会话的记忆（正是它和 `auto` 的区别）；`memory_transcript` 的 `include_all` 同样只扩大到本项目，跨项目必须显式传 `project`。
+
+### 面板接口的安全边界
+
+`/mem0/api` 挂在 DSH 的 web 服务上，因此写操作受到三层约束：
+
+| 层 | 作用 |
+|---|---|
+| Host 校验 | 路由以 `auth` 函数注册，非 `127.0.0.1` / `localhost` / `[::1]` 的 Host 直接拒绝（挡住 DNS rebinding） |
+| 同源校验 | `POST` 等写操作要求 `Origin` 或 `Referer` 与 Host 一致，跨站页面无法代为触发 |
+| 输入约束 | 请求体上限 512 KB、只接受 `application/json`；会话 ID 必须匹配已知会话，项目 `cwd` 必须落在 DSH 实际运行的工作区内，`..` 与路径分隔符一律拒绝 |
+
+人设文件的路径由 `personaFile()` 基于上述校验结果拼出，未通过校验时返回空路径而不是写入。
 
 ### 自动提炼
 
@@ -456,7 +470,9 @@ dsh-mem0-memory-hub/
 │   ├── selftest_isolation.py     # 隔离自测（带数据，两种后端都能跑）
 │   ├── selftest_wiki.py          # wiki 后端端到端自测
 │   ├── selftest_recall.py        # 多路检索 / 遗忘曲线 / 对话索引自测
-│   └── selftest_wiki_extras.py   # 缓存 / 链接预解析 / SCHEMA / queries 自测
+│   ├── selftest_wiki_extras.py   # 缓存 / 链接预解析 / SCHEMA / queries 自测
+│   ├── selftest_audit.py         # 回填归属 / 失败游标 / scope=all / 隔离 / GC / 导入导出
+│   └── selftest_plugin.mjs       # 面板路由覆盖与请求安全边界（node）
 ├── sitepatch/sitecustomize.py    # 让 pip 在受限沙箱中可写
 ├── skill/SKILL.md                # 给 agent 的记忆使用技能
 ├── AGENTS-workspace.md           # 工作区约定示例（可并入自己的 AGENTS.md）

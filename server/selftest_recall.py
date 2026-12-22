@@ -102,18 +102,26 @@ def main() -> int:
     check("provenance finds the source turn",
           prov.get("ok") and len(prov.get("turns") or []) == 1 and prov["turns"][0]["turn"] == 2, prov.get("turns"))
 
-    # Transcript reads stay inside the caller's session unless explicitly widened.
+    # Transcript reads stay inside the caller's project unless it is named.
     wiki.record_turn("s-beta", "beta", 1, "beta 项目的私有对话 pnpm", "ok", 1, 2, "sweep")
+    wiki.record_turn("s-alpha-2", "alpha", 7, "alpha 另一个会话的 pnpm 讨论", "ok", 1, 2, "sweep")
     bind("alpha", "s-alpha")
     scoped = srv.search_transcript("pnpm")
     check("transcript search is session-scoped",
           all(t["session"] == "s-alpha" for t in scoped["results"]), scoped["results"])
     widened = srv.search_transcript("pnpm", include_all=True)
-    check("include_all can widen the search", len(widened["results"]) > len(scoped["results"]),
+    check("include_all stays inside the current project",
+          all(t["project"] == "alpha" for t in widened["results"]), widened["results"])
+    check("include_all reaches sibling sessions", len(widened["results"]) > len(scoped["results"]),
           (len(scoped["results"]), len(widened["results"])))
+    check("include_all never leaks another project",
+          all(t["project"] != "beta" for t in widened["results"]), widened["results"])
+    named = srv.search_transcript("pnpm", project="beta")
+    check("naming a project is the only way to cross",
+          [t["project"] for t in named["results"]] == ["beta"], named["results"])
 
     stats = wiki.transcript_stats()
-    check("transcript stats counted", stats["turns"] == 4, stats)
+    check("transcript stats counted", stats["turns"] == 5 and stats["sessions"] == 3, stats)
 
     print()
     print("failures:", len(FAILURES), FAILURES if FAILURES else "")
