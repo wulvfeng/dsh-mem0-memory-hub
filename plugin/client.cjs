@@ -477,16 +477,35 @@ function AddDialog(props) {
   const [scope, setScope] = useState('project')
   const [about, setAbout] = useState('user')
   const [project, setProject] = useState(props.projects[0] || '')
+  // Which session a "this session only" memory belongs to. Sent explicitly so
+  // the store never has to guess from the live marker: with two sessions open
+  // the guess could file the memory under the other one - or downgrade it to
+  // a project-wide memory.
+  const [session, setSession] = useState(props.currentSession || '')
   const [busy, setBusy] = useState(false)
+
+  useEffect(function () {
+    if (!session && props.currentSession) setSession(props.currentSession)
+  }, [props.currentSession, session])
 
   const save = useCallback(function () {
     if (!text.trim()) return
     setBusy(true)
-    post('/add', { text: text.trim(), scope: scope, about: about, project: project }).then(function (res) {
+    const payload = { text: text.trim(), scope: scope, about: about, project: project }
+    if (scope === 'session') {
+      if (!session) { setBusy(false); props.onError('没有可用的当前会话，请先打开一个会话或改选「本项目」'); return }
+      payload.session = session
+    }
+    post('/add', payload).then(function (res) {
       setBusy(false)
-      if (res && res.ok) { props.onSaved(); props.onClose() } else props.onError('保存失败')
+      if (res && res.ok) {
+        props.onSaved()
+        props.onClose()
+        return
+      }
+      props.onError((res && res.error) || '保存失败')
     })
-  }, [text, scope, about, project, props])
+  }, [text, scope, about, project, session, props])
 
   return h('div', { style: S.overlay, onClick: function () { props.onClose() } },
     h('div', { style: Object.assign({}, S.modal, { width: 'min(520px, 92vw)' }), onClick: function (e) { e.stopPropagation() } },
@@ -2006,6 +2025,7 @@ function MemoryPanel() {
     showAdd ? h(AddDialog, {
       projects: projectNames, onClose: function () { setShowAdd(false) },
       onSaved: load, onError: setAddError,
+      currentSession: currentSession,
     }) : null,
     showSettings ? h(Settings, {
       sessions: sessions, titles: titles, backfill: backfill, initialSession: settingsFor,

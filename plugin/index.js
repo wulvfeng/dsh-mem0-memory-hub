@@ -163,6 +163,23 @@ export function apply(ctx, config = {}) {
     return serviceBackoffAt > 0 && (Date.now() - serviceBackoffAt) < SERVICE_BACKOFF_MS
   }
 
+  /**
+   * Environment for every Python child process.
+   *
+   * DSH_HOME must be set explicitly: the Python side resolves sessions,
+   * persona files and settings from it, and without this a plugin configured
+   * through config.home would read one directory while this process writes
+   * another. MEM0_USER_ID keeps writes and reads on the same user id.
+   */
+  function childEnv(extra) {
+    return Object.assign({}, process.env, {
+      DSH_HOME: home,
+      PYTHONUTF8: '1',
+      PYTHONIOENCODING: 'utf-8',
+      ...(config.userId ? { MEM0_USER_ID: String(config.userId) } : {}),
+    }, extra || {})
+  }
+
   function startService() {
     if (mem0Child) return mem0Child
     if (serviceCoolingDown()) return null
@@ -175,16 +192,13 @@ export function apply(ctx, config = {}) {
       cachedPortAt = 0
       const child = spawn(pythonPath, [serverPath], {
         cwd: root,
-        env: Object.assign({}, process.env, {
+        env: childEnv({
           MEM0_HTTP_ONLY: '1',
           MEM0_DIR: join(root, 'data', 'home'),
-          ...(config.userId ? { MEM0_USER_ID: config.userId } : {}),
           ...(config.embedBaseUrl ? { MEM0_EMBED_BASE_URL: config.embedBaseUrl } : {}),
           ...(config.embedApiKey ? { MEM0_EMBED_API_KEY: config.embedApiKey } : {}),
           ...(config.embedModel ? { MEM0_EMBED_MODEL: config.embedModel } : {}),
           MEM0_TELEMETRY: 'False',
-          PYTHONUTF8: '1',
-          PYTHONIOENCODING: 'utf-8',
         }),
         stdio: 'ignore',
         windowsHide: true,
@@ -218,16 +232,34 @@ export function apply(ctx, config = {}) {
   }
 
   let depTask = { status: 'idle', cancel: function () {} }
-  try {
+  let depStatus = { status: 'idle', backend: '', needed: [], error: '' }
+  function beginDeps(targetBackend, onReady) {
     depTask = setup.ensureDepsAsync({
       root,
+      backend: targetBackend,
       logger: ctx.logger,
       onReady: function (ok) {
         installingDeps = false
+        depStatus = Object.assign({}, depStatus, {
+          status: ok ? 'ready' : 'failed',
+          backend: targetBackend,
+          error: ok ? '' : (depStatus.error || 'dependency installation failed'),
+        })
         if (ok) startService()
+        if (typeof onReady === 'function') onReady(ok)
       },
     })
-    if (depTask.status === 'installing') installingDeps = true
+    depStatus = {
+      status: depTask.status,
+      backend: targetBackend,
+      needed: depTask.needed || [],
+      error: '',
+    }
+    installingDeps = depTask.status === 'installing'
+    return depTask
+  }
+  try {
+    beginDeps(setup.resolveBackend(root))
   } catch (error) {
     ctx.logger.warn('dsh-mem0: dependency setup failed: ' + String(error))
   }
@@ -442,28 +474,45 @@ export function apply(ctx, config = {}) {
       // Every CLI call carries the same user id the panel reads with;
       // otherwise a write lands under DEFAULT_USER while the list shows the
       // configured user, and the new row never appears.
+      //
+      // The argument order matters: argparse declares --user on each
+      // SUBCOMMAND, so `mem0_cli.py --user alice stats` fails with
+      // "invalid choice: 'alice'" while `stats --user alice` works. The user
+      // option therefore goes after the subcommand, before the subcommand's
+      // own options so a trailing positional (e.g. `add "text"`) stays intact.
       const argv = [cli]
-      const hasUser = args.indexOf('--user') !== -1
-      if (config.userId && !hasUser) argv.push('--user', String(config.userId))
-      argv.push(...args)
+      const list = Array.isArray(args) ? args.slice() : []
+      const hasUser = list.indexOf('--user') !== -1
+      if (list.length === 0) {
+        argv.push(...list)
+      } else {
+        const [subcommand, ...rest] = list
+        argv.push(subcommand)
+        if (config.userId && !hasUser) argv.push('--user', String(config.userId))
+        argv.push(...rest)
+      }
       try {
         const child = spawn(python, argv, {
           cwd: cwd || root,
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
-          env: Object.assign({}, process.env, { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }),
+          env: childEnv(),
         })
         let out = ''
+        let err = ''
         const timer = setTimeout(function () {
           try { child.kill() } catch (error) { void error }
         }, 90000)
         child.stdout.on('data', (chunk) => { out += chunk })
-        child.stderr.on('data', () => {})
+        child.stderr.on('data', (chunk) => { err += chunk })
         child.on('error', (error) => { clearTimeout(timer); resolve({ ok: false, error: String(error) }) })
-        child.on('close', () => {
+        child.on('close', (code) => {
           clearTimeout(timer)
           const at = out.indexOf('{')
-          if (at === -1) return resolve({ ok: false, error: 'no json from cli' })
+          if (at === -1) {
+            const tail = String(err || '').trim().split('\n').slice(-3).join(' ')
+            return resolve({ ok: false, error: 'no json from cli' + (code ? ' (exit ' + code + ')' : '') + (tail ? ': ' + tail : '') })
+          }
           try {
             resolve(JSON.parse(out.slice(at)))
           } catch (error) {
@@ -571,48 +620,53 @@ export function apply(ctx, config = {}) {
 
   function httpPort(forceFresh) { return memoryPort(forceFresh) }
 
-  function httpJsonAll(path, timeoutMs) {
+  /**
+   * Make sure a loopback service is listening, restarting it if it died.
+   *
+   * Every panel path goes through the httpJson* helpers, not just the memory
+   * tools, so restarting only inside memoryRequest left the whole panel dead
+   * after a crash. This is the single place that (re)starts it, with a short
+   * cooldown so a service that cannot start does not spin.
+   */
+  function ensureService() {
+    if (installingDeps) return 0
+    const port = memoryPort(false)
+    if (port) return port
+    if (serviceCoolingDown()) return 0
+    try { startService() } catch (error) { void error }
+    return memoryPort(true)
+  }
+
+  /**
+   * Shared GET helper.
+   *
+   * `raw` resolves the parsed body even when it reports ok:false; the
+   * ok-filtering variant is what most callers want.
+   */
+  function httpGetJson(path, timeoutMs, raw) {
     return new Promise(function (resolve) {
-      const port = httpPort()
+      const port = ensureService()
       if (!port) return resolve(null)
       const req = http.get({ host: '127.0.0.1', port: port, path: path, agent: loopbackAgent, timeout: timeoutMs || 20000 }, function (res) {
         let body = ''
         res.setEncoding('utf8')
         res.on('data', function (chunk) { body += chunk })
         res.on('end', function () {
-          try { resolve(JSON.parse(body)) } catch (error) { resolve(null) }
+          let doc = null
+          try { doc = JSON.parse(body) } catch (error) { doc = null }
+          if (raw) return resolve(doc)
+          resolve(doc && doc.ok ? doc : null)
         })
       })
       req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { cachedPort = 0; resolve(null) })
+      req.on('error', function () { cachedPort = 0; cachedPortAt = 0; resolve(null) })
     })
   }
 
-  function httpJson(path, timeoutMs) {
+  /** Shared POST helper with the same service recovery semantics. */
+  function httpPostJson(path, data, timeoutMs, raw) {
     return new Promise(function (resolve) {
-      const port = httpPort()
-      if (!port) return resolve(null)
-      const req = http.get({ host: '127.0.0.1', port: port, path: path, agent: loopbackAgent, timeout: timeoutMs || 20000 }, function (res) {
-        let body = ''
-        res.setEncoding('utf8')
-        res.on('data', function (chunk) { body += chunk })
-        res.on('end', function () {
-          try {
-            const doc = JSON.parse(body)
-            resolve(doc && doc.ok ? doc : null)
-          } catch (error) {
-            resolve(null)
-          }
-        })
-      })
-      req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { cachedPort = 0; resolve(null) })
-    })
-  }
-
-  function httpJsonPostAll(path, data, timeoutMs) {
-    return new Promise(function (resolve) {
-      const port = httpPort()
+      const port = ensureService()
       if (!port) return resolve(null)
       const payload = Buffer.from(JSON.stringify(data || {}), 'utf8')
       const req = http.request({
@@ -631,50 +685,25 @@ export function apply(ctx, config = {}) {
         res.setEncoding('utf8')
         res.on('data', function (chunk) { body += chunk })
         res.on('end', function () {
-          try { resolve(JSON.parse(body)) } catch (error) { resolve(null) }
+          let doc = null
+          try { doc = JSON.parse(body) } catch (error) { doc = null }
+          if (raw) return resolve(doc)
+          resolve(doc && doc.ok ? doc : null)
         })
       })
       req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { cachedPort = 0; resolve(null) })
+      req.on('error', function () { cachedPort = 0; cachedPortAt = 0; resolve(null) })
       req.end(payload)
     })
   }
 
-  function httpJsonPost(path, data, timeoutMs) {
-    return new Promise(function (resolve) {
-      const port = httpPort()
-      if (!port) return resolve(null)
-      const payload = Buffer.from(JSON.stringify(data || {}), 'utf8')
-      const req = http.request({
-        host: '127.0.0.1',
-        port: port,
-        path: path,
-        method: 'POST',
-        agent: loopbackAgent,
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          'content-length': payload.length,
-        },
-        timeout: timeoutMs || 20000,
-      }, function (res) {
-        let body = ''
-        res.setEncoding('utf8')
-        res.on('data', function (chunk) { body += chunk })
-        res.on('end', function () {
-          try {
-            const doc = JSON.parse(body)
-            resolve(doc && doc.ok ? doc : null)
-          } catch (error) {
-            resolve(null)
-          }
-        })
-      })
-      req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { cachedPort = 0; resolve(null) })
-      req.write(payload)
-      req.end()
-    })
-  }
+  // The four helpers below differ only in whether they filter by ok and in
+  // the HTTP method; all of them go through ensureService so a crashed
+  // service is restarted no matter which panel action notices it first.
+  function httpJsonAll(path, timeoutMs) { return httpGetJson(path, timeoutMs, true) }
+  function httpJson(path, timeoutMs) { return httpGetJson(path, timeoutMs, false) }
+  function httpJsonPostAll(path, data, timeoutMs) { return httpPostJson(path, data, timeoutMs, true) }
+  function httpJsonPost(path, data, timeoutMs) { return httpPostJson(path, data, timeoutMs, false) }
 
   const deletedTombstones = new Map() // id -> expireTimestamp (ms)
 
@@ -1006,7 +1035,8 @@ export function apply(ctx, config = {}) {
 
   function readSessionTitles() {
     try {
-      const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+      // Same home the rest of the plugin uses: reading $DSH_HOME here made
+      // titles disappear whenever the install was configured via config.home.
       const doc = JSON.parse(readFileSync(join(home, 'storages', 'session_projcache.json'), 'utf8'))
       const sessions = (doc && doc.tables && doc.tables.sessions) || {}
       const out = {}
@@ -1086,8 +1116,10 @@ export function apply(ctx, config = {}) {
   function readBody(req) {
     return new Promise((resolve) => {
       const type = headerValue(req, 'content-type').toLowerCase()
-      if (type && !type.includes('application/json')) {
-        resolve({ error: 'unsupported content-type', status: 415 })
+      // README documents "application/json only": a missing type is refused
+      // too, not just a wrong one. Every caller in the panel sends JSON.
+      if (!type.includes('application/json')) {
+        resolve({ error: 'unsupported content-type (application/json required)', status: 415 })
         req.resume()
         return
       }
@@ -1121,8 +1153,60 @@ export function apply(ctx, config = {}) {
 
   const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
+  /**
+   * Sessions and workspaces recorded on disk, refreshed lazily.
+   *
+   * Validating only against active agents rejects historical sessions the
+   * panel legitimately lists (an archived conversation, or a workspace no
+   * longer open). The disk index is the same source the panel's session list
+   * comes from, so both sides agree on what "known" means.
+   */
+  const diskKnown = { at: 0, sessions: new Map(), workspaces: [], pending: null }
+  const DISK_KNOWN_TTL_MS = 30000
+
+  async function refreshDiskKnown() {
+    if (diskKnown.pending) return diskKnown.pending
+    diskKnown.pending = (async function () {
+      let data = null
+      try {
+        data = await runCli(['known'])
+      } catch (error) { void error }
+      if (!data || !data.ok) {
+        // Fall back to the session titles projection so a broken CLI does not
+        // disable persona editing entirely.
+        const sessions = new Map()
+        for (const id of Object.keys(readSessionTitles())) sessions.set(id, { cwd: '', project: '' })
+        diskKnown.sessions = sessions
+        diskKnown.workspaces = []
+        diskKnown.at = Date.now()
+        return diskKnown
+      }
+      const sessions = new Map()
+      const workspaces = new Set()
+      for (const [id, info] of Object.entries(data.sessions || {})) {
+        sessions.set(String(id), {
+          cwd: String((info && info.cwd) || ''),
+          project: String((info && info.project) || ''),
+        })
+        if (info && info.cwd) workspaces.add(String(info.cwd).replace(/[\\/]+$/, ''))
+      }
+      diskKnown.sessions = sessions
+      diskKnown.workspaces = [...workspaces]
+      diskKnown.at = Date.now()
+      return diskKnown
+    })().finally(function () { diskKnown.pending = null })
+    return diskKnown.pending
+  }
+
+  /** Ensure the disk view is warm; never throws. */
+  async function warmDiskKnown() {
+    if (Date.now() - diskKnown.at < DISK_KNOWN_TTL_MS) return diskKnown
+    try { await refreshDiskKnown() } catch (error) { void error }
+    return diskKnown
+  }
+
   function knownSessions() {
-    const ids = new Set()
+    const ids = new Set(diskKnown.sessions.keys())
     try {
       for (const agent of (ctx.agents && ctx.agents.list()) || []) {
         const id = agent && agent.session && agent.session.header && agent.session.header.id
@@ -1134,17 +1218,17 @@ export function apply(ctx, config = {}) {
   }
 
   function knownCwds() {
-    const dirs = new Set()
+    const dirs = new Set(diskKnown.workspaces)
     try {
       for (const agent of (ctx.agents && ctx.agents.list()) || []) {
-        const cwd = agent && agent.session && agent.session.header && agent.session.header.cwd
-        if (cwd) dirs.add(String(cwd).replace(/[\\/]+$/, ''))
+        const header = agent && agent.session && agent.session.header
+        if (header && header.cwd) dirs.add(String(header.cwd).replace(/[\\/]+$/, ''))
       }
     } catch (error) { void error }
     return dirs
   }
 
-  /** Project names this plugin has seen, derived from active sessions. */
+  /** Project names this plugin has seen, from active agents or disk sessions. */
   function knownProjects() {
     const names = new Set()
     try {
@@ -1153,6 +1237,9 @@ export function apply(ctx, config = {}) {
         if (cwd) names.add(String(cwd).replace(/[\\/]+$/, '').split(/[\\/]/).pop())
       }
     } catch (error) { void error }
+    for (const entry of diskKnown.sessions.values()) {
+      if (entry && entry.project) names.add(entry.project)
+    }
     return names
   }
 
@@ -1252,12 +1339,14 @@ export function apply(ctx, config = {}) {
                   return send(res, 200, { ok: true, alreadyRunning: true })
                 }
               } catch (error) { void error }
+              // Backfill must run with the same home and user as the panel:
+              // a detached process gets no other chance to learn them.
               const child = spawn(python, [cli, 'backfill'], {
                 cwd: root,
                 detached: true,
                 stdio: 'ignore',
                 windowsHide: true,
-                env: Object.assign({}, process.env, { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }),
+                env: childEnv(),
               })
               child.unref()
               return send(res, 200, { ok: true, started: true })
@@ -1315,8 +1404,9 @@ export function apply(ctx, config = {}) {
             const body = await readBody(req)
             if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             if (!body.session) return send(res, 400, { ok: false, error: 'session required' })
-            // Writing a persona is a mutation: only a session this plugin has
-            // actually seen may receive one.
+            // Writing a persona is a mutation: the session must be one this
+            // install has a record of (running now, or on disk from before).
+            await warmDiskKnown()
             if (!validSessionId(body.session)) {
               return send(res, 400, { ok: false, error: 'unknown session' })
             }
@@ -1350,7 +1440,9 @@ export function apply(ctx, config = {}) {
             const body = await readBody(req)
             if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             // A project persona is written into a workspace directory, so the
-            // directory must be one this plugin is actually running in.
+            // directory must be one this install has a session for - including
+            // projects that are no longer open.
+            await warmDiskKnown()
             if (body.scope === 'project' && !validCwd(body.cwd)) {
               return send(res, 400, { ok: false, error: 'cwd is not a known workspace' })
             }
@@ -1573,12 +1665,53 @@ export function apply(ctx, config = {}) {
             if (req.method === 'POST') {
               const body = await readBody(req)
               if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+              const target = String(body.backend || '').toLowerCase()
+              if (target !== 'wiki' && target !== 'mem0') {
+                return send(res, 400, { ok: false, error: 'backend must be wiki or mem0' })
+              }
+              // Switching to mem0 needs packages the wiki backend never
+              // installed. Check them before flipping: a switch that reported
+              // success while the store could not open would lose every write.
+              if (target === 'mem0') {
+                const plan = setup.planInstall({ root, pylibs: join(root, 'pylibs'), backend: 'mem0' })
+                if (!plan.ok) {
+                  if (plan.status === 'missing-python') {
+                    return send(res, 409, {
+                      ok: false,
+                      error: 'mem0 后端需要 Python 3.10+，当前没有可用的解释器',
+                      needed: [], status: 'missing-python',
+                    })
+                  }
+                  if (installingDeps) {
+                    return send(res, 409, {
+                      ok: false,
+                      error: '正在安装 mem0 依赖，请稍候再切换',
+                      needed: plan.needed, status: 'installing',
+                    })
+                  }
+                  // Kick off the install and tell the panel exactly what and why.
+                  beginDeps('mem0')
+                  return send(res, 409, {
+                    ok: false,
+                    error: 'mem0 后端需要额外依赖，正在后台安装：'
+                      + Object.values(plan.missing || {}).flat().join(', ')
+                      + '。安装完成后再次切换即可。',
+                    needed: plan.needed,
+                    missing: plan.missing || {},
+                    status: 'installing',
+                    deps: depStatus,
+                  })
+                }
+              }
               const data = await httpJsonPostAll('/storage', body, 30000)
               if (data && data.ok) invalidatePanel()
               return send(res, data ? 200 : 502, data || { ok: false, error: 'storage switch failed' })
             }
             const data = await httpJsonAll('/storage', 15000)
-            return send(res, data ? 200 : 502, data || { ok: false, error: 'storage unavailable' })
+            const payload = data || { ok: false, error: 'storage unavailable' }
+            payload.deps = depStatus
+            payload.installing = installingDeps
+            return send(res, data ? 200 : 502, payload)
           }
           if (path === '/migrate' && req.method === 'POST') {
             const body = await readBody(req)

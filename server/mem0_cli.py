@@ -442,7 +442,7 @@ def cmd_rm(args) -> int:
     return 0
 
 
-EXPORT_FIELDS = ("scope", "project", "session_id", "about", "source")
+EXPORT_FIELDS = ("scope", "project", "session_id", "about", "source", "turn", "tags")
 
 
 def cmd_export(args) -> int:
@@ -481,6 +481,7 @@ def cmd_import(args) -> int:
     imported = 0
     skipped = 0
     failed = 0
+    lost_timestamps = [0]
     wiki = mem._wiki() if _wiki_backend() else None
     for row in doc.get("memories") or []:
         text = str(row.get("memory") or "").strip()
@@ -497,6 +498,9 @@ def cmd_import(args) -> int:
         about = str(meta.get("about") or "user")
         source = str(meta.get("source") or "")
         created_at = row.get("created_at") or meta.get("created_at") or ""
+        tags = meta.get("tags") or []
+        if isinstance(tags, str):
+            tags = [t for t in tags.split(",") if t]
         try:
             if wiki is not None:
                 extra = {"source": source}
@@ -504,25 +508,37 @@ def cmd_import(args) -> int:
                     extra["created_at"] = str(created_at)
                 if meta.get("turn") not in (None, ""):
                     extra["turn"] = str(meta.get("turn"))
+                if tags:
+                    extra["tags"] = list(tags)
                 wiki.write_memory(text, scope=scope, project=project, session=session,
                                   about=about, source=source, extra=extra)
                 imported += 1
                 continue
-            out = mem.add(str(text), user_id=args.user, metadata=dict(meta, scope=scope,
-                                                                      project=project,
-                                                                      session_id=session,
-                                                                      about=about,
-                                                                      source=source),
+            # mem0 assigns created_at itself on write and exposes no field to
+            # override it, so a restore through this branch keeps identity and
+            # tags but gets a fresh timestamp. The wiki backend preserves it.
+            metadata = dict(meta, scope=scope, project=project, session_id=session,
+                            about=about, source=source)
+            if tags:
+                metadata["tags"] = list(tags)
+            out = mem.add(str(text), user_id=args.user, metadata=metadata,
                           session=session, project=project, scope=scope, about=about)
             if '"ok": true' in out:
                 imported += 1
+                if created_at:
+                    lost_timestamps[0] += 1
             else:
                 failed += 1
         except Exception:
             failed += 1
     if wiki is not None:
         _purge_panel_cache([])
-    payload = {"ok": failed == 0, "imported": imported, "skipped": skipped}
+    payload = {"ok": failed == 0, "imported": imported, "skipped": skipped,
+               "timestampsPreserved": wiki is not None}
+    if wiki is None and lost_timestamps[0]:
+        payload["timestampsPreserved"] = False
+        payload["warning"] = ("the mem0 backend cannot restore created_at; "
+                              + str(lost_timestamps[0]) + " memories were imported with a new timestamp")
     if failed:
         payload["failed"] = failed
     print(json.dumps(payload, ensure_ascii=False))
@@ -679,17 +695,38 @@ def _session_index():
 
 
 def _header_cwd(path: str) -> str:
+    """The workspace a session was opened in, from its log header.
+
+    The header is not necessarily the first line (a session event is preceded
+    by other records), and a tiny read can stop mid-frame, so decompress a
+    bounded prefix with the streaming reader and scan lines until one names the
+    cwd. Returns "" rather than raising when the log is unreadable.
+    """
     try:
+        import io
         import zstandard as zstd
+    except ImportError:
+        return ""
+    try:
         with open(path, "rb") as fh:
-            chunk = fh.read(8192)
-        obj = zstd.ZstdDecompressor().decompressobj()
-        head = obj.decompress(chunk)
-        line = head.split(b"\n", 1)[0]
-        event = json.loads(line.decode("utf-8", "replace"))
-        return str(event.get("cwd") or "")
+            raw = fh.read(262144)
+        reader = zstd.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True)
+        head = reader.read().decode("utf-8", "replace")
     except Exception:
         return ""
+    for line in head.split("\n"):
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        cwd = (data or {}).get("cwd") or event.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            return cwd
+    return ""
 
 
 def _session_rows(counts, projects=None) -> list:
@@ -827,7 +864,8 @@ def cmd_ingest(args) -> int:
             messages.append({"role": "user", "content": user})
         if assistant:
             messages.append({"role": "assistant", "content": assistant})
-        result = mem.add(messages, session=session_id, project=project, scope="session",
+        result = mem.add(messages, user_id=_effective_user(args), session=session_id,
+                         project=project, scope="session",
                          metadata={"source": "ingest", "turn": turn.get("turn")})
         auto._log("ingest " + session_id[:20] + " turn " + str(turn.get("turn")) + " -> " + result[:80])
         if '"ok": true' not in result:
@@ -855,12 +893,49 @@ def cmd_ingest(args) -> int:
 
 
 
+def cmd_known(args) -> int:
+    """Known sessions and their workspaces, read from DSH's session logs.
+
+    The panel lists sessions straight from disk, so validating a persona write
+    against only the *active* agents rejects every archived-conversation or
+    older workspace the user legitimately wants to edit. This exposes the same
+    disk-derived view so the host can validate against it - without ever
+    trusting a caller-supplied path.
+    """
+    index = _session_index()
+    sessions = {}
+    workspaces = set()
+    for sid, info in index.items():
+        cwd = _header_cwd(info["path"]) or ""
+        sessions[sid] = {"cwd": cwd, "project": os.path.basename(cwd.rstrip("\\/")) if cwd else ""}
+        if cwd:
+            workspaces.add(cwd.replace("\\", "/").rstrip("/"))
+    print(json.dumps({
+        "ok": True,
+        "sessions": sessions,
+        "workspaces": sorted(workspaces),
+    }, ensure_ascii=False))
+    return 0
+
+
 def _write_status(path, payload):
     try:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False)
     except OSError:
         pass
+
+
+def _effective_user(args) -> str:
+    """The user a write should land under.
+
+    The panel spawns backfill detached with MEM0_USER_ID in the environment,
+    so an empty --user must fall back to that rather than to DEFAULT_USER.
+    """
+    value = str(getattr(args, "user", "") or "").strip()
+    if value:
+        return value
+    return str(os.environ.get("MEM0_USER_ID", "") or "").strip()
 
 
 def cmd_backfill(args) -> int:
@@ -940,7 +1015,8 @@ def cmd_backfill(args) -> int:
                 messages.append({"role": "user", "content": user})
             if assistant:
                 messages.append({"role": "assistant", "content": assistant})
-            result = mem.add(messages, session=sid, project=project, scope="session",
+            result = mem.add(messages, user_id=_effective_user(args), session=sid,
+                             project=project, scope="session",
                              metadata={"source": "backfill", "turn": turn.get("turn")})
             auto._log("backfill " + sid[:20] + " turn " + str(turn.get("turn")) + " -> " + result[:60])
             if '"ok": true' not in result:
@@ -1206,12 +1282,22 @@ def _mem0_settings() -> dict:
         return {}
 
 
+def _gc_state_path() -> str:
+    """Bookkeeping location for gc's grace-period tracking.
+
+    MEM0_STATE_DIR lets a test (or a portable install) keep this out of the
+    real data directory.
+    """
+    base = os.environ.get("MEM0_STATE_DIR") or os.path.join(mem.ROOT, "data")
+    return os.path.join(base, "gc.json")
+
+
 def cmd_gc(args) -> int:
     policy = args.policy or _mem0_settings().get("onSessionDelete") or "delete"
     all_scopes = bool(args.all_scopes) or policy == "delete-all"
     live = _live_sessions()
     archived = _archived_sessions()
-    state_path = os.path.join(mem.ROOT, "data", "gc.json")
+    state_path = _gc_state_path()
     try:
         with open(state_path, "r", encoding="utf-8") as fh:
             state = json.load(fh) or {}
@@ -1285,13 +1371,14 @@ def cmd_gc(args) -> int:
                 except Exception:
                     pass
         _purge_panel_cache([str(item["id"]) for rows in ready.values() for item in rows])
-        if policy != "promote":
-            # Drop the transcript index of sessions whose memories were really
-            # removed. Under "promote" the session's knowledge is kept, so its
-            # raw conversation stays too. _live_sessions() already excludes
-            # archived sessions, so archived ones are pruned here.
+        if policy != "promote" and ready:
+            # Prune transcripts for the sessions this run actually collected -
+            # never for sessions still inside the grace period. Using
+            # _live_sessions() as the allow-list deleted the transcript of any
+            # session that merely looked missing on its first sighting, before
+            # its memories were touched.
             try:
-                wiki.prune_turns(keep_sessions=_live_sessions())
+                wiki.drop_turns_for_sessions(list(ready.keys()))
             except Exception:
                 pass
         home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
@@ -1474,6 +1561,7 @@ def legacy(argv) -> int:
         ("queries", cmd_queries, {}),
         ("save-query", cmd_save_query, {}),
         ("schema", cmd_schema, {}),
+        ("known", cmd_known, {}),
     ):
         sp = sub.add_parser(name, help=kwargs.get("help", name))
         sp.set_defaults(func=fn)
@@ -1485,7 +1573,7 @@ def legacy(argv) -> int:
                sub.choices["dedupe"], sub.choices["panel"], sub.choices["gc"],
                sub.choices["migrate"], sub.choices["storage"], sub.choices["health"],
                sub.choices["transcript"], sub.choices["queries"], sub.choices["save-query"],
-               sub.choices["schema"]):
+               sub.choices["schema"], sub.choices["known"]):
         sp.add_argument("--user", default="")
     sub.choices["ls"].add_argument("--project", default="")
     sub.choices["ls"].add_argument("--source", default="")
@@ -1553,7 +1641,7 @@ def legacy(argv) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health", "transcript", "queries", "save-query", "schema"):
+    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health", "transcript", "queries", "save-query", "schema", "known"):
         if not args.user:
             args.user = mem.DEFAULT_USER
         return args.func(args)

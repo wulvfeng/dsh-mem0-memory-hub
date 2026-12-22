@@ -252,10 +252,19 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             updated_at  TEXT NOT NULL DEFAULT '',
             mtime       REAL NOT NULL DEFAULT 0,
             strength    REAL NOT NULL DEFAULT 1.0,
-            last_hit    REAL NOT NULL DEFAULT 0
+            last_hit    REAL NOT NULL DEFAULT 0,
+            turn        TEXT NOT NULL DEFAULT '',
+            tags        TEXT NOT NULL DEFAULT ''
         )
         """
     )
+    # Older vaults grew the index before these columns existed; adding them in
+    # place keeps an existing index usable instead of forcing a rebuild.
+    for column in ("turn", "tags"):
+        try:
+            conn.execute("ALTER TABLE memories ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass
     # trigram keeps CJK substring search exact without any tokenizer model.
     try:
         conn.execute(
@@ -405,16 +414,21 @@ def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: f
     if not memory_id:
         return
     scope = str(meta.get("scope") or "project")
+    raw_tags = meta.get("tags") or []
+    if not isinstance(raw_tags, list):
+        raw_tags = [str(raw_tags)]
+    tag_text = ",".join(str(t) for t in raw_tags if str(t).strip())
     conn.execute(
         """
         INSERT INTO memories (id, path, scope, project, session, about, body, source,
-                              created_at, updated_at, mtime)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              created_at, updated_at, mtime, turn, tags)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             path=excluded.path, scope=excluded.scope, project=excluded.project,
             session=excluded.session, about=excluded.about, body=excluded.body,
             source=excluded.source, created_at=excluded.created_at,
-            updated_at=excluded.updated_at, mtime=excluded.mtime
+            updated_at=excluded.updated_at, mtime=excluded.mtime,
+            turn=excluded.turn, tags=excluded.tags
         """,
         (
             memory_id,
@@ -428,11 +442,11 @@ def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: f
             str(meta.get("created_at") or ""),
             str(meta.get("updated_at") or ""),
             mtime,
+            str(meta.get("turn") or ""),
+            tag_text,
         ),
     )
-    tags = meta.get("tags") or []
-    if not isinstance(tags, list):
-        tags = [str(tags)]
+    tags = raw_tags
     conn.execute("DELETE FROM memories_fts WHERE rowid = (SELECT rowid FROM memories WHERE id = ?)", (memory_id,))
     conn.execute(
         "INSERT INTO memories_fts (rowid, body, project, session, tags) "
@@ -810,18 +824,28 @@ def _build_where(filters: list[tuple[str, str]], about: str, project: str = "") 
 
 def _row_to_result(row, score: float | None = None) -> dict:
     created = str(row["created_at"] or "")
+    keys = row.keys() if hasattr(row, "keys") else ()
+    turn = str(row["turn"] or "") if "turn" in keys else ""
+    tag_text = str(row["tags"] or "") if "tags" in keys else ""
+    metadata = {
+        "scope": row["scope"],
+        "project": row["project"],
+        "session_id": row["session"],
+        "about": row["about"],
+        "source": row["source"],
+    }
+    # turn and tags live in the frontmatter; surfacing them here is what makes
+    # an export/import round trip able to restore them.
+    if turn:
+        metadata["turn"] = turn
+    if tag_text:
+        metadata["tags"] = [t for t in tag_text.split(",") if t]
     item = {
         "id": row["id"],
         "memory": row["body"],
         "created_at": created,
         "updated_at": str(row["updated_at"] or ""),
-        "metadata": {
-            "scope": row["scope"],
-            "project": row["project"],
-            "session_id": row["session"],
-            "about": row["about"],
-            "source": row["source"],
-        },
+        "metadata": metadata,
         "path": row["path"],
     }
     if score is not None:
@@ -1463,6 +1487,31 @@ def transcript_stats() -> dict:
     finally:
         conn.close()
     return {"turns": total, "sessions": sessions, "newest": newest}
+
+
+def drop_turns_for_sessions(sessions: list[str]) -> int:
+    """Delete transcript rows for exactly these sessions.
+
+    gc calls this only with the sessions it has just collected, so a session
+    that merely looks missing (still inside the grace period) keeps its raw
+    conversation until its memories are actually handled.
+    """
+    ids = [str(s) for s in (sessions or []) if s]
+    if not ids:
+        return 0
+    marks = ",".join("?" * len(ids))
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            removed = conn.execute(
+                "SELECT COUNT(*) AS n FROM turns WHERE session IN (" + marks + ")", ids
+            ).fetchone()["n"]
+            conn.execute("DELETE FROM turns WHERE session IN (" + marks + ")", ids)
+            conn.execute("DELETE FROM turns_fts WHERE rowid NOT IN (SELECT rowid FROM turns)")
+            conn.commit()
+            return int(removed)
+        finally:
+            conn.close()
 
 
 def prune_turns(keep_sessions: set | None = None, before: str = "") -> int:

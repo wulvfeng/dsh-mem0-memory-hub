@@ -27,6 +27,9 @@ os.makedirs(os.path.join(DSH_HOME, "sessions"), exist_ok=True)
 os.environ["DSH_HOME"] = DSH_HOME
 os.environ["MEM0_WIKI_DIR"] = VAULT
 os.environ["MEM0_BACKEND"] = "wiki"
+# gc's grace-period bookkeeping must not land in the real data directory.
+os.environ["MEM0_STATE_DIR"] = os.path.join(TMP, "state")
+os.makedirs(os.environ["MEM0_STATE_DIR"], exist_ok=True)
 
 sys.path.insert(0, os.path.join(ROOT, "pylibs"))
 sys.path.insert(0, HERE)
@@ -59,6 +62,11 @@ def check(name, cond, detail=""):
 def bind(project, session, cwd=None):
     state = {"session": session, "cwd": cwd or os.path.join(TMP, project), "project": project}
     srv._live_state = lambda max_age=600.0, _s=state: dict(_s)
+
+
+def mem0_cli_state_dir():
+    """Where gc keeps its bookkeeping (redirected away from the real data dir)."""
+    return os.environ.get("MEM0_STATE_DIR") or os.path.join(TMP, "state")
 
 
 def write_session_log(cwd, session_id, turns):
@@ -249,6 +257,98 @@ def main() -> int:
         t.join()
     check("concurrent syncs do not report reentrant", not any(
         r.get("reentrant") for r in results.values()), results)
+
+    # --------------------------------------------------- gc keeps the transcript
+    # A session that merely looks missing is inside its grace period: gc must
+    # not touch its memories OR its transcript index yet.
+    deleted_sid = "sess-deleted-gc"
+    wiki.write_memory("将被 gc 处理的会话记忆", "session", "projA", deleted_sid, "user")
+    wiki.record_turn(deleted_sid, "projA", 1, "这段原始对话属于待清理会话", "ok", 1, 2, "sweep")
+    state_path = os.path.join(mem0_cli_state_dir(), "gc.json")
+    if os.path.exists(state_path):
+        os.remove(state_path)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        cli.cmd_gc(type("G", (), {"user": "", "yes": True, "grace": 60, "policy": "",
+                                  "force": False, "all_scopes": False})())
+    payload = json.loads(out.getvalue().strip().splitlines()[-1])
+    check("first gc pass deletes nothing inside the grace period", payload.get("deleted", 0) == 0, payload)
+    remaining = wiki.search_turns("原始对话属于待清理", session=deleted_sid)
+    check("grace period keeps the transcript", len(remaining) == 1, remaining)
+    still = [r for r in wiki.list_everything(limit=500)
+             if r["metadata"].get("session_id") == deleted_sid]
+    check("grace period keeps the memories", len(still) == 1, len(still))
+
+    # Once the grace period has elapsed the same session is processed, and only
+    # then does its transcript go away.
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        cli.cmd_gc(type("G", (), {"user": "", "yes": True, "grace": 0, "policy": "",
+                                  "force": False, "all_scopes": False})())
+    payload = json.loads(out.getvalue().strip().splitlines()[-1])
+    check("gc collects once the grace period elapses", payload.get("deleted", 0) >= 1, payload)
+    remaining = wiki.search_turns("原始对话属于待清理", session=deleted_sid)
+    check("collected session loses its transcript", len(remaining) == 0, remaining)
+
+    # promote keeps both the memories and the transcript.
+    promote_sid = "sess-promote-gc"
+    wiki.write_memory("promote 策略下应保留的记忆", "session", "projA", promote_sid, "user")
+    wiki.record_turn(promote_sid, "projA", 1, "promote 策略保留的对话", "ok", 1, 2, "sweep")
+    state_path_p = os.path.join(mem0_cli_state_dir(), "gc.json")
+    if os.path.exists(state_path_p):
+        os.remove(state_path_p)
+    for _ in range(2):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_gc(type("G", (), {"user": "", "yes": True, "grace": 0, "policy": "promote",
+                                      "force": False, "all_scopes": False})())
+    kept = [r for r in wiki.list_everything(limit=500)
+            if r["metadata"].get("session_id") == promote_sid]
+    check("promote keeps the memory", len(kept) == 1, len(kept))
+    check("promote keeps the transcript",
+          len(wiki.search_turns("promote 策略保留", session=promote_sid)) == 1)
+
+    # --------------------------------------------------- export/import details
+    detailed = wiki.write_memory("带 turn 和 tags 的记忆", "session", "projA", "sess-detail", "agent",
+                                 source="sweep", extra={"source": "sweep", "turn": "5",
+                                                        "tags": ["alpha", "beta"]})
+    detail_path = os.path.join(TMP, "detail.json")
+    cli.cmd_export(type("E", (), {"user": "", "path": detail_path})())
+    detail_rows = json.load(open(detail_path, encoding="utf-8"))["memories"]
+    detail_row = next((r for r in detail_rows if r["memory"] == "带 turn 和 tags 的记忆"), None)
+    check("export carries turn", detail_row is not None and str(detail_row.get("turn")) == "5",
+          detail_row and detail_row.get("turn"))
+    check("export carries tags", detail_row is not None and detail_row.get("tags") == ["alpha", "beta"],
+          detail_row and detail_row.get("tags"))
+
+    # --------------------------------------------------- user id consistency
+    # ingest and backfill used to ignore --user, so a write landed under
+    # DEFAULT_USER while reads used the configured id.
+    check("_effective_user honours --user",
+          cli._effective_user(type("U", (), {"user": "alice"})) == "alice")
+    old_env_user = os.environ.pop("MEM0_USER_ID", None)
+    try:
+        os.environ["MEM0_USER_ID"] = "bob"
+        check("_effective_user falls back to MEM0_USER_ID",
+              cli._effective_user(type("U", (), {"user": ""})) == "bob")
+    finally:
+        if old_env_user is None:
+            os.environ.pop("MEM0_USER_ID", None)
+        else:
+            os.environ["MEM0_USER_ID"] = old_env_user
+
+    captured = {}
+    original_add = cli.mem.add
+    try:
+        def fake_add(*a, **kw):
+            captured["user_id"] = kw.get("user_id")
+            return json.dumps({"ok": True, "result": {"results": [{"id": "x"}]}})
+        cli.mem.add = fake_add
+        if log_a:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.cmd_ingest(type("U", (), {"session": "sess-a", "max_turns": 1, "user": "carol"})())
+            check("ingest passes --user through", captured.get("user_id") == "carol", captured.get("user_id"))
+    finally:
+        cli.mem.add = original_add
 
     print()
     print("failures:", len(FAILURES), FAILURES if FAILURES else "")

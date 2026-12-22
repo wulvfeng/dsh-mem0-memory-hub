@@ -1,7 +1,11 @@
-# Python dependencies for the dsh-mem0 backend.
-# Installed into <root>/pylibs by plugin/setup.cjs (postinstall).
-# Pin mem0 to the version this integration was developed against.
-mem0ai==2.2.1
+# Python dependencies for the dsh-mem0 backend (full set).
+#
+# Kept for existing installs and manual `pip install -r requirements.txt`.
+# The plugin installs from the split manifests below so the wiki backend does
+# not pull mem0/Qdrant:
+#   requirements-wiki.txt  -> what the Markdown wiki backend needs
+#   requirements-mem0.txt  -> the extra packages the vector backend needs
 zstandard
+mem0ai==2.2.1
 qdrant-client
 openai

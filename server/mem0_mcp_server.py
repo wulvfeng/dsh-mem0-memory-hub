@@ -1080,10 +1080,19 @@ def migrate_mem0_to_wiki(force: bool = False) -> dict:
 
 
 def ensure_wiki_migrated() -> dict:
-    """Migrate only when the wiki vault is still empty and mem0 may hold data."""
+    """Migrate only when the wiki vault is still empty and mem0 may hold data.
+
+    A failure caused by mem0 simply not being installed is not recorded as a
+    final outcome: the user may install it (or switch from the panel) later,
+    and the migration must still be attempted then.
+    """
     wiki = _wiki()
     if wiki.stats().get("total", 0) > 0:
         return {"ok": True, "skipped": True, "reason": "wiki not empty"}
+    try:
+        import mem0  # noqa: F401
+    except Exception:
+        return {"ok": True, "skipped": True, "reason": "mem0 not installed"}
     return migrate_mem0_to_wiki()
 
 
@@ -1676,6 +1685,15 @@ if __name__ == "__main__":
                     # Warm the Markdown index instead of mem0: paying for a
                     # Qdrant open here would stall startup for an unused store.
                     _wiki().sync_index()
+                    # README promises a one-time background migration from an
+                    # existing mem0 store the first time the wiki backend runs.
+                    # It is idempotent (data/storage.json records the outcome)
+                    # and only fires when the vault is still empty, so a normal
+                    # start is a cheap no-op.
+                    try:
+                        ensure_wiki_migrated()
+                    except Exception:
+                        pass
                     return
                 with memory_session():
                     pass

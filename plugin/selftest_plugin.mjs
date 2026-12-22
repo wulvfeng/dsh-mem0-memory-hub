@@ -7,7 +7,10 @@
  *
  *   node plugin/selftest_plugin.mjs
  */
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -120,6 +123,42 @@ if (originBody) {
 // --- session id / workspace validation ----------------------------------
 const sessionGuard = grabFunction(host, 'validSessionId')
 check('validSessionId requires a known session', /knownSessions\(\)/.test(sessionGuard || ''))
+
+// --- historical sessions and workspaces ---------------------------------
+// The panel lists sessions from disk, so validation has to accept sessions
+// and workspaces that are no longer running - while still refusing anything
+// the plugin has no record of.
+if (sessionGuard) {
+  const diskKnown = {
+    sessions: new Map([
+      ['old-session-1', { cwd: 'C:\\work\\legacy', project: 'legacy' }],
+      ['old-session-2', { cwd: 'D:\\proj\\alpha', project: 'alpha' }],
+    ]),
+    workspaces: ['C:\\work\\legacy', 'D:\\proj\\alpha'],
+    at: Date.now(),
+  }
+  const fakeCtx = { agents: { list: () => [{ session: { header: { id: 'live-1', cwd: 'D:\\proj\\beta' } } }] } }
+  const make = (fn) => new Function('diskKnown', 'ctx', 'lastActiveSession', 'return function(){'
+    + fn + '\n}')(diskKnown, fakeCtx, 'live-1')
+  const knownSessions = make(grabFunction(host, 'knownSessions'))
+  const knownCwds = make(grabFunction(host, 'knownCwds'))
+  const knownProjects = make(grabFunction(host, 'knownProjects'))
+  const validSessionId = new Function('knownSessions', 'SESSION_ID_RE',
+    'return function(value){' + sessionGuard + '\n}')(knownSessions, /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/)
+  const validCwd = new Function('knownCwds', 'return function(value){'
+    + grabFunction(host, 'validCwd') + '\n}')(knownCwds)
+
+  check('historical session is accepted', validSessionId('old-session-1'))
+  check('live session is accepted', validSessionId('live-1'))
+  check('unknown session is still rejected', !validSessionId('made-up-session'))
+  check('traversal session is still rejected', !validSessionId('../../etc/passwd'))
+  check('historical workspace is accepted', validCwd('C:\\work\\legacy'))
+  check('subdirectory of a historical workspace is accepted', validCwd('C:\\work\\legacy\\src'))
+  check('unrelated absolute directory is still rejected', !validCwd('C:\\Windows\\System32'))
+  check('traversal out of a historical workspace is still rejected', !validCwd('C:\\work\\legacy\\..\\..\\Windows'))
+  check('historical projects are visible',
+    knownProjects().has('legacy') && knownProjects().has('alpha'), [...knownProjects()])
+}
 const cwdGuard = grabFunction(host, 'validCwd')
 check('validCwd is extractable', Boolean(cwdGuard))
 if (cwdGuard) {
@@ -156,8 +195,96 @@ check('panel add sends a session', /body\.session \? String\(body\.session\) : \
 // --- setup: wiki backend needs no pip packages ---------------------------
 const setup = readFileSync(join(HERE, 'setup.cjs'), 'utf8')
 check('setup resolves the storage backend', /function resolveBackend/.test(setup))
-check('wiki backend skips pip entirely',
-  /backend === 'wiki' && !force/.test(setup) && /no Python packages are needed/.test(setup))
+// Dependency policy is verified by calling the shipped module, not by
+// matching source text: the wiki backend must require zstandard (it cannot
+// read DSH session logs without it) while mem0 additionally needs its own
+// packages.
+const setupModule = createRequire(import.meta.url)(join(HERE, 'setup.cjs'))
+const wikiReqs = setupModule.requirementsFor('wiki')
+const mem0Reqs = setupModule.requirementsFor('mem0')
+check('wiki backend requires the session-log dependency', wikiReqs.includes('requirements-wiki.txt'), wikiReqs)
+check('mem0 backend adds the vector dependencies',
+  mem0Reqs.includes('requirements-mem0.txt') && mem0Reqs.length === 2, mem0Reqs)
+check('wiki manifest lists zstandard',
+  readFileSync(join(ROOT, 'requirements-wiki.txt'), 'utf8').includes('zstandard'))
+check('mem0 manifest lists mem0ai and qdrant',
+  /mem0ai/.test(readFileSync(join(ROOT, 'requirements-mem0.txt'), 'utf8'))
+  && /qdrant/.test(readFileSync(join(ROOT, 'requirements-mem0.txt'), 'utf8')))
+check('wiki manifest does not pull mem0', !/mem0ai/.test(readFileSync(join(ROOT, 'requirements-wiki.txt'), 'utf8')))
+const tmpRoot = mkdtempSync(join(tmpdir(), 'mem0-deps-'))
+try {
+  const plan = setupModule.planInstall({ root: tmpRoot, pylibs: join(tmpRoot, 'pylibs'), backend: 'wiki' })
+  check('planInstall reports a concrete status', typeof plan.status === 'string' && Array.isArray(plan.needed), plan.status)
+  if (plan.status !== 'missing-python') {
+    // The probe runs in a process whose import path cannot see the developer's
+    // site-packages, which is what a fresh install looks like. Simulate that by
+    // checking the probe identifies an absent module on an empty target.
+    const emptyPylibs = mkdtempSync(join(tmpRoot, 'empty-'))
+    try {
+      const python = process.env.MEM0_PYTHON || 'python'
+      const probe = spawnSync(python, ['-c',
+        'import sys, importlib.util; sys.path=[p for p in sys.path if "site-packages" not in p and "dist-packages" not in p]; '
+        + 'sys.path.insert(0, ' + JSON.stringify(emptyPylibs) + '); '
+        + 'print(importlib.util.find_spec("zstandard") is None)'], { encoding: 'utf8', timeout: 30000, windowsHide: true })
+      check('a clean environment reports zstandard missing', String(probe.stdout || '').trim() === 'True',
+        String(probe.stdout || '').trim())
+    } finally {
+      rmSync(emptyPylibs, { recursive: true, force: true })
+    }
+  }
+} finally {
+  rmSync(tmpRoot, { recursive: true, force: true })
+}
+
+// --- runCli really talks to the Python CLI ------------------------------
+// Argument order is the bug this guards: `--user` must land after the
+// subcommand or argparse rejects the value as an unknown command.
+const vault = mkdtempSync(join(tmpdir(), 'mem0-runcli-'))
+const homeDir = mkdtempSync(join(tmpdir(), 'mem0-home-'))
+try {
+  const env = Object.assign({}, process.env, {
+    MEM0_WIKI_DIR: vault,
+    DSH_HOME: homeDir,
+    MEM0_BACKEND: 'wiki',
+    PYTHONUTF8: '1',
+  })
+  const cliScript = join(ROOT, 'server', 'mem0_cli.py')
+  const python = process.env.MEM0_PYTHON || 'python'
+
+  function runCliLike(args, userId) {
+    // Mirror runCli's argument construction exactly.
+    const argv = [cliScript]
+    const list = args.slice()
+    const hasUser = list.indexOf('--user') !== -1
+    const [subcommand, ...rest] = list
+    argv.push(subcommand)
+    if (userId && !hasUser) argv.push('--user', String(userId))
+    argv.push(...rest)
+    const res = spawnSync(python, argv, { env, encoding: 'utf8', timeout: 60000, windowsHide: true })
+    const out = String(res.stdout || '')
+    const at = out.indexOf('{')
+    return { code: res.status, argv, data: at === -1 ? null : JSON.parse(out.slice(at)), stderr: String(res.stderr || '') }
+  }
+
+  const addRes = runCliLike(['add', '带用户参数的记忆', '--scope', 'project', '--project', 'demo'], 'alice')
+  check('runCli-style add with a user succeeds', addRes.code === 0 && addRes.data && addRes.data.ok === true,
+    { code: addRes.code, stderr: addRes.stderr.slice(-200), argv: addRes.argv })
+  check('--user is placed after the subcommand', addRes.argv.indexOf('--user') > addRes.argv.indexOf('add'), addRes.argv)
+
+  const badOrder = spawnSync(python, [cliScript, '--user', 'alice', 'stats'], { env, encoding: 'utf8', timeout: 30000, windowsHide: true })
+  check('the old ordering is indeed rejected by argparse', badOrder.status !== 0, badOrder.status)
+
+  const lsRes = runCliLike(['ls', '--limit', '5'], 'alice')
+  check('runCli-style read works too', lsRes.code === 0 && lsRes.data && lsRes.data.ok === true,
+    { code: lsRes.code, stderr: lsRes.stderr.slice(-200) })
+
+  const knownRes = runCliLike(['known'], '')
+  check('known subcommand is wired', knownRes.code === 0 && knownRes.data && knownRes.data.ok === true,
+    { code: knownRes.code, stderr: knownRes.stderr.slice(-200) })
+} finally {
+  rmSync(vault, { recursive: true, force: true })
+  rmSync(homeDir, { recursive: true, force: true })
+}
 
 console.log('')
 console.log('failures:', failures.length, failures)

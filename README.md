@@ -32,7 +32,7 @@
 | 需要 embedding 接口 | **不需要** | 需要 |
 | 写入 / 检索耗时 | 毫秒级 | 约 2–5 秒（走一次网络） |
 | 单进程写锁 | 无 | Qdrant 本地模式有，回填与 CLI 会抢锁 |
-| 额外依赖 | 无（`sqlite3` 随 Python 自带） | `mem0ai`、`qdrant-client`、`zstandard`、`openai` |
+| 额外依赖 | `zstandard`（读 DSH 会话日志用；记忆读写本身只需标准库） | 再加上 `mem0ai`、`qdrant-client`、`openai` |
 | 适用 | 偏好、决定、约定、路径这类短事实 | 需要模糊语义召回的长期知识 |
 
 `wiki` 后端的目录结构（`<安装目录>/data/wiki/`，也可用 `MEM0_WIKI_DIR` 指到别处）：
@@ -91,7 +91,13 @@ mem0.cmd health                       # 断链 / 孤立页面
 
 面板「设置 ⚙ → 存储后端」里也能一键切换。优先级：`MEM0_BACKEND` 环境变量 > `data/storage.json` > `server/mem0_config.json` 的 `storage.backend` > 默认 `wiki`。
 
-**自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，会后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。想重来用 `mem0.cmd migrate --force`。
+**依赖是怎么分的**：插件按后端安装依赖，清单拆成两份——`requirements-wiki.txt`（只有 `zstandard`）和 `requirements-mem0.txt`（`mem0ai` / `qdrant-client` / `openai`）。`requirements.txt` 保留为两者合集，供手动安装。
+
+> `zstandard` 也不能省：会话日志是 zstd 压缩的，缺了它记忆读写仍可用，但 sweeper、回填、`ingest` 和原文索引会全部失效。
+
+**运行时切到 mem0**：面板切换前会先检查 mem0 依赖。缺失时不会假装成功，而是启动后台安装并返回 409 与缺失的包名，装完再切一次即可；`GET /mem0/api/storage` 的 `deps` 字段能查到当前的安装状态。
+
+**自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，服务启动时会在后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。mem0 本身未安装时会跳过而不记录失败，等依赖就绪后再尝试。想重来用 `mem0.cmd migrate --force`。
 
 > `expire`（过期时间）只在 `mem0` 后端可用；`wiki` 后端没有 TTL 概念，会直接提示。
 
@@ -358,6 +364,8 @@ mem0.cmd backfill [--days 7] [--max-turns N]
 mem0.cmd gc [--grace 60] [--policy delete|delete-all|promote|keep] [--yes]
 mem0.cmd sessions | titles --ids a,b | panel | ingest --session ID
 mem0.cmd export data\backup.json | import data\backup.json
+
+> 导出会带上 `scope / project / session_id / about / source / turn / tags / created_at`。`wiki` 后端导入时全部还原；`mem0` 后端**无法还原 `created_at`**（写入时间由 mem0 自己决定），导入结果里的 `timestampsPreserved` 会明确反映这一点。
 mem0.cmd storage [--backend wiki|mem0] [--migrate]   # 查看 / 切换存储后端
 mem0.cmd migrate [--force]                           # 把 mem0 记忆导入 wiki
 mem0.cmd health                                      # wiki 断链 / 孤立页面
@@ -472,7 +480,8 @@ dsh-mem0-memory-hub/
 │   ├── selftest_recall.py        # 多路检索 / 遗忘曲线 / 对话索引自测
 │   ├── selftest_wiki_extras.py   # 缓存 / 链接预解析 / SCHEMA / queries 自测
 │   ├── selftest_audit.py         # 回填归属 / 失败游标 / scope=all / 隔离 / GC / 导入导出
-│   └── selftest_plugin.mjs       # 面板路由覆盖与请求安全边界（node）
+│   ├── selftest_home.py          # config.home 贯通子进程、历史会话与工作区可见性
+│   └── selftest_plugin.mjs       # 面板路由、请求安全边界、依赖判定、runCli 真实调用（node）
 ├── sitepatch/sitecustomize.py    # 让 pip 在受限沙箱中可写
 ├── skill/SKILL.md                # 给 agent 的记忆使用技能
 ├── AGENTS-workspace.md           # 工作区约定示例（可并入自己的 AGENTS.md）
