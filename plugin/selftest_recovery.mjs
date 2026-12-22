@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Request-level recovery test.
  *
  * Covers the retry branch that the unit tests of service.cjs do not reach:
@@ -20,6 +20,9 @@ const require = createRequire(import.meta.url)
 const recovery = require(join(HERE, 'request-recovery.cjs'))
 const service = require(join(HERE, 'service.cjs'))
 
+// Token reported by every fake service here.
+const HEALTH_TOKEN = 'selftest-recovery-token'
+
 const failures = []
 function check(name, cond, detail) {
   console.log((cond ? 'ok   ' : 'FAIL ') + name + (detail !== undefined ? '  ' + JSON.stringify(detail) : ''))
@@ -33,7 +36,8 @@ function startService(port, options) {
     const server = createServer((req, res) => {
       res.setHeader('content-type', 'application/json')
       if (req.url === '/health') {
-        res.end(JSON.stringify({ ok: true, pid: process.pid }))
+        // Identity is the instance token, not the pid.
+        res.end(JSON.stringify({ ok: true, pid: process.pid, token: opts.token || HEALTH_TOKEN }))
         return
       }
       if (req.url === '/tools/search') {

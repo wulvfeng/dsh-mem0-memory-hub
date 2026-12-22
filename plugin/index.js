@@ -157,6 +157,8 @@ export function apply(ctx, config = {}) {
   let cachedPortAt = 0
   let installingDeps = false
   let mem0Child = null
+  // Identity of the instance the current child represents (see startService).
+  let serviceToken = ''
   let serviceBackoffAt = 0
   const SERVICE_BACKOFF_MS = 5000
 
@@ -179,7 +181,11 @@ export function apply(ctx, config = {}) {
 
   function startService(options) {
     const force = Boolean(options && options.force)
-    if (mem0Child && !force) return mem0Child
+    // A running child is reused for the token of the instance it represents, so
+    // callers always receive `{ child, pid, token }` and never a bare handle.
+    if (mem0Child && !force) {
+      return { child: mem0Child, pid: mem0Child.pid || 0, token: serviceToken || '' }
+    }
     if (mem0Child && force) {
       // A restart was explicitly requested (the old port was proven dead) but
       // the child handle still looks alive. Handing it back would not spawn
@@ -199,10 +205,19 @@ export function apply(ctx, config = {}) {
     try {
       cachedPort = 0
       cachedPortAt = 0
+      // A fresh identity for this spawn. The pid cannot serve as one: on
+      // Windows `py.exe` and venv `python.exe` are launchers that exec a
+      // different interpreter, so the pid Node spawned is not the pid that
+      // answers /health. The token is handed to Python through the environment
+      // and travels with the process no matter how many launcher layers there
+      // are.
+      const instanceToken = randomUUID()
+      serviceToken = instanceToken
       const child = spawn(pythonPath, [serverPath], {
         cwd: root,
         env: childEnv({
           MEM0_HTTP_ONLY: '1',
+          MEM0_INSTANCE_TOKEN: instanceToken,
           MEM0_DIR: join(root, 'data', 'home'),
           ...(config.embedBaseUrl ? { MEM0_EMBED_BASE_URL: config.embedBaseUrl } : {}),
           ...(config.embedApiKey ? { MEM0_EMBED_API_KEY: config.embedApiKey } : {}),
@@ -218,6 +233,10 @@ export function apply(ctx, config = {}) {
       const died = function (reason) {
         if (mem0Child !== child) return
         mem0Child = null
+        // The instance identity dies with the process: a later restart mints a
+        // new token, and keeping this one would make the new service look like
+        // the old one.
+        serviceToken = ''
         // The advertised port is meaningless now; leaving the file behind
         // made every later request reuse a port with nothing behind it.
         invalidatePort()
@@ -234,7 +253,9 @@ export function apply(ctx, config = {}) {
       child.unref()
       mem0Child = child
       ctx.logger.info('dsh-mem0: started loopback memory service')
-      return child
+      // The token is what proves /health came from THIS spawn; `pid` is kept
+      // for logging only and must not be used for identity.
+      return { child: child, pid: child.pid || 0, token: instanceToken }
     } catch (error) {
       ctx.logger.warn('dsh-mem0: mem0 service spawn failed: ' + String(error))
       return null
@@ -619,9 +640,10 @@ export function apply(ctx, config = {}) {
     const next = await service.ensureService({
       state: portState,
       stalePort: stalePort || 0,
-      // The Python service answers /health with { ok: true, pid }, which is the
-      // only proof the port still belongs to it rather than to some other
-      // local process that reused the number.
+      // Identity comes from the per-spawn token that /health echoes, not from
+      // the pid: on Windows py.exe and venv shims exec a different interpreter,
+      // so the pid Node spawned never matches. The token is carried by start()'s
+      // return value, so nothing needs to be passed in here.
       verify: { timeoutMs: 2000 },
       start: function (info) {
         // force=true only when a stale port was proven dead: then the running

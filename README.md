@@ -492,7 +492,8 @@ dsh-mem0-memory-hub/
 │   ├── selftest_package.mjs      # 真实 npm pack：产物含全部依赖清单（node）
 │   ├── selftest_service.mjs      # 端口失效、身份校验与冷却（node）
 │   ├── selftest_recovery.mjs     # 请求失败后的重试：5xx/超时/冷启动（node）
-│   ├── selftest_restart.mjs      # 真实重启：同端口/不同端口、进程身份校验（node）
+│   ├── selftest_restart.mjs      # 真实重启：同端口/不同端口、实例 token 校验（node）
+│   ├── selftest_launcher.mjs     # 两进程启动器（py.exe/venv 场景）的真实端到端验证（node）
 │   └── selftest_client_payload.mjs # 新建记忆弹窗的 scope/payload 规则（node）
 ├── sitepatch/sitecustomize.py    # 让 pip 在受限沙箱中可写
 ├── skill/SKILL.md                # 给 agent 的记忆使用技能

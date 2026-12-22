@@ -102,15 +102,18 @@ function probePort(port, timeoutMs) {
  *
  * A bare TCP connect is not enough: if the old port number was reused by an
  * unrelated local process, the plugin would send memory reads and writes to
- * it. The Python service answers GET /health with JSON that identifies itself,
- * so require that shape - and return the pid, which is what distinguishes a
- * freshly started process from the one that just died on the same port number.
+ * it. The Python service answers GET /health with JSON that identifies itself.
+ * The identity is the per-spawn token, not the pid: py.exe and venv shims are
+ * launchers that exec a different interpreter, so the pid Node spawned is not
+ * the pid that answers /health.
  *
- * @returns the service pid, or 0 when the port is not our service.
+ * @returns `{ pid, token, legacy }` for our service, or null when it is not ours.
+ *          `legacy` marks a service that answers without a token (older
+ *          builds); the caller decides whether that is acceptable.
  */
 function probeHealth(port, timeoutMs) {
   return new Promise((resolve) => {
-    if (!port) return resolve(0)
+    if (!port) return resolve(null)
     const target = {
       host: '127.0.0.1',
       port: port,
@@ -125,23 +128,46 @@ function probeHealth(port, timeoutMs) {
       res.setEncoding('utf8')
       res.on('data', (chunk) => { if (body.length < 4096) body += chunk })
       res.on('end', () => {
-        try {
-          const doc = JSON.parse(body)
-          if (doc && doc.ok === true && typeof doc.pid === 'number') return resolve(doc.pid)
-          resolve(0)
-        } catch (error) {
-          resolve(0)
-        }
+        let doc = null
+        try { doc = JSON.parse(body) } catch (error) { return resolve(null) }
+        if (!doc || doc.ok !== true) return resolve(null)
+        const token = typeof doc.token === 'string' ? doc.token : ''
+        const pid = typeof doc.pid === 'number' ? doc.pid : 0
+        // An answer without a token comes from an older build; it is reported
+        // as legacy so callers never accept it silently in strict mode.
+        if (!token) return resolve(pid ? { pid: pid, token: '', legacy: true } : null)
+        resolve({ pid: pid, token: token, legacy: false })
       })
     })
-    req.on('timeout', () => { req.destroy(); resolve(0) })
-    req.on('error', () => resolve(0))
+    req.on('timeout', () => { req.destroy(); resolve(null) })
+    req.on('error', () => resolve(null))
   })
 }
 
-/** The pid a live service reports on a port, or 0 when it is not ours. */
+/** The pid a live service reports on a port, or 0 when it is not answering. */
 async function readServicePid(port, timeoutMs) {
-  return probeHealth(port, timeoutMs)
+  const identity = await probeHealth(port, timeoutMs)
+  return identity ? identity.pid : 0
+}
+
+/** The instance token a live service reports, or '' when it is not ours. */
+async function readServiceToken(port, timeoutMs) {
+  const identity = await probeHealth(port, timeoutMs)
+  return identity ? identity.token : ''
+}
+
+/**
+ * Does this /health answer belong to the instance we are waiting for?
+ *
+ * When a token is expected, only that exact token is accepted: a legacy
+ * service without one is refused rather than trusted, because "no token" also
+ * describes any unrelated local process that learned the health shape.
+ * When no token is expected (connect-only launches), any answer counts.
+ */
+function identityMatches(identity, expectedToken) {
+  if (!identity) return false
+  if (expectedToken) return identity.token === expectedToken
+  return !identity.legacy
 }
 
 /**
@@ -154,7 +180,7 @@ async function readServicePid(port, timeoutMs) {
 async function verifyPort(port, options) {
   const opts = options || {}
   const timeout = opts.timeoutMs || PROBE_TIMEOUT_MS
-  if (await probeHealth(port, timeout)) return true
+  if (identityMatches(await probeHealth(port, timeout), opts.expectToken)) return true
   if (opts.allowConnectOnly === false) return false
   if (opts.allowConnectOnly) return probePort(port, timeout)
   // Default: a listening service that does not answer /health is not ours.
@@ -182,11 +208,13 @@ async function ensureService(options) {
   const existing = state.read(!!stalePort)
   if (existing) {
     // A live service on the advertised port is healthy: reuse it untouched.
-    // With full identity checking that means a /health answer; in the weaker
-    // connect-only mode a listening socket has to do.
+    // In strict mode that means a /health answer carrying an instance token;
+    // a legacy answer without one is not trusted, and in connect-only mode a
+    // listening socket has to do.
+    const health = verify.allowConnectOnly ? null : await probeHealth(existing, verify.timeoutMs)
     const healthy = verify.allowConnectOnly
       ? await probePort(existing, verify.timeoutMs)
-      : await readServicePid(existing, verify.timeoutMs)
+      : Boolean(health && !health.legacy)
     if (healthy) return existing
     // Only now, with the port proven unusable, is it safe to drop it.
     state.invalidate()
@@ -196,8 +224,9 @@ async function ensureService(options) {
   let started = null
   try {
     // start() may be synchronous (the plugin's startService returns a child)
-    // or asynchronous (tests, and any future async launcher). Awaiting both is
-    // what makes the pid available for the identity check below.
+    // or asynchronous (tests, and any future async launcher). It should return
+    // `{ token }` for the instance it launched; the pid is recorded for
+    // diagnostics only and is never used as identity.
     started = await start({ stalePort: stalePort, force: Boolean(stalePort) })
   } catch (error) {
     started = null
@@ -207,11 +236,14 @@ async function ensureService(options) {
     return 0
   }
 
-  // Identify the new process. A restart very often binds the SAME port number
-  // the dead service used, so the port number says nothing about whether this
-  // is a new service; rejecting `port === existing` made every in-place restart
-  // time out and report "service unavailable".
-  const expectedPid = typeof started.pid === 'number' ? started.pid : 0
+  // Identity is the per-spawn token, not the port number and not the pid.
+  //
+  //   - The port says nothing: a restart usually rebinds the SAME number.
+  //   - The pid says nothing reliable either: on Windows `py.exe` and venv
+  //     `python.exe` are launchers that exec a different interpreter, so the
+  //     pid Node spawned differs from the pid that answers /health. Requiring
+  //     pid equality rejected every legitimate restart in those setups.
+  const expectedToken = typeof started.token === 'string' ? started.token : ''
 
   // Give the new process a moment to write its port file and answer.
   for (let attempt = 0; attempt < 40; attempt += 1) {
@@ -223,14 +255,8 @@ async function ensureService(options) {
       if (await probePort(port, verify.timeoutMs)) return port
       continue
     }
-    const pid = await readServicePid(port, verify.timeoutMs)
-    if (!pid) continue
-    // Same port number is fine - a restart usually rebinds it. What must be
-    // right is the PROCESS: when start() told us which pid it spawned, only
-    // that pid may be accepted as the new service. Anything else owns the port
-    // now, and is not ours.
-    if (expectedPid && pid !== expectedPid) continue
-    return port
+    const identity = await probeHealth(port, verify.timeoutMs)
+    if (identityMatches(identity, expectedToken)) return port
   }
   state.markFailed()
   return 0
@@ -241,6 +267,8 @@ module.exports = {
   probePort,
   probeHealth,
   readServicePid,
+  readServiceToken,
+  identityMatches,
   verifyPort,
   ensureService,
   DEFAULT_COOLDOWN_MS,

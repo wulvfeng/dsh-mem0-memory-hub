@@ -30,16 +30,16 @@ function check(name, cond, detail) {
 }
 
 /**
- * A real service. `pid` is reported on /health, so the caller can tell one
- * process from another. A "distinct" pid models a genuine restart even though
- * everything runs inside this test process.
+ * A real service. `token` is the instance identity echoed on /health; `pid` is
+ * only what the process reports and is deliberately allowed to differ from
+ * whatever the launcher reported (py.exe, venv shims).
  */
-function startRealService(port, pid) {
+function startRealService(port, token, reportedPid) {
   return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
       res.setHeader('content-type', 'application/json')
       if (req.url === '/health') {
-        res.end(JSON.stringify({ ok: true, pid: pid }))
+        res.end(JSON.stringify({ ok: true, pid: reportedPid, token: token }))
         return
       }
       res.statusCode = 404
@@ -78,21 +78,21 @@ try {
   // 1. Restart on the SAME port number
   // =====================================================================
   const samePort = await freePort()
-  // A stale port file pointing at a port with nothing behind it.
-  writeFileSync(portFile, String(samePort))
+  writeFileSync(portFile, String(samePort)) // stale: nothing is listening
   const state1 = service.createPortState({ portFile, cooldownMs: 5000 })
 
   let startCalls1 = 0
+  const token1 = 'tok-same-port'
   const verified1 = await service.ensureService({
     state: state1,
     verify: { timeoutMs: 2000 },
     start: async () => {
       startCalls1 += 1
       // The replacement binds the SAME port, as a real restart typically does.
-      const svc = await startRealService(samePort, 100001)
+      const svc = await startRealService(samePort, token1, 100001)
       live.push(svc.server)
       writeFileSync(portFile, String(svc.port))
-      return { pid: 100001 }
+      return { token: token1, pid: 100001 }
     },
   })
 
@@ -104,9 +104,8 @@ try {
     Number(readFileSync(portFile, 'utf8').trim()) === samePort, readFileSync(portFile, 'utf8').trim())
   check('the restarted service answers /health',
     (await service.verifyPort(samePort, { timeoutMs: 2000 })) === true)
-  check('the restarted service reports the new pid',
-    (await service.readServicePid(samePort, 2000)) === 100001,
-    await service.readServicePid(samePort, 2000))
+  check('the restarted service reports the expected token',
+    (await service.readServiceToken(samePort, 2000)) === token1)
 
   // =====================================================================
   // 2. Restart on a DIFFERENT port number
@@ -118,16 +117,17 @@ try {
 
   let startCalls2 = 0
   let newPort = 0
+  const token2 = 'tok-diff-port'
   const verified2 = await service.ensureService({
     state: state2,
     verify: { timeoutMs: 2000 },
     start: async () => {
       startCalls2 += 1
-      const svc = await startRealService(0, 100002) // OS picks a fresh port
+      const svc = await startRealService(0, token2, 100002) // OS picks a port
       live.push(svc.server)
       newPort = svc.port
       writeFileSync(diffFile, String(svc.port))
-      return { pid: 100002 }
+      return { token: token2 }
     },
   })
   check('different-port restart starts exactly one service', startCalls2 === 1, startCalls2)
@@ -141,7 +141,88 @@ try {
     (await service.verifyPort(newPort, { timeoutMs: 2000 })) === true)
 
   // =====================================================================
-  // 3. A restart that never comes up must still fail (cooldown contract)
+  // 3. Launcher case: the pid Node spawned differs from the serving pid
+  // =====================================================================
+  // This is the Windows `py.exe` / venv shim situation: the token travels with
+  // the process, the pid does not. An identity check based on pid equality
+  // rejected this legitimate restart.
+  const launcherPort = await freePort()
+  const launcherFile = join(work, 'launcher-port.txt')
+  writeFileSync(launcherFile, String(launcherPort))
+  const launcherState = service.createPortState({ portFile: launcherFile, cooldownMs: 5000 })
+  const launcherToken = 'tok-through-launcher'
+  const LAUNCHER_PID = 200001
+  const SERVING_PID = 200999
+  const viaLauncher = await service.ensureService({
+    state: launcherState,
+    verify: { timeoutMs: 2000 },
+    start: async () => {
+      const svc = await startRealService(launcherPort, launcherToken, SERVING_PID)
+      live.push(svc.server)
+      writeFileSync(launcherFile, String(svc.port))
+      // start() reports the pid it spawned (the launcher), while /health
+      // reports the pid of the interpreter that actually serves requests.
+      return { token: launcherToken, pid: LAUNCHER_PID }
+    },
+  })
+  check('a launcher restart is accepted despite a different pid', viaLauncher === launcherPort,
+    { wanted: launcherPort, got: viaLauncher })
+  check('the launcher case reports the serving pid, not the launcher pid',
+    (await service.readServicePid(launcherPort, 2000)) === SERVING_PID,
+    await service.readServicePid(launcherPort, 2000))
+
+  // =====================================================================
+  // 4. A service with a DIFFERENT token is still rejected
+  // =====================================================================
+  const wrongTokenPort = await freePort()
+  const wrongTokenFile = join(work, 'wrong-token-port.txt')
+  writeFileSync(wrongTokenFile, String(await freePort())) // stale, dead
+  const wrongTokenState = service.createPortState({ portFile: wrongTokenFile, cooldownMs: 5000 })
+  const foreign = await startRealService(wrongTokenPort, 'tok-somebody-else', 200002)
+  live.push(foreign.server)
+  const rejected = await service.ensureService({
+    state: wrongTokenState,
+    stalePort: Number(readFileSync(wrongTokenFile, 'utf8').trim()),
+    verify: { timeoutMs: 500 },
+    start: async () => {
+      // The port file ends up naming a different instance.
+      writeFileSync(wrongTokenFile, String(wrongTokenPort))
+      return { token: 'tok-ours' }
+    },
+  })
+  check('a different instance token is rejected', rejected === 0, rejected)
+
+  // =====================================================================
+  // 5. A legacy /health without a token is not silently trusted
+  // =====================================================================
+  const legacyPort = await freePort()
+  const legacyFile = join(work, 'legacy-port.txt')
+  writeFileSync(legacyFile, String(await freePort()))
+  const legacyState = service.createPortState({ portFile: legacyFile, cooldownMs: 5000 })
+  const legacySvc = await new Promise((resolve) => {
+    const server = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json')
+      // An older build: ok + pid, no token.
+      res.end(JSON.stringify({ ok: true, pid: 200003 }))
+    })
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }))
+  })
+  live.push(legacySvc.server)
+  const legacyResult = await service.ensureService({
+    state: legacyState,
+    stalePort: Number(readFileSync(legacyFile, 'utf8').trim()),
+    verify: { timeoutMs: 500 },
+    start: async () => {
+      writeFileSync(legacyFile, String(legacySvc.port))
+      return { token: 'tok-ours' }
+    },
+  })
+  check('a tokenless service is not accepted as ours', legacyResult === 0, legacyResult)
+  check('a tokenless service is reported as legacy, not as ours',
+    (await service.probeHealth(legacySvc.port, 1000))?.legacy === true)
+
+  // =====================================================================
+  // 6. A restart that never binds must still fail (cooldown contract)
   // =====================================================================
   const deadFile = join(work, 'dead-port.txt')
   writeFileSync(deadFile, String(await freePort()))
@@ -149,14 +230,16 @@ try {
   const neverStarted = await service.ensureService({
     state: state3,
     verify: { timeoutMs: 500 },
-    start: async () => ({ pid: 100003 }), // claims to start but binds nothing
+    start: async () => ({ token: 'tok-never' }), // claims a token, binds nothing
   })
   check('a service that never binds returns 0', neverStarted === 0, neverStarted)
+  check('a failed restart enters the cooldown', state3.coolingDown() === true)
 
   // =====================================================================
-  // 4. A healthy existing service is never restarted
+  // 7. A healthy existing service is never restarted
   // =====================================================================
-  const healthy = await startRealService(0, 100004)
+  const healthyToken = 'tok-already-running'
+  const healthy = await startRealService(0, healthyToken, 200004)
   live.push(healthy.server)
   const healthyFile = join(work, 'healthy-port.txt')
   writeFileSync(healthyFile, String(healthy.port))
@@ -165,37 +248,10 @@ try {
   const reused = await service.ensureService({
     state: state4,
     verify: { timeoutMs: 2000 },
-    start: async () => { startCalls4 += 1; return { pid: 999999 } },
+    start: async () => { startCalls4 += 1; return { token: 'tok-unused' } },
   })
   check('a healthy service is reused without starting', startCalls4 === 0, startCalls4)
   check('the healthy port is returned', reused === healthy.port, { wanted: healthy.port, got: reused })
-
-  // =====================================================================
-  // 5. A port owned by a foreign process is not accepted as the restart
-  // =====================================================================
-  // The stale file points at a dead port, so recovery proceeds. The "start"
-  // then claims a pid but the port file ends up naming a DIFFERENT process's
-  // service - the pid mismatch must stop ensureService from trusting it.
-  const foreignPort = await freePort()
-  const foreign = await startRealService(foreignPort, 100005)
-  live.push(foreign.server)
-  const foreignFile = join(work, 'foreign-port.txt')
-  writeFileSync(foreignFile, String(await freePort())) // dead port
-  const state5 = service.createPortState({ portFile: foreignFile, cooldownMs: 5000 })
-  let startCalls5 = 0
-  const wrongPid = await service.ensureService({
-    state: state5,
-    stalePort: Number(readFileSync(foreignFile, 'utf8').trim()),
-    verify: { timeoutMs: 500 },
-    start: async () => {
-      startCalls5 += 1
-      // Another process owns this port; our own pid is not what answers.
-      writeFileSync(foreignFile, String(foreignPort))
-      return { pid: 100006 }
-    },
-  })
-  check('a foreign pid is not accepted as the restarted service', wrongPid === 0, wrongPid)
-  check('the identity check ran', startCalls5 === 1, startCalls5)
 } finally {
   for (const server of live) await closeServer(server)
   rmSync(work, { recursive: true, force: true })

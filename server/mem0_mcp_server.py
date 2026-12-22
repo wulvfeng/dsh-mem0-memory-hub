@@ -1436,6 +1436,30 @@ def build_server():
 
 
 
+# Identity of THIS service instance, echoed by /health.
+#
+# A pid is not an identity: py.exe and venv shims are launchers that exec a
+# different interpreter, so the pid Node spawned is not the pid that serves
+# requests. The plugin generates a fresh token per spawn and passes it here; the
+# token travels with the process regardless of how many launcher layers sit
+# between Node and the real interpreter.
+INSTANCE_TOKEN = str(os.environ.get("MEM0_INSTANCE_TOKEN", "") or "").strip()
+
+
+def _instance_token() -> str:
+    """This instance's token, minted once if the launcher did not supply one."""
+    global INSTANCE_TOKEN
+    if not INSTANCE_TOKEN:
+        import secrets
+        INSTANCE_TOKEN = secrets.token_hex(16)
+    return INSTANCE_TOKEN
+
+
+def _health_payload() -> dict:
+    return {"ok": True, "pid": os.getpid(), "token": _instance_token(),
+            "backend": storage_backend()}
+
+
 def _start_http_api() -> int:
     """Serve panel/list snapshots over loopback so the plugin never spawns a CLI.
 
@@ -1471,8 +1495,7 @@ def _start_http_api() -> int:
             user = (params.get("user") or [DEFAULT_USER])[0]
             try:
                 if parsed.path == "/health":
-                    return self._send(200, {"ok": True, "pid": os.getpid(),
-                                            "backend": storage_backend()})
+                    return self._send(200, _health_payload())
                 if parsed.path == "/storage":
                     return self._send(200, {
                         "ok": True,

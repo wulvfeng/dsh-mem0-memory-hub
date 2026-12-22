@@ -23,6 +23,9 @@ import { fileURLToPath } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const require = createRequire(import.meta.url)
 
+// The token every fake service in this file reports on /health.
+const HEALTH_TOKEN = 'selftest-service-token'
+
 const failures = []
 function check(name, cond, detail) {
   console.log((cond ? 'ok   ' : 'FAIL ') + name + (detail !== undefined ? '  ' + JSON.stringify(detail) : ''))
@@ -95,7 +98,9 @@ try {
   const liveServer = createServer((req, res) => {
     res.setHeader('content-type', 'application/json')
     if (req.url === '/health') {
-      res.end(JSON.stringify({ ok: true, pid: process.pid }))
+      // Identity is the instance token; a health answer without one is a
+      // legacy service and is deliberately not trusted.
+      res.end(JSON.stringify({ ok: true, pid: process.pid, token: HEALTH_TOKEN }))
       return
     }
     res.statusCode = 404

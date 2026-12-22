@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Checks for the host plugin: route coverage and request safety.
  *
  * The plugin is a Cordis module, so it is loaded with a stub context that
@@ -192,6 +192,11 @@ check('childEnv receives the configured home', /buildChildEnv\(process\.env,\s*h
 
 // --- service restart -----------------------------------------------------
 check('a dead service clears its handle', /mem0Child = null/.test(host) && /child\.on\('exit'/.test(host))
+check('a fresh instance token is minted per spawn', /const instanceToken = randomUUID\(\)/.test(host))
+check('the token reaches Python through the environment', /MEM0_INSTANCE_TOKEN: instanceToken/.test(host))
+check('startService returns the token', /return \{ child: child, pid: child\.pid \|\| 0, token: instanceToken \}/.test(host))
+check('the token is cleared when the service dies', /serviceToken = ''/.test(host))
+check('request paths keep startService returning a token', /try \{ return startService/.test(host))
 check('restarts are backed off', /SERVICE_BACKOFF_MS/.test(host))
 
 // --- add carries the session --------------------------------------------
