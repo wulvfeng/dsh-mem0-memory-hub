@@ -1,0 +1,144 @@
+/**
+ * Loopback service lifecycle helpers for the host plugin.
+ *
+ * Extracted from index.js so the crash-recovery logic can be executed by a
+ * test. The bug this guards: a dead service left data/http-port.txt on disk,
+ * so ensureService() read the old port and returned it without ever starting a
+ * replacement.
+ *
+ * No DSH or Cordis imports: this must load in a plain Node process.
+ */
+'use strict'
+
+const { existsSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
+const net = require('node:net')
+
+const DEFAULT_COOLDOWN_MS = 5000
+const PORT_CACHE_TTL_MS = 10000
+const PROBE_TIMEOUT_MS = 1500
+
+/**
+ * Cached view of the port advertised by the Python service.
+ *
+ * `read()` trusts a fresh cache entry and otherwise re-reads the file; the
+ * file is the only cross-process channel, and it outlives the process that
+ * wrote it, which is why `invalidate()` removes it rather than just clearing
+ * memory.
+ */
+function createPortState(options) {
+  const portFile = options.portFile
+  const cooldownMs = options.cooldownMs || DEFAULT_COOLDOWN_MS
+  const cacheTtlMs = options.cacheTtlMs || PORT_CACHE_TTL_MS
+  let cachedPort = 0
+  let cachedAt = 0
+  let failedAt = 0
+
+  return {
+    portFile,
+    read(forceFresh) {
+      const now = Date.now()
+      if (!forceFresh && cachedPort > 0 && now - cachedAt < cacheTtlMs) return cachedPort
+      try {
+        const value = Number(readFileSync(portFile, 'utf8').trim())
+        if (Number.isFinite(value) && value > 0) {
+          cachedPort = value
+          cachedAt = now
+          return value
+        }
+        cachedPort = 0
+        cachedAt = 0
+        return 0
+      } catch (error) {
+        cachedPort = 0
+        cachedAt = 0
+        return 0
+      }
+    },
+    /** Forget the advertised port: memory and file, so a restart is forced. */
+    invalidate() {
+      cachedPort = 0
+      cachedAt = 0
+      try {
+        rmSync(portFile, { force: true })
+      } catch (error) { void error }
+    },
+    markFailed() {
+      failedAt = Date.now()
+    },
+    coolingDown() {
+      return failedAt > 0 && (Date.now() - failedAt) < cooldownMs
+    },
+    cooldownMs,
+  }
+}
+
+/** Resolve true when something accepts connections on this port. */
+function probePort(port, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!port) return resolve(false)
+    const socket = new net.Socket()
+    let settled = false
+    const done = (ok) => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      resolve(ok)
+    }
+    socket.setTimeout(timeoutMs || PROBE_TIMEOUT_MS)
+    socket.once('connect', () => done(true))
+    socket.once('timeout', () => done(false))
+    socket.once('error', () => done(false))
+    try {
+      socket.connect(port, '127.0.0.1')
+    } catch (error) {
+      done(false)
+    }
+  })
+}
+
+/**
+ * Return a usable port, starting the service when none is usable.
+ *
+ * A port that was just proven dead is dropped first, so the restart cannot
+ * pick the same stale value back up. Inside the cooldown no start is
+ * attempted (a service that fails on every boot must not spin), but the
+ * caller is told unmistakably by receiving 0.
+ */
+async function ensureService(options) {
+  const state = options.state
+  const start = options.start || function () {}
+  const stalePort = options.stalePort || 0
+  if (stalePort) state.invalidate()
+  const existing = state.read(!!stalePort)
+  if (existing) {
+    // The file can outlive the process, so verify before trusting it.
+    if (await probePort(existing)) return existing
+    state.invalidate()
+  }
+  if (state.coolingDown()) return 0
+  let started = null
+  try {
+    started = start()
+  } catch (error) {
+    started = null
+  }
+  if (!started) {
+    state.markFailed()
+    return 0
+  }
+  // Give the new process a moment to write its port file.
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const port = state.read(true)
+    if (port && await probePort(port)) return port
+  }
+  state.markFailed()
+  return 0
+}
+
+module.exports = {
+  createPortState,
+  probePort,
+  ensureService,
+  DEFAULT_COOLDOWN_MS,
+}

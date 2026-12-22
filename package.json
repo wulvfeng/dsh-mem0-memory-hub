@@ -24,6 +24,8 @@
     "server/*.json",
     "skill/",
     "requirements.txt",
+    "requirements-wiki.txt",
+    "requirements-mem0.txt",
     "README.md",
     "LICENSE"
   ],

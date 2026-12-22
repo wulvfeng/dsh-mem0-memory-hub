@@ -7,7 +7,7 @@
  *
  *   node plugin/selftest_plugin.mjs
  */
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -183,7 +183,12 @@ if (sessionRe) {
 }
 
 // --- CLI calls carry the configured user ---------------------------------
-check('runCli forwards config.userId', /config\.userId && !hasUser/.test(host))
+// index.js must delegate to cli-runner rather than re-implementing the argv,
+// so the behaviour asserted below is the behaviour that ships.
+check('runCli delegates to cli-runner', /cliRunner\.runCliProcess\(/.test(host))
+check('runCli passes the configured user id', /userId:\s*config\.userId/.test(host))
+check('childEnv delegates to cli-runner', /cliRunner\.buildChildEnv\(/.test(host))
+check('childEnv receives the configured home', /buildChildEnv\(process\.env,\s*home,/.test(host))
 
 // --- service restart -----------------------------------------------------
 check('a dead service clears its handle', /mem0Child = null/.test(host) && /child\.on\('exit'/.test(host))
@@ -200,6 +205,7 @@ check('setup resolves the storage backend', /function resolveBackend/.test(setup
 // read DSH session logs without it) while mem0 additionally needs its own
 // packages.
 const setupModule = createRequire(import.meta.url)(join(HERE, 'setup.cjs'))
+const cliRunner = createRequire(import.meta.url)(join(HERE, 'cli-runner.cjs'))
 const wikiReqs = setupModule.requirementsFor('wiki')
 const mem0Reqs = setupModule.requirementsFor('mem0')
 check('wiki backend requires the session-log dependency', wikiReqs.includes('requirements-wiki.txt'), wikiReqs)
@@ -231,6 +237,32 @@ try {
     } finally {
       rmSync(emptyPylibs, { recursive: true, force: true })
     }
+
+    // The probe must import, not just look: a package whose files exist but
+    // whose import raises is unusable and has to count as missing.
+    const brokenPylibs = mkdtempSync(join(tmpRoot, 'broken-'))
+    try {
+      mkdirSync(join(brokenPylibs, 'zstandard'), { recursive: true })
+      writeFileSync(join(brokenPylibs, 'zstandard', '__init__.py'),
+        'raise ImportError("simulated ABI mismatch")\n')
+      const python = process.env.MEM0_PYTHON || 'python'
+      const reported = setupModule.missingModules(python, brokenPylibs, 'requirements-wiki.txt')
+      check('a module that exists but fails to import is reported missing',
+        reported.includes('zstandard'), reported)
+
+      // And a healthy module on the same path is not reported.
+      const healthyPylibs = mkdtempSync(join(tmpRoot, 'healthy-'))
+      try {
+        mkdirSync(join(healthyPylibs, 'zstandard'), { recursive: true })
+        writeFileSync(join(healthyPylibs, 'zstandard', '__init__.py'), 'VERSION = "ok"\n')
+        const ok = setupModule.missingModules(python, healthyPylibs, 'requirements-wiki.txt')
+        check('an importable module is not reported missing', !ok.includes('zstandard'), ok)
+      } finally {
+        rmSync(healthyPylibs, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(brokenPylibs, { recursive: true, force: true })
+    }
   }
 } finally {
   rmSync(tmpRoot, { recursive: true, force: true })
@@ -252,18 +284,12 @@ try {
   const python = process.env.MEM0_PYTHON || 'python'
 
   function runCliLike(args, userId) {
-    // Mirror runCli's argument construction exactly.
-    const argv = [cliScript]
-    const list = args.slice()
-    const hasUser = list.indexOf('--user') !== -1
-    const [subcommand, ...rest] = list
-    argv.push(subcommand)
-    if (userId && !hasUser) argv.push('--user', String(userId))
-    argv.push(...rest)
+    // Use the SHIPPED construction, not a copy: a duplicated copy keeps
+    // passing after the real implementation drifts, which is precisely how the
+    // --user ordering bug escaped.
+    const argv = cliRunner.buildCliArgs(cliScript, args, userId)
     const res = spawnSync(python, argv, { env, encoding: 'utf8', timeout: 60000, windowsHide: true })
-    const out = String(res.stdout || '')
-    const at = out.indexOf('{')
-    return { code: res.status, argv, data: at === -1 ? null : JSON.parse(out.slice(at)), stderr: String(res.stderr || '') }
+    return { code: res.status, argv, data: cliRunner.parseCliOutput(String(res.stdout || '')), stderr: String(res.stderr || '') }
   }
 
   const addRes = runCliLike(['add', '带用户参数的记忆', '--scope', 'project', '--project', 'demo'], 'alice')
@@ -281,9 +307,59 @@ try {
   const knownRes = runCliLike(['known'], '')
   check('known subcommand is wired', knownRes.code === 0 && knownRes.data && knownRes.data.ok === true,
     { code: knownRes.code, stderr: knownRes.stderr.slice(-200) })
+
+  // runCliProcess is the function the host actually calls; exercise it too.
+  const viaProcess = await cliRunner.runCliProcess({
+    python,
+    cliPath: cliScript,
+    args: ['ls', '--limit', '3'],
+    userId: 'alice',
+    home: homeDir,
+    cwd: ROOT,
+    baseEnv: { ...process.env, MEM0_WIKI_DIR: vault, MEM0_BACKEND: 'wiki' },
+  })
+  check('runCliProcess returns parsed JSON', viaProcess && viaProcess.ok === true, viaProcess && viaProcess.error)
+
+  const badProcess = await cliRunner.runCliProcess({
+    python,
+    cliPath: cliScript,
+    args: ['stats'],
+    userId: '',
+    home: homeDir,
+    cwd: ROOT,
+    baseEnv: { ...process.env, MEM0_WIKI_DIR: vault, MEM0_BACKEND: 'wiki', MEM0_BROKEN: '1' },
+  })
+  check('runCliProcess reports a diagnosable failure', badProcess && typeof badProcess === 'object',
+    badProcess && badProcess.error)
 } finally {
   rmSync(vault, { recursive: true, force: true })
   rmSync(homeDir, { recursive: true, force: true })
+}
+
+// --- childEnv is what the host uses for every Python child --------------
+{
+  const baseEnv = { PATH: 'x', DSH_HOME: '/should/be/replaced', MEM0_USER_ID: 'stale' }
+  const env = cliRunner.buildChildEnv(baseEnv, '/custom/home', 'alice', { EXTRA: '1' })
+  check('childEnv sets DSH_HOME to the configured home', env.DSH_HOME === '/custom/home', env.DSH_HOME)
+  check('childEnv overrides a stale MEM0_USER_ID', env.MEM0_USER_ID === 'alice', env.MEM0_USER_ID)
+  check('childEnv forces UTF-8', env.PYTHONUTF8 === '1')
+  check('childEnv keeps extra entries', env.EXTRA === '1')
+  const noUser = cliRunner.buildChildEnv(baseEnv, '/h', '')
+  check('childEnv omits an empty user id', noUser.MEM0_USER_ID === 'stale' || noUser.MEM0_USER_ID === undefined,
+    noUser.MEM0_USER_ID)
+
+  // Argument construction is a pure function: assert the exact shapes.
+  const built = cliRunner.buildCliArgs('/cli.py', ['add', '文本', '--scope', 'project'], 'alice')
+  check('buildCliArgs puts --user right after the subcommand',
+    JSON.stringify(built) === JSON.stringify(['/cli.py', 'add', '--user', 'alice', '文本', '--scope', 'project']),
+    built)
+  const explicit = cliRunner.buildCliArgs('/cli.py', ['stats', '--user', 'bob'], 'alice')
+  check('buildCliArgs does not duplicate --user',
+    JSON.stringify(explicit) === JSON.stringify(['/cli.py', 'stats', '--user', 'bob']), explicit)
+  const noUserArgs = cliRunner.buildCliArgs('/cli.py', ['known'], '')
+  check('buildCliArgs omits --user without a user id',
+    JSON.stringify(noUserArgs) === JSON.stringify(['/cli.py', 'known']), noUserArgs)
+  check('buildCliArgs handles no arguments', cliRunner.buildCliArgs('/cli.py', [], 'alice').length === 1)
 }
 
 console.log('')

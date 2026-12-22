@@ -91,13 +91,15 @@ mem0.cmd health                       # 断链 / 孤立页面
 
 面板「设置 ⚙ → 存储后端」里也能一键切换。优先级：`MEM0_BACKEND` 环境变量 > `data/storage.json` > `server/mem0_config.json` 的 `storage.backend` > 默认 `wiki`。
 
-**依赖是怎么分的**：插件按后端安装依赖，清单拆成两份——`requirements-wiki.txt`（只有 `zstandard`）和 `requirements-mem0.txt`（`mem0ai` / `qdrant-client` / `openai`）。`requirements.txt` 保留为两者合集，供手动安装。
+**依赖是怎么分的**：插件按后端安装依赖，清单拆成两份——`requirements-wiki.txt`（只有 `zstandard`）和 `requirements-mem0.txt`（`mem0ai` / `qdrant-client` / `openai`）。两份都在仓库根和 `plugin/` 下各放一份：`plugin/*.txt` 在 npm 打包白名单里，安装后的插件就近读取；`requirements.txt` 保留为两者合集，供手动安装。
+
+依赖是否就绪由**真实 import** 判定（不是"文件在不在"），所以一个装了却导入报错的包会被正确识别为缺失。
 
 > `zstandard` 也不能省：会话日志是 zstd 压缩的，缺了它记忆读写仍可用，但 sweeper、回填、`ingest` 和原文索引会全部失效。
 
 **运行时切到 mem0**：面板切换前会先检查 mem0 依赖。缺失时不会假装成功，而是启动后台安装并返回 409 与缺失的包名，装完再切一次即可；`GET /mem0/api/storage` 的 `deps` 字段能查到当前的安装状态。
 
-**自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，服务启动时会在后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。mem0 本身未安装时会跳过而不记录失败，等依赖就绪后再尝试。想重来用 `mem0.cmd migrate --force`。
+**自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，服务启动时会在后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。mem0 依赖是后台安装的，可能与这次尝试赛跑，所以服务会**持续重试**（默认 60 秒一次，`MEM0_MIGRATION_RETRY_SEC=0` 可关闭），直到库里有了数据或迁移完成。想重来用 `mem0.cmd migrate --force`。
 
 > `expire`（过期时间）只在 `mem0` 后端可用；`wiki` 后端没有 TTL 概念，会直接提示。
 
@@ -481,7 +483,10 @@ dsh-mem0-memory-hub/
 │   ├── selftest_wiki_extras.py   # 缓存 / 链接预解析 / SCHEMA / queries 自测
 │   ├── selftest_audit.py         # 回填归属 / 失败游标 / scope=all / 隔离 / GC / 导入导出
 │   ├── selftest_home.py          # config.home 贯通子进程、历史会话与工作区可见性
-│   └── selftest_plugin.mjs       # 面板路由、请求安全边界、依赖判定、runCli 真实调用（node）
+│   ├── selftest_migrate_schema.py # 旧 index.db 升级后 turn/tags 回填
+│   ├── selftest_plugin.mjs       # 面板路由、请求安全边界、依赖判定、runCli 真实调用（node）
+│   ├── selftest_package.mjs      # 真实 npm pack：产物含全部依赖清单（node）
+│   └── selftest_service.mjs      # 端口失效与崩溃恢复（node）
 ├── sitepatch/sitecustomize.py    # 让 pip 在受限沙箱中可写
 ├── skill/SKILL.md                # 给 agent 的记忆使用技能
 ├── AGENTS-workspace.md           # 工作区约定示例（可并入自己的 AGENTS.md）

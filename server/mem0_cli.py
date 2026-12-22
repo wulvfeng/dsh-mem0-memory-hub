@@ -1319,6 +1319,21 @@ def cmd_gc(args) -> int:
             continue
         stale.setdefault(sid, []).append(item)
 
+    # A session can leave a transcript index behind with no memory rows left
+    # (the memories were already deleted, or distillation never produced one).
+    # Those sessions are still dead and must be collected, so the transcript
+    # sessions join the same grace-period bookkeeping.
+    transcript_only = set()
+    try:
+        if _wiki_backend():
+            for row in mem._wiki().list_turn_sessions():
+                sid = str(row)
+                if sid and sid not in live and sid not in stale:
+                    transcript_only.add(sid)
+                    stale.setdefault(sid, [])
+    except Exception:
+        transcript_only = set()
+
     ready = {}
     for sid, rows in stale.items():
         seen = first_missing.get(sid)

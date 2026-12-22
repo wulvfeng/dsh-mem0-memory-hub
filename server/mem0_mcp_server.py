@@ -528,6 +528,30 @@ def _cwd_from_projcache(session_id: str) -> str:
         return ""
 
 
+def _cwd_for_session(session_id: str) -> str:
+    """The workspace a session belongs to, from any available record.
+
+    Three sources, in order of freshness: DSH's per-session projection cache,
+    the live marker (only when it names this session), and finally the session
+    log header - which is the only one that still knows a historical session.
+    """
+    cwd = _cwd_from_projcache(session_id)
+    if cwd:
+        return cwd
+    live = _live_state()
+    if str(live.get("session") or "") == str(session_id or ""):
+        return str(live.get("cwd") or "")
+    try:
+        import mem0_cli
+        index = mem0_cli._session_index()
+        info = index.get(str(session_id))
+        if info:
+            return mem0_cli._header_cwd(info["path"])
+    except Exception:
+        pass
+    return ""
+
+
 def _project_name(cwd: str) -> str:
     return os.path.basename(cwd.rstrip("\\/")) if cwd else ""
 
@@ -687,7 +711,7 @@ def add(text, user_id: str = "", metadata: dict | None = None, session: str = ""
         if session and not project:
             # Tag with the project the named session actually belongs to, not
             # with whatever project is active right now.
-            own = _project_name(_cwd_from_projcache(sid))
+            own = _project_name(_cwd_for_session(sid))
             if own:
                 proj = own
         meta = dict(metadata or {})
@@ -730,8 +754,14 @@ def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
         wiki = _wiki()
         sid = current_session(session)
         proj = current_project(project)
-        if session and not project:
-            own = _project_name(_cwd_from_projcache(sid))
+        if sid:
+            # A session-scoped memory belongs to the project that session was
+            # opened in, whatever project a caller passed. The panel sends the
+            # project it happens to have selected, which in a multi-project
+            # install is often a different one - the memory would then be filed
+            # under that project and become invisible to auto/all queries made
+            # from the session it was written in.
+            own = _project_name(_cwd_for_session(sid))
             if own:
                 proj = own
         body = text
@@ -1083,16 +1113,16 @@ def ensure_wiki_migrated() -> dict:
     """Migrate only when the wiki vault is still empty and mem0 may hold data.
 
     A failure caused by mem0 simply not being installed is not recorded as a
-    final outcome: the user may install it (or switch from the panel) later,
-    and the migration must still be attempted then.
+    final outcome: the plugin can install it while this process keeps running,
+    and the caller retries until then.
     """
     wiki = _wiki()
     if wiki.stats().get("total", 0) > 0:
-        return {"ok": True, "skipped": True, "reason": "wiki not empty"}
+        return {"ok": True, "skipped": True, "retryable": False, "reason": "wiki not empty"}
     try:
         import mem0  # noqa: F401
     except Exception:
-        return {"ok": True, "skipped": True, "reason": "mem0 not installed"}
+        return {"ok": True, "skipped": True, "retryable": True, "reason": "mem0 not installed"}
     return migrate_mem0_to_wiki()
 
 
@@ -1699,7 +1729,32 @@ if __name__ == "__main__":
                     pass
             except Exception:
                 pass
+
+        def _migration_retry_loop():
+            """Retry the first-run migration after dependencies arrive.
+
+            The plugin installs mem0's packages in the background while this
+            process is already running, so the one attempt in _warmup can lose
+            the race. Nothing else would ever call it again until a restart.
+            ensure_wiki_migrated() is a no-op once the vault holds data or the
+            outcome is recorded, so polling here is cheap.
+            """
+            interval = float(os.environ.get("MEM0_MIGRATION_RETRY_SEC", "60"))
+            if interval <= 0 or storage_backend() != "wiki":
+                return
+            while True:
+                time.sleep(interval)
+                try:
+                    result = ensure_wiki_migrated()
+                except Exception:
+                    continue
+                # retryable is only set while mem0 is still missing: keep
+                # polling until the background install lands.
+                if not result.get("retryable"):
+                    return
+
         threading.Thread(target=_warmup, daemon=True, name="mem0-warmup").start()
+        threading.Thread(target=_migration_retry_loop, daemon=True, name="mem0-migrate-retry").start()
         while True:
             time.sleep(3600)
     srv = build_server()

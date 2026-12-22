@@ -320,6 +320,68 @@ def main() -> int:
     check("export carries tags", detail_row is not None and detail_row.get("tags") == ["alpha", "beta"],
           detail_row and detail_row.get("tags"))
 
+    # --------------------------------------------------- transcript-only gc
+    # A session whose memories are already gone, but whose transcript index
+    # remains, must still be collected - and only after its grace period.
+    orphan_sid = "sess-transcript-only"
+    wiki.record_turn(orphan_sid, "projA", 1, "只有原文没有记忆的会话", "ok", 1, 2, "sweep")
+    stale_gc = os.path.join(mem0_cli_state_dir(), "gc.json")
+    if os.path.exists(stale_gc):
+        os.remove(stale_gc)
+    with contextlib.redirect_stdout(io.StringIO()):
+        cli.cmd_gc(type("G", (), {"user": "", "yes": True, "grace": 60, "policy": "",
+                                  "force": False, "all_scopes": False})())
+    check("transcript-only session survives its grace period",
+          len(wiki.search_turns("只有原文没有记忆", session=orphan_sid)) == 1)
+    with contextlib.redirect_stdout(io.StringIO()):
+        cli.cmd_gc(type("G", (), {"user": "", "yes": True, "grace": 0, "policy": "",
+                                  "force": False, "all_scopes": False})())
+    check("transcript-only session is eventually collected",
+          len(wiki.search_turns("只有原文没有记忆", session=orphan_sid)) == 0)
+
+    # Under promote the conversation is knowledge to keep, so it stays.
+    promote_orphan = "sess-transcript-promote"
+    wiki.record_turn(promote_orphan, "projA", 1, "promote 下保留的只有原文会话", "ok", 1, 2, "sweep")
+    if os.path.exists(stale_gc):
+        os.remove(stale_gc)
+    for _ in range(2):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_gc(type("G", (), {"user": "", "yes": True, "grace": 0, "policy": "promote",
+                                      "force": False, "all_scopes": False})())
+    check("promote keeps a transcript-only session",
+          len(wiki.search_turns("promote 下保留的只有原文", session=promote_orphan)) == 1)
+
+    # --------------------------------------------------- session scope project
+    # Writing "only this session" from project B while another project is the
+    # default must still land under B, or the memory becomes invisible to the
+    # session that wrote it.
+    if log_a and log_b:
+        # Make the session -> workspace record explicit, as DSH does when a
+        # session is created. Without it the store falls back to the log header.
+        projcache = os.path.join(DSH_HOME, "storages", "session_projcache", "sessions")
+        os.makedirs(projcache, exist_ok=True)
+        for sid, cwd in (("sess-b", os.path.join(TMP, "projB")), ("sess-a", os.path.join(TMP, "projA"))):
+            with open(os.path.join(projcache, sid + ".json"), "w", encoding="utf-8") as fh:
+                json.dump({"record": {"identity": {"cwd": cwd}}}, fh)
+        bind("projA", "sess-b")  # active project deliberately disagrees
+        added = srv.add("只有会话 B 能看到的内容", session="sess-b", project="projA",
+                        scope="session", about="user")
+        doc = json.loads(added)
+        check("session add succeeds", doc.get("ok") is True, doc.get("error"))
+        rows = (doc.get("result") or {}).get("results") or []
+        stored_project = rows[0]["metadata"]["project"] if rows else None
+        check("session cwd is resolvable for the fixture session",
+              bool(srv._cwd_for_session("sess-b")), srv._cwd_for_session("sess-b"))
+        check("session memory follows the session's project", stored_project == "projB", stored_project)
+
+        bind("projB", "sess-b")
+        seen_b = [r["memory"] for r in srv._wiki().list_recent("auto", "projB", "sess-b", limit=50)]
+        check("project B auto query sees its session memory",
+              any("只有会话 B 能看到的内容" in m for m in seen_b), seen_b)
+        seen_a = [r["memory"] for r in srv._wiki().list_recent("auto", "projA", "sess-a", limit=50)]
+        check("project A cannot see it",
+              all("只有会话 B 能看到的内容" not in m for m in seen_a), seen_a)
+
     # --------------------------------------------------- user id consistency
     # ingest and backfill used to ignore --user, so a write landed under
     # DEFAULT_USER while reads used the configured id.

@@ -74,11 +74,33 @@ function findUv() {
   return ''
 }
 
+/**
+ * Locate a requirements manifest in a way that works both in a checkout and in
+ * an installed package.
+ *
+ * `plugin/*.txt` is part of the npm `files` whitelist, so the split manifests
+ * are shipped next to this file; the repository root also holds a copy for
+ * `pip install -r` use. The combined `requirements.txt` is the last resort so
+ * an older package layout still resolves to something installable.
+ */
 function resolveReq(root, name) {
-  // Prefer the split manifests shipped inside plugin/, falling back to the
-  // repository root for linked checkouts.
-  const local = join(__dirname, name)
-  return existsSync(local) ? local : join(root, name)
+  const candidates = [
+    join(__dirname, name),
+    join(root, name),
+    join(__dirname, 'requirements.txt'),
+    join(root, 'requirements.txt'),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  // Nothing on disk: return the most preferred path so the caller can report
+  // exactly what is missing instead of silently skipping.
+  return join(__dirname, name)
+}
+
+/** Every manifest path the given backend will look for, for packaging checks. */
+function requiredManifests(backend) {
+  return requirementsFor(backend).map((name) => name)
 }
 
 /**
@@ -114,15 +136,23 @@ function requirementsFor(backend) {
 function missingModules(python, pylibs, reqName) {
   const probes = PROBES[reqName] || []
   if (!probes.length || !python) return probes.slice()
-  // Run one probe process that imports everything and reports what is absent.
+  // Really import each module, not just locate it: a package whose files are
+  // present but whose import raises (missing native extension, ABI mismatch,
+  // broken dependency) is not usable, and find_spec would happily report it as
+  // installed. Anything that fails to import counts as missing.
   const script = [
-    'import sys, importlib.util',
+    'import sys, importlib',
     'sys.path.insert(0, ' + JSON.stringify(pylibs) + ')',
-    'missing = [m for m in ' + JSON.stringify(probes) + ' if importlib.util.find_spec(m) is None]',
+    'missing = []',
+    'for name in ' + JSON.stringify(probes) + ':',
+    '    try:',
+    '        importlib.import_module(name)',
+    '    except Exception:',
+    '        missing.append(name)',
     'print(",".join(missing))',
   ].join('\n')
   try {
-    const res = spawnSync(python, ['-c', script], { encoding: 'utf8', windowsHide: true, timeout: 60000 })
+    const res = spawnSync(python, ['-c', script], { encoding: 'utf8', windowsHide: true, timeout: 120000 })
     if (res.status !== 0) return probes.slice()
     const text = String(res.stdout || '').trim()
     return text ? text.split(',').filter(Boolean) : []
@@ -398,11 +428,13 @@ module.exports = {
   ensureDeps,
   ensureDepsAsync,
   resolveRoot,
+  resolveReq,
   findPython,
   findUv,
   resolveBackend,
   requirementsFor,
   missingForBackend,
+  missingModules,
   planInstall,
 }
 

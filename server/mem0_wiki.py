@@ -44,6 +44,7 @@ ABOUTS = ("user", "agent")
 # Frontmatter keys written in a fixed order so a diff stays readable.
 META_ORDER = ("id", "scope", "project", "session", "about", "turn", "created_at", "updated_at", "source", "tags")
 
+
 _WRITE_LOCK = threading.RLock()
 
 
@@ -258,13 +259,22 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
-    # Older vaults grew the index before these columns existed; adding them in
-    # place keeps an existing index usable instead of forcing a rebuild.
+    # Older vaults grew the index before these columns existed. Adding them in
+    # place keeps the index usable, but ALTER fills the new columns with '' and
+    # sync_index only re-reads files whose mtime changed - so an existing vault
+    # would keep losing turn/tags forever. The backfill below repairs that.
+    added = False
     for column in ("turn", "tags"):
         try:
             conn.execute("ALTER TABLE memories ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''")
+            added = True
         except sqlite3.OperationalError:
             pass
+    if added:
+        # The ALTER filled every existing row with ''. Re-read the Markdown so
+        # the columns come back from frontmatter; doing it here means a plain
+        # read (not just an explicit rebuild) repairs an upgraded vault.
+        backfill_frontmatter_columns(conn)
     # trigram keeps CJK substring search exact without any tokenizer model.
     try:
         conn.execute(
@@ -409,6 +419,37 @@ def relink_all(conn: sqlite3.Connection | None = None) -> int:
             conn.close()
 
 
+def backfill_frontmatter_columns(conn: sqlite3.Connection) -> int:
+    """Re-read every indexed file and refresh turn/tags from its frontmatter.
+
+    Called right after a column is added: the files themselves were never
+    modified, so the mtime-based sync would skip them and the new columns would
+    stay empty forever.
+    """
+    rows = conn.execute("SELECT id, path FROM memories").fetchall()
+    updated = 0
+    for row in rows:
+        path = str(row["path"] or "")
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                meta, _body = parse_markdown(fh.read())
+        except OSError:
+            continue
+        tags = meta.get("tags") or []
+        if not isinstance(tags, list):
+            tags = [str(tags)]
+        tag_text = ",".join(str(t) for t in tags if str(t).strip())
+        turn = str(meta.get("turn") or "")
+        conn.execute("UPDATE memories SET turn = ?, tags = ? WHERE id = ?",
+                     (turn, tag_text, str(row["id"])))
+        updated += 1
+    if updated:
+        conn.commit()
+    return updated
+
+
 def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: float) -> None:
     memory_id = str(meta.get("id") or "")
     if not memory_id:
@@ -532,6 +573,7 @@ def _sync_index_inner(force: bool = False) -> dict:
     with _WRITE_LOCK:
         conn = _connect()
         try:
+
             if not force and not _index_stale(conn):
                 return {"ok": True, "changed": 0, "unchanged": True}
             current = {}
@@ -574,6 +616,7 @@ def _sync_index_inner(force: bool = False) -> dict:
             conn.execute("DELETE FROM memories_fts WHERE rowid NOT IN (SELECT rowid FROM memories)")
             fixed = relink_all(conn)
             conn.commit()
+
             _invalidate_cache()
             result = {"ok": True, "changed": changed, "total": len(current),
                       "removed": len(removed), "relinked": fixed}
@@ -1487,6 +1530,16 @@ def transcript_stats() -> dict:
     finally:
         conn.close()
     return {"turns": total, "sessions": sessions, "newest": newest}
+
+
+def list_turn_sessions() -> list[str]:
+    """Sessions that still have rows in the transcript index."""
+    conn = _connect()
+    try:
+        return [str(row["session"]) for row in conn.execute(
+            "SELECT DISTINCT session FROM turns WHERE session != ''")]
+    finally:
+        conn.close()
 
 
 def drop_turns_for_sessions(sessions: list[str]) -> int:

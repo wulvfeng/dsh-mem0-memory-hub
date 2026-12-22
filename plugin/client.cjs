@@ -483,6 +483,9 @@ function AddDialog(props) {
   // a project-wide memory.
   const [session, setSession] = useState(props.currentSession || '')
   const [busy, setBusy] = useState(false)
+  // Errors must be visible inside the dialog: the previous version only set a
+  // parent state that nothing rendered, so a failure looked like a no-op.
+  const [error, setError] = useState('')
 
   useEffect(function () {
     if (!session && props.currentSession) setSession(props.currentSession)
@@ -490,12 +493,25 @@ function AddDialog(props) {
 
   const save = useCallback(function () {
     if (!text.trim()) return
-    setBusy(true)
-    const payload = { text: text.trim(), scope: scope, about: about, project: project }
+    setError('')
+    const payload = { text: text.trim(), scope: scope, about: about }
     if (scope === 'session') {
-      if (!session) { setBusy(false); props.onError('没有可用的当前会话，请先打开一个会话或改选「本项目」'); return }
+      // Deliberately no project: the store files a session memory under the
+      // project that session belongs to. Sending the dialog's default project
+      // would misfile it whenever more than one project is known.
+      if (!session) {
+        setError('没有可用的当前会话，请先打开一个会话，或改选「本项目」')
+        return
+      }
       payload.session = session
+    } else {
+      if (!project) {
+        setError('请选择项目，或改选「全局」')
+        return
+      }
+      payload.project = project
     }
+    setBusy(true)
     post('/add', payload).then(function (res) {
       setBusy(false)
       if (res && res.ok) {
@@ -503,7 +519,9 @@ function AddDialog(props) {
         props.onClose()
         return
       }
-      props.onError((res && res.error) || '保存失败')
+      const reason = (res && (res.error || (res.status ? 'HTTP ' + res.status : ''))) || '保存失败'
+      setError(String(reason))
+      if (props.onError) props.onError(String(reason))
     })
   }, [text, scope, about, project, session, props])
 
@@ -540,8 +558,22 @@ function AddDialog(props) {
               h('option', { value: 'agent' }, '关于助手')
             )
           ),
-          h('div', { style: S.hint }, '「关于助手」会原文入库，不经过提炼。')
+          h('div', { style: S.hint }, '「关于助手」会原文入库，不经过提炼。'),
+          scope === 'session'
+            ? h('div', { style: S.hint }, session
+                ? '这条记忆只属于当前会话，落盘时沿用该会话所在的项目。'
+                : '当前没有打开中的会话，无法写入会话级记忆。')
+            : null
         ),
+        error
+          ? h('div', {
+              style: {
+                fontSize: '12px', color: '#ef4444', lineHeight: 1.5,
+                background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.35)',
+                borderRadius: '8px', padding: '8px 10px', wordBreak: 'break-word',
+              },
+            }, error)
+          : null,
         h('div', { style: S.sectionRow },
           h('span', { style: S.spacer }),
           h('button', { style: S.btnPrimary, onClick: save }, busy ? '保存中…' : '保存')

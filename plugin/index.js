@@ -12,12 +12,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 import http from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, promises as fsPromises, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, promises as fsPromises, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
 import setup from './setup.cjs'
+import cliRunner from './cli-runner.cjs'
+import service from './service.cjs'
 
 export const name = 'dsh-mem0'
 export const inject = ['tools']
@@ -166,18 +168,14 @@ export function apply(ctx, config = {}) {
   /**
    * Environment for every Python child process.
    *
-   * DSH_HOME must be set explicitly: the Python side resolves sessions,
-   * persona files and settings from it, and without this a plugin configured
-   * through config.home would read one directory while this process writes
-   * another. MEM0_USER_ID keeps writes and reads on the same user id.
+   * Delegates to cli-runner so the exact same construction is exercised by the
+   * tests: DSH_HOME must be set explicitly, because the Python side resolves
+   * sessions, persona files and settings from it and a plugin configured
+   * through config.home would otherwise read one directory while this process
+   * writes another. MEM0_USER_ID keeps writes and reads on the same user id.
    */
   function childEnv(extra) {
-    return Object.assign({}, process.env, {
-      DSH_HOME: home,
-      PYTHONUTF8: '1',
-      PYTHONIOENCODING: 'utf-8',
-      ...(config.userId ? { MEM0_USER_ID: String(config.userId) } : {}),
-    }, extra || {})
+    return cliRunner.buildChildEnv(process.env, home, config.userId, extra)
   }
 
   function startService() {
@@ -209,8 +207,9 @@ export function apply(ctx, config = {}) {
       const died = function (reason) {
         if (mem0Child !== child) return
         mem0Child = null
-        cachedPort = 0
-        cachedPortAt = 0
+        // The advertised port is meaningless now; leaving the file behind
+        // made every later request reuse a port with nothing behind it.
+        invalidatePort()
         serviceBackoffAt = Date.now()
         ctx.logger.warn('dsh-mem0: memory service exited (' + reason + '); will restart on next use')
       }
@@ -296,20 +295,35 @@ export function apply(ctx, config = {}) {
 
   probeEmbeddingAtStartup()
 
+  const PORT_FILE = join(root, 'data', 'http-port.txt')
+
+  // Port bookkeeping lives in service.cjs so the crash-recovery rules are the
+  // ones the tests execute. cachedPort/cachedPortAt stay as mirrors for the
+  // rest of this file (retry paths reference the port a request just used).
+  const portState = service.createPortState({
+    portFile: PORT_FILE,
+    cooldownMs: SERVICE_BACKOFF_MS,
+  })
+
+  /**
+   * Forget the port a dead service advertised.
+   *
+   * The file is written by the Python process and outlives it, so trusting it
+   * made ensureService() hand back a port nothing was listening on - and a
+   * restart never happened. Removing it plus clearing the cache is what makes
+   * the next ensureService() actually start a process.
+   */
+  function invalidatePort() {
+    portState.invalidate()
+    cachedPort = 0
+    cachedPortAt = 0
+  }
+
   function memoryPort(forceFresh) {
-    const now = Date.now()
-    if (!forceFresh && cachedPort > 0 && now - cachedPortAt < 10000) return cachedPort
-    try {
-      const port = Number(readFileSync(join(root, 'data', 'http-port.txt'), 'utf8').trim())
-      if (Number.isFinite(port) && port > 0) {
-        cachedPort = port
-        cachedPortAt = now
-        return port
-      }
-      return 0
-    } catch (error) {
-      return 0
-    }
+    const port = portState.read(!!forceFresh)
+    cachedPort = port
+    cachedPortAt = port ? Date.now() : 0
+    return port
   }
 
   function memoryRequest(path, payload, retried) {
@@ -317,15 +331,10 @@ export function apply(ctx, config = {}) {
       if (installingDeps) {
         return resolve({ ok: false, error: 'mem0 Python dependencies are installing in the background; please retry shortly.' })
       }
-      const port = memoryPort(!!retried)
+      // Same recovery as the httpJson helpers: when a retry is in progress the
+      // port used by the failed attempt is dropped before asking for a new one.
+      const port = ensureService(retried ? cachedPort : 0)
       if (!port) {
-        // The service died or never started: try once to bring it back.
-        if (!retried) {
-          try { startService() } catch (error) { void error }
-          const retryPort = memoryPort(true)
-          if (!retryPort) return reject(new Error('mem0 service is not ready'))
-          return memoryRequest(path, payload, true).then(resolve, reject)
-        }
         return reject(new Error('mem0 service is not ready'))
       }
       const body = JSON.stringify(payload || {})
@@ -342,12 +351,11 @@ export function apply(ctx, config = {}) {
         })
       })
       req.on('timeout', function () { req.destroy(new Error('mem0 service timed out')) })
-      req.on('error', function (err) {
-        cachedPort = 0
-        if (!retried && err && err.code === 'ECONNREFUSED') {
-          // Nothing is listening any more: restart the service, then retry.
-          try { startService() } catch (error) { void error }
-          return memoryRequest(path, payload, true).then(resolve, reject)
+      req.on('error', async function (err) {
+        if (!retried) {
+          invalidatePort()
+          const next = await recoverService(port)
+          if (next && next !== port) return memoryRequest(path, payload, true).then(resolve, reject)
         }
         reject(err)
       })
@@ -469,59 +477,17 @@ export function apply(ctx, config = {}) {
   const python = pythonPath
   const cli = join(root, 'server', 'mem0_cli.py')
 
+  // Delegates to cli-runner so the shipped argument construction is the one
+  // the tests execute. See buildCliArgs for why --user follows the subcommand.
   function runCli(args, cwd) {
-    return new Promise((resolve) => {
-      // Every CLI call carries the same user id the panel reads with;
-      // otherwise a write lands under DEFAULT_USER while the list shows the
-      // configured user, and the new row never appears.
-      //
-      // The argument order matters: argparse declares --user on each
-      // SUBCOMMAND, so `mem0_cli.py --user alice stats` fails with
-      // "invalid choice: 'alice'" while `stats --user alice` works. The user
-      // option therefore goes after the subcommand, before the subcommand's
-      // own options so a trailing positional (e.g. `add "text"`) stays intact.
-      const argv = [cli]
-      const list = Array.isArray(args) ? args.slice() : []
-      const hasUser = list.indexOf('--user') !== -1
-      if (list.length === 0) {
-        argv.push(...list)
-      } else {
-        const [subcommand, ...rest] = list
-        argv.push(subcommand)
-        if (config.userId && !hasUser) argv.push('--user', String(config.userId))
-        argv.push(...rest)
-      }
-      try {
-        const child = spawn(python, argv, {
-          cwd: cwd || root,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: childEnv(),
-        })
-        let out = ''
-        let err = ''
-        const timer = setTimeout(function () {
-          try { child.kill() } catch (error) { void error }
-        }, 90000)
-        child.stdout.on('data', (chunk) => { out += chunk })
-        child.stderr.on('data', (chunk) => { err += chunk })
-        child.on('error', (error) => { clearTimeout(timer); resolve({ ok: false, error: String(error) }) })
-        child.on('close', (code) => {
-          clearTimeout(timer)
-          const at = out.indexOf('{')
-          if (at === -1) {
-            const tail = String(err || '').trim().split('\n').slice(-3).join(' ')
-            return resolve({ ok: false, error: 'no json from cli' + (code ? ' (exit ' + code + ')' : '') + (tail ? ': ' + tail : '') })
-          }
-          try {
-            resolve(JSON.parse(out.slice(at)))
-          } catch (error) {
-            resolve({ ok: false, error: 'bad json: ' + String(error) })
-          }
-        })
-      } catch (error) {
-        resolve({ ok: false, error: String(error) })
-      }
+    return cliRunner.runCliProcess({
+      python: python,
+      cliPath: cli,
+      args: args,
+      userId: config.userId,
+      home: home,
+      cwd: cwd || root,
+      baseEnv: process.env,
     })
   }
 
@@ -628,13 +594,45 @@ export function apply(ctx, config = {}) {
    * after a crash. This is the single place that (re)starts it, with a short
    * cooldown so a service that cannot start does not spin.
    */
-  function ensureService() {
+  /**
+   * Make sure a loopback service is listening, restarting it if it died.
+   *
+   * Every panel path goes through the httpJson* helpers, not just the memory
+   * tools, so restarting only inside memoryRequest left the whole panel dead
+   * after a crash. `stalePort` is the port a failed request had just used; it
+   * is dropped so the restart does not simply reuse it.
+   */
+  function ensureService(stalePort) {
     if (installingDeps) return 0
-    const port = memoryPort(false)
-    if (port) return port
+    if (stalePort) invalidatePort()
+    const port = memoryPort(!!stalePort)
+    if (port && !stalePort) return port
     if (serviceCoolingDown()) return 0
     try { startService() } catch (error) { void error }
     return memoryPort(true)
+  }
+
+  /**
+   * Recovery used by the request paths after a connection failure.
+   *
+   * Unlike the synchronous ensureService() this verifies the advertised port
+   * actually accepts connections (a port file outlives the process that wrote
+   * it), then restarts through service.ensureService so the cooldown and probe
+   * rules are the ones the test exercises.
+   */
+  async function recoverService(stalePort) {
+    if (installingDeps) return 0
+    const next = await service.ensureService({
+      state: portState,
+      stalePort: stalePort || 0,
+      start: function () {
+        try { return startService() } catch (error) { return null }
+      },
+    })
+    cachedPort = next
+    cachedPortAt = next ? Date.now() : 0
+    serviceBackoffAt = portState.coolingDown() ? Date.now() : 0
+    return next
   }
 
   /**
@@ -642,10 +640,15 @@ export function apply(ctx, config = {}) {
    *
    * `raw` resolves the parsed body even when it reports ok:false; the
    * ok-filtering variant is what most callers want.
+   *
+   * A connection failure means the service died between choosing the port and
+   * using it. That is retried exactly once, after invalidating the stale port
+   * and restarting - the same recovery memoryRequest uses - so a crash does
+   * not permanently break the panel.
    */
-  function httpGetJson(path, timeoutMs, raw) {
+  function httpGetJson(path, timeoutMs, raw, retried) {
     return new Promise(function (resolve) {
-      const port = ensureService()
+      const port = ensureService(retried ? cachedPort : 0)
       if (!port) return resolve(null)
       const req = http.get({ host: '127.0.0.1', port: port, path: path, agent: loopbackAgent, timeout: timeoutMs || 20000 }, function (res) {
         let body = ''
@@ -659,14 +662,21 @@ export function apply(ctx, config = {}) {
         })
       })
       req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { cachedPort = 0; cachedPortAt = 0; resolve(null) })
+      req.on('error', async function () {
+        if (!retried) {
+          invalidatePort()
+          const next = await recoverService(port)
+          if (next && next !== port) return httpGetJson(path, timeoutMs, raw, true).then(resolve, resolve)
+        }
+        resolve(null)
+      })
     })
   }
 
   /** Shared POST helper with the same service recovery semantics. */
-  function httpPostJson(path, data, timeoutMs, raw) {
+  function httpPostJson(path, data, timeoutMs, raw, retried) {
     return new Promise(function (resolve) {
-      const port = ensureService()
+      const port = ensureService(retried ? cachedPort : 0)
       if (!port) return resolve(null)
       const payload = Buffer.from(JSON.stringify(data || {}), 'utf8')
       const req = http.request({
@@ -692,7 +702,14 @@ export function apply(ctx, config = {}) {
         })
       })
       req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { cachedPort = 0; cachedPortAt = 0; resolve(null) })
+      req.on('error', async function () {
+        if (!retried) {
+          invalidatePort()
+          const next = await recoverService(port)
+          if (next && next !== port) return httpPostJson(path, data, timeoutMs, raw, true).then(resolve, resolve)
+        }
+        resolve(null)
+      })
       req.end(payload)
     })
   }
