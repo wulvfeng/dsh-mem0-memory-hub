@@ -17,6 +17,70 @@
 - **侧边栏面板**：总览全部记忆、管理专属助理、搜索高亮、行内编辑、批量提升层级、手动新建，适配深浅主题。
 - **并发安全**：记忆工具由插件直接注册为宿主工具，每次调用都带调用方的会话 / 项目上下文，多会话并发不会串项目。
 - **本地优先**：Qdrant 本地模式 + SQLite，无需 Docker；面板开窗直读磁盘快照（0ms），后台异步刷新（~80ms）。
+- **可切换存储后端**：默认 `wiki`（Markdown 文件 + SQLite FTS5 全文检索，**不需要 embedding 接口**）；需要语义检索时一行切回 `mem0`（Qdrant 向量库）。切换无需重启。
+
+---
+
+## 存储后端：wiki（默认）与 mem0
+
+记忆存在哪儿是一个开关，两种后端提供同一套 `memory_*` 工具、同一套面板和 CLI。
+
+| | `wiki`（默认） | `mem0` |
+|---|---|---|
+| 存储形态 | 每条记忆一个 Markdown 文件，可读可编辑可进 git | Qdrant 向量库 |
+| 检索方式 | SQLite FTS5 `trigram` 全文检索（中文按子串匹配，CJK 一等公民） | embedding + 余弦相似度 |
+| 需要 embedding 接口 | **不需要** | 需要 |
+| 写入 / 检索耗时 | 毫秒级 | 约 2–5 秒（走一次网络） |
+| 单进程写锁 | 无 | Qdrant 本地模式有，回填与 CLI 会抢锁 |
+| 额外依赖 | 无（`sqlite3` 随 Python 自带） | `mem0ai`、`qdrant-client`、`zstandard`、`openai` |
+| 适用 | 偏好、决定、约定、路径这类短事实 | 需要模糊语义召回的长期知识 |
+
+`wiki` 后端的目录结构（`<安装目录>/data/wiki/`，也可用 `MEM0_WIKI_DIR` 指到别处）：
+
+```
+data/wiki/
+├── global/<memory-id>.md                    # 全局记忆
+├── project/<项目>/<memory-id>.md            # 项目级记忆
+├── session/<项目>/<会话>/<memory-id>.md      # 会话级记忆
+└── index.db                                 # FTS5 + 双链索引（可删，下次查询自动重建）
+```
+
+三层 `scope` 就是三层目录，读取时按路径前缀 + 会话相等过滤，**跨项目隔离由存储层本身保证**。文件头的 frontmatter 才是数据源，`index.db` 只是缓存，删掉不影响任何记忆。
+
+一条记忆长这样：
+
+```markdown
+---
+id: 195948a63558412ba283
+scope: project
+project: dsh-mem0-memory-hub
+session: ""
+about: user
+created_at: "2026-12-22 21:32:04"
+updated_at: "2026-12-22 21:32:04"
+source: manual
+tags: []
+---
+用户偏好使用 pnpm，不要 npm
+```
+
+在正文里写 `[[另一条记忆]]` 就能建立双链，`memory_graph` 工具、面板「页面」按钮和 `mem0.cmd health` 会用到它。
+
+### 切换后端
+
+```powershell
+mem0.cmd storage                      # 看当前后端、记忆库位置、迁移状态
+mem0.cmd storage --backend mem0       # 切回向量库
+mem0.cmd storage --backend wiki --migrate   # 切到 wiki 并把 mem0 里的记忆导入
+mem0.cmd migrate [--force]            # 只做迁移
+mem0.cmd health                       # 断链 / 孤立页面
+```
+
+面板「设置 ⚙ → 存储后端」里也能一键切换。优先级：`MEM0_BACKEND` 环境变量 > `data/storage.json` > `server/mem0_config.json` 的 `storage.backend` > 默认 `wiki`。
+
+**自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，会后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。想重来用 `mem0.cmd migrate --force`。
+
+> `expire`（过期时间）只在 `mem0` 后端可用；`wiki` 后端没有 TTL 概念，会直接提示。
 
 ---
 
@@ -30,8 +94,9 @@
 | mem0 | `mem0ai 2.2.1` |
 | Embedder | 任意 OpenAI 兼容的 embedding 端点（示例用 `bge-m3`，1024 维，多语言） |
 | LLM | 任意 OpenAI 兼容的 chat 端点（用于记忆事实提炼） |
-| 向量库 | Qdrant 本地模式（`data/qdrant`，无需 Docker） |
+| 向量库 | Qdrant 本地模式（`data/qdrant`，无需 Docker）；仅 `mem0` 后端使用 |
 | 历史库 | SQLite（`data/history.db`） |
+| wiki 索引 | SQLite FTS5 trigram（Python 自带，`data/wiki/index.db` 可删可重建） |
 
 ---
 
@@ -40,9 +105,9 @@
 ```
 ┌──────────────────────────── DeepSeek Harness ────────────────────────────┐
 │                                                                          │
-│  ┌──────────────────────┐        ┌────────────────────────────────────┐  │
+│  ├──────────────────────┐        ┌────────────────────────────────────┐  │
 │  │  Agent / 模型         │  tool  │  plugin/index.js（宿主插件）        │  │
-│  │  memory_* 四个工具 ◄──┼────────┤  · 注册工具，带 session/cwd 上下文  │  │
+│  │  memory_* 工具 ◄─────┼────────┤  · 注册工具，带 session/cwd 上下文  │  │
 │  │                      │        │  · 会话创建/每步注入分层人设        │  │
 │  └──────────────────────┘        │  · 挂 /mem0/api/* 管理接口          │  │
 │                                  │  · 写 live/<session>.json 供后端识别│  │
@@ -55,8 +120,11 @@
                        ┌─────────────────────────────────────────────────────┐
                        │  Python 回环服务  server/mem0_mcp_server.py          │
                        │  · HTTP 读写 /tools/*  · sweeper 线程  · 面板数据    │
-                       │                    ▼                                 │
-                       │  mem0 + Qdrant（本地） + SQLite history              │
+                       │  · storage_backend() 分发：wiki ↓ / mem0 ↓           │
+                       │        ┌──────────────────┴──────────────────┐       │
+                       │        ▼                                     ▼       │
+                       │  mem0_wiki.py（默认）              mem0 + Qdrant       │
+                       │  Markdown 文件 + FTS5 trigram      + embedding 接口    │
                        └─────────────────────────────────────────────────────┘
 ```
 
@@ -211,6 +279,8 @@ powershell -ExecutionPolicy Bypass -File .\install-to-dsh.ps1 -ProfilePath "$env
 | `memory_list(scope?, about?, limit?)` | 按时间列出记忆 |
 | `memory_add(text, scope?, about?)` | 新增一条记忆 |
 | `memory_delete(memory_id)` | 按 id 删除一条记忆 |
+| `memory_graph(memory_id)` | 看一条记忆的出链与反向链接（wiki 后端） |
+| `memory_health()` | 报告断链与孤立页面（wiki 后端） |
 
 会话上下文（session / project）由宿主自动注入，**无需手动传 session 参数**。
 
@@ -248,6 +318,9 @@ mem0.cmd backfill [--days 7] [--max-turns N]
 mem0.cmd gc [--grace 60] [--policy delete|delete-all|promote|keep] [--yes]
 mem0.cmd sessions | titles --ids a,b | panel | ingest --session ID
 mem0.cmd export data\backup.json | import data\backup.json
+mem0.cmd storage [--backend wiki|mem0] [--migrate]   # 查看 / 切换存储后端
+mem0.cmd migrate [--force]                           # 把 mem0 记忆导入 wiki
+mem0.cmd health                                      # wiki 断链 / 孤立页面
 ```
 
 ### HTTP API
@@ -255,6 +328,7 @@ mem0.cmd export data\backup.json | import data\backup.json
 回环服务（`127.0.0.1`，端口写在 `data/http-port.txt`，默认 8799）：
 
 - 内置只读：`GET /health`、`GET /panel`、`GET /list?...`
+- 后端与 wiki：`GET /storage`、`GET /wiki/page?id=`、`GET /wiki/graph?id=`、`GET /wiki/health`；`POST /storage`、`POST /migrate`、`POST /wiki/update`、`POST /wiki/sync`
 - 管理接口挂在 DSH web 服务的 `/mem0/api/*`：`panel` / `list` / `sessions` / `current` / `backfill/status`，以及 `POST add` / `delete` / `set` / `batch` / `persona` / `session-config` / `settings` / `gc` / `ingest` / `backfill`。
 
 ---
@@ -328,11 +402,13 @@ dsh-mem0-memory-hub/
 │   └── node_modules/             # 运行时依赖（已扁平化，随包分发）
 ├── server/
 │   ├── mem0_mcp_server.py        # 回环 HTTP + 记忆实现 + sweeper
+│   ├── mem0_wiki.py              # wiki 后端：Markdown 存储 + FTS5 检索 + 双链
 │   ├── mem0_autosave.py          # 会话日志解码 / 轮次提炼 / gc
 │   ├── mem0_cli.py               # CLI + 面板数据装配
 │   ├── dsh_llm.py                # 读取 DSH 的 LLM 配置（零依赖 YAML 子集解析）
 │   ├── mem0_config.json          # use_dsh 开关 + 向量库配置（不含密钥）
-│   └── selftest_isolation.py     # 隔离自测脚本
+│   ├── selftest_isolation.py     # 隔离自测（带数据，两种后端都能跑）
+│   └── selftest_wiki.py          # wiki 后端端到端自测
 ├── sitepatch/sitecustomize.py    # 让 pip 在受限沙箱中可写
 ├── skill/SKILL.md                # 给 agent 的记忆使用技能
 ├── AGENTS-workspace.md           # 工作区约定示例（可并入自己的 AGENTS.md）

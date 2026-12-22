@@ -33,6 +33,70 @@ os.environ.setdefault("MEM0_TELEMETRY", "False")
 
 CONFIG_PATH = os.path.join(HERE, "mem0_config.json")
 
+# ---------------------------------------------------------------------------
+# Storage backend switch.
+#
+# "wiki" (default) keeps every memory as one Markdown file under data/wiki and
+# retrieves with SQLite FTS5 trigram: no embedder, no vector store, no lock.
+# "mem0" keeps the original Qdrant + embedding pipeline for anyone who wants
+# semantic recall. The choice is a config field (or MEM0_BACKEND) so switching
+# back is one line, and both backends answer through the same functions below.
+# ---------------------------------------------------------------------------
+
+_SETTINGS_PATH = os.path.join(ROOT, "data", "storage.json")
+
+
+def _storage_settings() -> dict:
+    try:
+        with open(_SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def storage_backend() -> str:
+    """Resolve the active backend: env > saved setting > config file > wiki."""
+    env = str(os.environ.get("MEM0_BACKEND", "")).strip().lower()
+    if env in ("wiki", "mem0"):
+        return env
+    saved = str(_storage_settings().get("backend") or "").strip().lower()
+    if saved in ("wiki", "mem0"):
+        return saved
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        value = str((cfg.get("storage") or {}).get("backend") or "").strip().lower()
+        if value in ("wiki", "mem0"):
+            return value
+    except (OSError, ValueError):
+        pass
+    return "wiki"
+
+
+def save_storage_backend(backend: str) -> dict:
+    """Persist the backend choice for the next call (no restart needed)."""
+    backend = str(backend or "").strip().lower()
+    if backend not in ("wiki", "mem0"):
+        return {"ok": False, "error": "backend must be wiki or mem0"}
+    try:
+        os.makedirs(os.path.dirname(_SETTINGS_PATH), exist_ok=True)
+        current = _storage_settings()
+        current["backend"] = backend
+        tmp = _SETTINGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(current, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, _SETTINGS_PATH)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "backend": backend}
+
+
+def _wiki():
+    """Lazy import: the mem0 backend must still work if this module is absent."""
+    import mem0_wiki
+    return mem0_wiki
+
 
 def _resolve_user_id() -> str:
     """Stable per-machine user id, resolved from environment / DSH home (no hard-coded name)."""
@@ -596,6 +660,8 @@ def _restore_protected(mem, user_id: str, before: dict) -> int:
 
 
 def add(text, user_id: str = "", metadata: dict | None = None, session: str = "", project: str = "", scope: str = "", about: str = "", auto: bool = False) -> str:
+    if storage_backend() == "wiki":
+        return _wiki_add(text, metadata, session, project, scope, about, auto)
     try:
         sid = current_session(session)
         proj = current_project(project)
@@ -637,6 +703,80 @@ def add(text, user_id: str = "", metadata: dict | None = None, session: str = ""
         return _json({"ok": True, "session_id": sid or None, "project": proj or None, "scope": scope, "result": res})
     except Exception as exc:
         return _error(exc)
+
+
+def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
+    """Store a memory as a Markdown page. Same contract as add()."""
+    try:
+        wiki = _wiki()
+        sid = current_session(session)
+        proj = current_project(project)
+        if session and not project:
+            own = _project_name(_cwd_from_projcache(sid))
+            if own:
+                proj = own
+        body = text
+        # mem0 accepts a message list; the wiki stores the distilled sentence,
+        # so flatten a conversation into readable 'user / assistant' lines.
+        if isinstance(text, list):
+            lines = []
+            for message in text:
+                if not isinstance(message, dict):
+                    lines.append(str(message))
+                    continue
+                role = str(message.get("role") or "")
+                content = message.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        str(part.get("text") or "")
+                        for part in content
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    )
+                label = {"user": "用户", "assistant": "助手", "system": "系统"}.get(role, role or "消息")
+                lines.append("**" + label + "**：" + str(content or "").strip())
+            body = "\n\n".join(lines)
+        meta = dict(metadata or {})
+        extra = {"source": str(meta.get("source") or "")}
+        if meta.get("turn") is not None:
+            extra["turn"] = str(meta.get("turn"))
+        if not auto:
+            existing = wiki.find_by_text(body, sid, proj)
+            if existing is not None:
+                return _json({"ok": True, "deduplicated": True, "session_id": sid or None,
+                              "project": proj or None, "scope": existing["meta"].get("scope"),
+                              "result": {"results": [_wiki_item(existing)]}})
+        stored = wiki.write_memory(
+            body,
+            scope=scope or ("project" if proj else "session"),
+            project=proj,
+            session=sid,
+            about=about,
+            source=str(meta.get("source") or ""),
+            extra=extra,
+        )
+        return _json({"ok": True, "session_id": sid or None, "project": proj or None,
+                      "scope": stored["meta"].get("scope"),
+                      "result": {"results": [_wiki_item(stored)]}})
+    except Exception as exc:
+        return _error(exc)
+
+
+def _wiki_item(stored: dict) -> dict:
+    meta = stored.get("meta") or {}
+    return {
+        "id": stored.get("id"),
+        "memory": stored.get("body"),
+        "created_at": meta.get("created_at"),
+        "updated_at": meta.get("updated_at"),
+        "path": stored.get("path"),
+        "metadata": {
+            "scope": meta.get("scope"),
+            "project": meta.get("project") or "",
+            "session_id": meta.get("session") or "",
+            "about": meta.get("about") or "user",
+            "source": meta.get("source") or "",
+        },
+    }
 
 
 EMBED_CONFIG_PATH = os.path.join(ROOT, "data", "embed-config.json")
@@ -762,6 +902,17 @@ def _combined_filter(filters_list: list[dict], user_id: str, about: str) -> dict
 
 
 def search(query: str, user_id: str = "", limit: int = 5, scope: str = "auto", session: str = "", project: str = "", about: str = "") -> str:
+    if storage_backend() == "wiki":
+        try:
+            wiki = _wiki()
+            sid = current_session(session)
+            proj = current_project(project)
+            foreign = bool(project) and project != current_project()
+            rows = wiki.search(query, scope, proj, sid, limit=limit, about=about, foreign_project=foreign)
+            return _json({"ok": True, "scope": scope, "backend": "wiki",
+                          "result": {"results": rows}})
+        except Exception as exc:
+            return _error(exc)
     try:
         filters_list = _scopes_for(scope, project, session)
         if not filters_list:
@@ -776,6 +927,17 @@ def search(query: str, user_id: str = "", limit: int = 5, scope: str = "auto", s
 
 
 def list_all(user_id: str = "", limit: int = 50, scope: str = "auto", session: str = "", project: str = "", about: str = "") -> str:
+    if storage_backend() == "wiki":
+        try:
+            wiki = _wiki()
+            sid = current_session(session)
+            proj = current_project(project)
+            foreign = bool(project) and project != current_project()
+            rows = wiki.list_recent(scope, proj, sid, limit=limit, about=about, foreign_project=foreign)
+            return _json({"ok": True, "scope": scope, "backend": "wiki",
+                          "result": {"results": rows}})
+        except Exception as exc:
+            return _error(exc)
     try:
         filters_list = _scopes_for(scope, project, session)
         if not filters_list:
@@ -791,12 +953,136 @@ def list_all(user_id: str = "", limit: int = 50, scope: str = "auto", session: s
         return _error(exc)
 
 def delete(memory_id: str) -> str:
+    if storage_backend() == "wiki":
+        try:
+            removed = _wiki().delete_memory(str(memory_id))
+            if not removed:
+                return _json({"ok": False, "error": "memory not found"})
+            return _json({"ok": True, "deleted": memory_id})
+        except Exception as exc:
+            return _error(exc)
     try:
         with memory_session() as mem:
             mem.delete(memory_id)
         return _json({"ok": True, "deleted": memory_id})
     except Exception as exc:
         return _error(exc)
+
+
+# ---------------------------------------------------------------------------
+# One-way mem0 -> wiki migration.
+#
+# Runs automatically the first time the wiki backend answers with an empty
+# vault, so a user who upgrades never has to think about it; the outcome is
+# recorded in data/storage.json so a failed or partial run is not retried in a
+# loop, and an explicit `mem0.cmd migrate --force` can always redo it.
+# ---------------------------------------------------------------------------
+
+_MIGRATION_LOCK = threading.Lock()
+
+
+def _mark_migration(state: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(_SETTINGS_PATH), exist_ok=True)
+        current = _storage_settings()
+        current["migration"] = state
+        tmp = _SETTINGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(current, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, _SETTINGS_PATH)
+    except OSError:
+        pass
+
+
+def migrate_mem0_to_wiki(force: bool = False) -> dict:
+    """Copy every mem0 memory into the Markdown vault, once."""
+    with _MIGRATION_LOCK:
+        wiki = _wiki()
+        previous = _storage_settings().get("migration") or {}
+        if not force and previous.get("state") in ("done", "skipped", "running"):
+            return {"ok": True, "skipped": True, "reason": previous.get("state"),
+                    "migrated": previous.get("migrated", 0)}
+        _mark_migration({"state": "running", "at": int(time.time())})
+        items = []
+        error = ""
+        try:
+            # Read mem0 directly: storage_backend() now says "wiki", so the
+            # public readers would recurse into the migration itself.
+            with memory_session(attempts=3) as mem:
+                res = mem.get_all(filters={"user_id": DEFAULT_USER}, top_k=5000)
+            items = list((res or {}).get("results") or [])
+        except Exception as exc:
+            error = type(exc).__name__ + ": " + str(exc)[:200]
+        if not items:
+            state = {"state": "skipped" if not error else "failed", "at": int(time.time()),
+                     "migrated": 0, "error": error}
+            _mark_migration(state)
+            return {"ok": not error, **state}
+        migrated = 0
+        skipped = 0
+        for item in items:
+            body = str(item.get("memory") or (item.get("data") if isinstance(item.get("data"), str) else "") or "").strip()
+            if not body:
+                skipped += 1
+                continue
+            meta = item.get("metadata") or {}
+            scope = str(meta.get("scope") or "project")
+            project = str(meta.get("project") or "")
+            session = str(meta.get("session_id") or "")
+            about = str(meta.get("about") or "user")
+            if wiki.find_by_text(body, session, project) is not None:
+                skipped += 1
+                continue
+            try:
+                wiki.write_memory(
+                    body,
+                    scope=scope,
+                    project=project,
+                    session=session,
+                    about=about,
+                    source=str(meta.get("source") or "migrated"),
+                    extra={"created_at": str(item.get("created_at") or "")},
+                )
+                migrated += 1
+            except Exception:
+                skipped += 1
+        state = {"state": "done", "at": int(time.time()), "migrated": migrated,
+                 "skipped": skipped, "total": len(items)}
+        _mark_migration(state)
+        return {"ok": True, **state}
+
+
+def ensure_wiki_migrated() -> dict:
+    """Migrate only when the wiki vault is still empty and mem0 may hold data."""
+    wiki = _wiki()
+    if wiki.stats().get("total", 0) > 0:
+        return {"ok": True, "skipped": True, "reason": "wiki not empty"}
+    return migrate_mem0_to_wiki()
+
+
+# --- wiki-native capabilities exposed to the tools and the panel ------------
+
+def wiki_graph(memory_id: str) -> dict:
+    return _wiki().graph(str(memory_id))
+
+
+def wiki_health() -> dict:
+    return _wiki().health()
+
+
+def wiki_page(memory_id: str) -> dict:
+    stored = _wiki().read_memory(str(memory_id))
+    if stored is None:
+        return {"ok": False, "error": "memory not found"}
+    return {"ok": True, "page": _wiki_item(stored), "path": stored.get("path"),
+            "markdown": _wiki().render_markdown(stored["meta"], stored["body"])}
+
+
+def wiki_update(memory_id: str, text: str | None = None, patch: dict | None = None) -> dict:
+    stored = _wiki().update_memory(str(memory_id), text=text, patch=patch)
+    if stored is None:
+        return {"ok": False, "error": "memory not found"}
+    return {"ok": True, "result": {"results": [_wiki_item(stored)]}}
 
 
 def build_server():
@@ -872,6 +1158,20 @@ def build_server():
         """
         return delete(memory_id)
 
+    @server.tool()
+    def memory_graph(memory_id: str) -> str:
+        """Follow the wiki links around one memory: outgoing [[links]] and backlinks.
+
+        Args:
+            memory_id: The id of the memory to inspect.
+        """
+        return _json(wiki_graph(memory_id))
+
+    @server.tool()
+    def memory_health() -> str:
+        """Report dead wikilinks and orphan pages in the memory wiki."""
+        return _json(wiki_health())
+
     return server
 
 
@@ -911,7 +1211,21 @@ def _start_http_api() -> int:
             user = (params.get("user") or [DEFAULT_USER])[0]
             try:
                 if parsed.path == "/health":
-                    return self._send(200, {"ok": True, "pid": os.getpid()})
+                    return self._send(200, {"ok": True, "pid": os.getpid(),
+                                            "backend": storage_backend()})
+                if parsed.path == "/storage":
+                    return self._send(200, {
+                        "ok": True,
+                        "backend": storage_backend(),
+                        "vault": _wiki()._root() if storage_backend() == "wiki" else "",
+                        "migration": _storage_settings().get("migration") or {},
+                    })
+                if parsed.path == "/wiki/health":
+                    return self._send(200, wiki_health())
+                if parsed.path == "/wiki/page":
+                    return self._send(200, wiki_page((params.get("id") or [""])[0]))
+                if parsed.path == "/wiki/graph":
+                    return self._send(200, wiki_graph((params.get("id") or [""])[0]))
                 if parsed.path == "/embed/status":
                     return self._send(200, embed_status())
                 if parsed.path == "/panel":
@@ -941,12 +1255,40 @@ def _start_http_api() -> int:
             except Exception:
                 payload = {}
             try:
+                if parsed.path == "/storage":
+                    backend = str(payload.get("backend") or "")
+                    result = save_storage_backend(backend)
+                    if result.get("ok"):
+                        result["migration"] = _storage_settings().get("migration") or {}
+                        result["stats"] = (_wiki().stats() if backend == "wiki" else {})
+                    return self._send(200, result)
+                if parsed.path == "/migrate":
+                    force = bool(payload.get("force"))
+                    return self._send(200, migrate_mem0_to_wiki(force=force))
+                if parsed.path == "/wiki/sync":
+                    return self._send(200, _wiki().sync_index(force=True))
+                if parsed.path == "/wiki/update":
+                    return self._send(200, wiki_update(
+                        str(payload.get("id") or ""),
+                        text=payload.get("text"),
+                        patch=payload.get("patch") or None,
+                    ))
                 if parsed.path == "/delete":
                     ids = payload.get("ids") or []
                     if isinstance(ids, str):
                         ids = [ids]
                     deleted = 0
                     errors = []
+                    if storage_backend() == "wiki":
+                        wiki = _wiki()
+                        for memory_id in ids:
+                            try:
+                                if wiki.delete_memory(str(memory_id)):
+                                    deleted += 1
+                            except Exception as exc:
+                                errors.append(f"{memory_id}: {type(exc).__name__}: {exc}")
+                        cli._purge_panel_cache(ids)
+                        return self._send(200, {"ok": len(errors) == 0, "deleted": deleted, "errors": errors})
                     with memory_session() as mem_inst:
                         for memory_id in ids:
                             try:
@@ -968,6 +1310,16 @@ def _start_http_api() -> int:
                         if payload.get(k):
                             md[k] = payload[k]
                     text = payload.get("text")
+                    if storage_backend() == "wiki":
+                        result = wiki_update(str(mid), text=text or None, patch=md or None)
+                        if not result.get("ok"):
+                            return self._send(404, result)
+                        patch = dict(md)
+                        if text:
+                            patch["memory"] = text
+                        if patch:
+                            cli._update_panel_cache({mid: patch})
+                        return self._send(200, result)
                     with memory_session() as mem_inst:
                         res = mem_inst.update(mid, text=text or None, metadata=md or None)
                     patch = dict(md)
@@ -1032,6 +1384,18 @@ def _start_http_api() -> int:
                     if action in ("global", "project"):
                         promoted = 0
                         patches = {}
+                        if storage_backend() == "wiki":
+                            wiki = _wiki()
+                            for mid in ids:
+                                try:
+                                    if wiki.update_memory(str(mid), patch={"scope": action}) is not None:
+                                        promoted += 1
+                                        patches[mid] = {"scope": action}
+                                except Exception:
+                                    pass
+                            if patches:
+                                cli._update_panel_cache(patches)
+                            return self._send(200, {"ok": True, "promoted": promoted, "to": action})
                         with memory_session() as mem_inst:
                             for mid in ids:
                                 try:

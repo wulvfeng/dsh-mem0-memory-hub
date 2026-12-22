@@ -267,6 +267,7 @@ function Row(props) {
       row.scope ? h('span', { style: S.pill }, row.scope) : null
     ),
     editing ? null : h('div', { style: S.actions },
+      props.onPage ? h('button', { style: S.tiny, onClick: function () { props.onPage(row.id) } }, '页面') : null,
       h('button', { style: S.tiny, onClick: function () { props.onEdit(row) } }, '编辑'),
       h('button', {
         style: S.tiny,
@@ -591,6 +592,9 @@ function Settings(props) {
   const [embedKey, setEmbedKey] = useState('')
   const [embedMsg, setEmbedMsg] = useState('')
   const [showEmbedForm, setShowEmbedForm] = useState(false)
+  const [storage, setStorage] = useState(null)
+  const [storageMsg, setStorageMsg] = useState('')
+  const [migrating, setMigrating] = useState(false)
   const deletedMemories = useRef(new Set())
 
   const grouped = useMemo(function () {
@@ -619,7 +623,37 @@ function Settings(props) {
     })
   }, [])
 
+  const loadStorage = useCallback(function () {
+    get('/storage').then(function (res) {
+      if (res && res.ok) setStorage(res)
+    })
+  }, [])
+
+  const wikiActive = !!(storage && storage.backend === 'wiki')
+
   useEffect(function () { loadEmbed() }, [loadEmbed])
+  useEffect(function () { loadStorage() }, [loadStorage])
+
+  const switchStorage = useCallback(function (backend) {
+    if (backend === (storage && storage.backend)) return
+    setStorageMsg('切换中…')
+    post('/storage', { backend: backend }).then(function (res) {
+      if (!res || !res.ok) { setStorageMsg((res && res.error) || '切换失败'); return }
+      setStorage(res)
+      setStorageMsg(backend === 'wiki' ? '已切换到 Markdown 记忆库' : '已切换到 mem0 向量库')
+    })
+  }, [storage])
+
+  const runMigrate = useCallback(function () {
+    setMigrating(true)
+    setStorageMsg('迁移中…')
+    post('/migrate', { force: true }).then(function (res) {
+      setMigrating(false)
+      if (!res || !res.ok) { setStorageMsg((res && res.error) || '迁移失败'); return }
+      setStorageMsg('迁移完成：' + (res.migrated || 0) + ' 条已导入，跳过 ' + (res.skipped || 0) + ' 条')
+      loadStorage()
+    })
+  }, [loadStorage])
 
   const saveEmbed = useCallback(function () {
     if (!embedBase) { setEmbedMsg('请填写接口地址'); return }
@@ -956,12 +990,45 @@ function Settings(props) {
               h('div', { style: S.divider }),
 
               h('div', { style: S.sectionRow },
+                h('span', { style: S.sectionTitle }, '存储后端'),
+                h('span', { style: S.muted }, storage
+                  ? (wikiActive
+                    ? 'Markdown 记忆库 · 全文检索，无需向量化 · ' + ((storage.stats || {}).total || 0) + ' 条'
+                    : 'mem0 · Qdrant 向量库 · 语义检索')
+                  : '读取中…'),
+                h('span', { style: S.spacer }),
+                h('button', {
+                  style: Object.assign({}, S.btn, wikiActive ? {} : S.btnPrimary),
+                  onClick: function () { switchStorage('wiki') },
+                }, 'Markdown 记忆库'),
+                h('button', {
+                  style: Object.assign({}, S.btn, wikiActive ? S.btnPrimary : {}),
+                  onClick: function () { switchStorage('mem0') },
+                }, 'mem0 向量库')
+              ),
+              h('div', { style: S.hint }, wikiActive
+                ? '每条记忆是一个 Markdown 文件，可以直接用编辑器打开、用 git 管理；检索走 SQLite FTS5 全文索引，中文按子串匹配，不需要 embedding 接口。'
+                : 'mem0 后端把记忆写进本地 Qdrant，写入和检索都要调用一次 embedding 接口，需要下面「向量化」可用。'),
+              wikiActive
+                ? h('div', { style: S.sectionRow },
+                    h('span', { style: Object.assign({}, S.hint, { flex: 1 }) }, storage && storage.vault ? '目录：' + storage.vault : ''),
+                    (storage && storage.migration && storage.migration.migrated)
+                      ? h('span', { style: S.muted }, '已从 mem0 迁移 ' + storage.migration.migrated + ' 条')
+                      : null,
+                    h('button', { style: S.btn, disabled: migrating, onClick: runMigrate }, migrating ? '迁移中…' : '从 mem0 导入记忆')
+                  )
+                : null,
+              storageMsg ? h('div', { style: S.hint }, storageMsg) : null,
+
+              h('div', { style: S.divider }),
+
+              h('div', { style: S.sectionRow },
                 h('span', { style: S.sectionTitle }, '向量化（Embedding）'),
                 h('span', { style: S.muted }, embed === null
                   ? '检测中…'
                   : (embed.ok
                     ? '已就绪 · ' + ((function () { const w = (embed.candidates || []).filter(function (c) { return c.ok })[0] || {}; return (w.provider || '') + ' · ' + embed.model + ' · ' + (w.dims || '?') + ' 维' })())
-                    : '不可用，记忆无法写入')),
+                    : (wikiActive ? '当前后端不需要（仅 mem0 使用）' : '不可用，记忆无法写入'))),
                 h('span', { style: S.spacer }),
                 h('button', { style: S.btn, onClick: function () { setShowEmbedForm(!showEmbedForm) } }, showEmbedForm ? '收起' : '修改'),
                 h('button', { style: S.btn, onClick: loadEmbed }, '重新检测')
@@ -1039,6 +1106,106 @@ function Settings(props) {
   )
 }
 
+/**
+ * Wiki page inspector: the raw Markdown of one memory plus its outgoing
+ * [[links]] and backlinks. This is the part a vector store cannot offer -
+ * memories are files, and the links between them are browsable.
+ */
+function PageView(props) {
+  const [page, setPage] = useState(null)
+  const [graph, setGraph] = useState(null)
+  const [health, setHealth] = useState(null)
+  const [error, setError] = useState('')
+
+  useEffect(function () {
+    setPage(null)
+    setGraph(null)
+    setHealth(null)
+    get('/wiki/page?id=' + encodeURIComponent(props.id)).then(function (res) {
+      if (!res || !res.ok) { setError((res && res.error) || '读取失败'); return }
+      setError('')
+      setPage(res)
+    })
+    get('/wiki/graph?id=' + encodeURIComponent(props.id)).then(function (res) {
+      if (res && res.ok) setGraph(res)
+    })
+    get('/wiki/health').then(function (res) {
+      if (res && res.ok) setHealth(res)
+    })
+  }, [props.id])
+
+  return h('div', { style: S.overlay, onClick: function (e) { if (e.target === e.currentTarget) props.onClose() } },
+    h('div', { style: S.modal },
+      h('div', { style: S.modalHead },
+        h('h3', { style: S.modalTitle }, '记忆页面'),
+        h('span', { style: S.hint }, page ? String(page.path || '').split(/[\\/]/).slice(-3).join(' / ') : ''),
+        h('span', { style: S.spacer }),
+        h('button', { style: S.btn, onClick: props.onClose }, '关闭')
+      ),
+      h('div', { style: S.modalBody },
+        error ? h('div', { style: { fontSize: '12px', color: C.red } }, error) : null,
+        page && page.page
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, page.page.memory),
+              h('div', { style: S.meta },
+                h('span', { style: S.pill }, page.page.metadata.scope),
+                page.page.metadata.project ? h('span', { style: S.pill }, page.page.metadata.project) : null,
+                h('span', { style: S.pill }, page.page.metadata.about === 'agent' ? '助手笔记' : '关于我'),
+                h('span', null, String(page.page.created_at || '').slice(0, 19))
+              )
+            )
+          : null,
+        page && page.markdown
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, 'Markdown 原文'),
+              h('pre', {
+                style: Object.assign({}, S.editor, {
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                  fontSize: '11.5px', whiteSpace: 'pre-wrap', minHeight: '140px', margin: 0,
+                }),
+              }, page.markdown),
+              h('div', { style: S.sectionRow },
+                h('span', { style: S.spacer }),
+                h('button', {
+                  style: S.btn,
+                  onClick: function () { try { navigator.clipboard.writeText(page.markdown) } catch (error) { void error } },
+                }, '复制原文')
+              )
+            )
+          : null,
+        graph
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, '链接'),
+              h('div', { style: S.hint }, (graph.links || []).length
+                ? '此页面指向：' + graph.links.join('、')
+                : '此页面没有 [[双链]]。在记忆正文里写 [[目标]] 就能把两条记忆连起来。'),
+              h('div', { style: S.hint }, (graph.backlinks || []).length
+                ? '被这些记忆引用：'
+                : '还没有其他记忆引用它。'),
+              (graph.backlinks || []).map(function (item) {
+                return h('div', { style: S.memRow, key: item.id },
+                  h('span', { style: Object.assign({}, S.dot, { background: C.blue, marginTop: '6px' }) }),
+                  h('span', { style: Object.assign({}, S.text, { fontSize: '12.5px', flex: 1 }) }, item.memory)
+                )
+              })
+            )
+          : null,
+        health
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, '记忆库健康'),
+              h('div', { style: S.hint },
+                (health.total || 0) + ' 个页面 · 断链 ' + (health.deadLinks || []).length +
+                ' 处 · 孤立页面 ' + (health.orphans || []).length + ' 个'),
+              (health.deadLinks || []).length
+                ? h('div', { style: S.hint }, '断链目标：' + health.deadLinks.map(function (d) { return d.target }).join('、'))
+                : null
+            )
+          : null
+      )
+    )
+  )
+}
+
 function MemoryPanel() {
   const [rows, setRows] = useState([])
   const [query, setQuery] = useState('')
@@ -1061,11 +1228,23 @@ function MemoryPanel() {
   const [showAdd, setShowAdd] = useState(false)
   const [addError, setAddError] = useState('')
   const [about, setAbout] = useState('all')
+  const [storage, setStorage] = useState(null)
+  const [pageFor, setPageFor] = useState('')
   const initialized = useRef(false)
   const deletedSet = useRef(new Set())
   const pendingPatches = useRef(new Map())
 
   const retries = useRef(0)
+
+  const loadStorage = useCallback(function () {
+    get('/storage').then(function (res) {
+      if (res && res.ok) setStorage(res)
+    })
+  }, [])
+
+  useEffect(function () { loadStorage() }, [loadStorage])
+
+  const wikiActive = !!(storage && storage.backend === 'wiki')
 
   const load = useCallback(function (silent) {
     if (!silent) setLoading(true)
@@ -1493,6 +1672,7 @@ function MemoryPanel() {
     selected: selected, onSelect: toggleSelect, onAbout: toggleAbout,
     onRemove: remove, onPromote: promote, onEdit: startEdit,
     onDraft: setDraft, onCancel: function () { setEditingId(''); setDraft('') }, onSave: saveEdit,
+    onPage: wikiActive ? function (id) { setPageFor(id) } : null,
   }
 
   const tab = function (id, label, count) {
@@ -1626,6 +1806,14 @@ function MemoryPanel() {
         backfill.state === 'running'
           ? h('button', { style: Object.assign({}, S.btn, S.danger), onClick: stopBackfill }, '停止回填')
           : h('button', { style: S.btn, onClick: startBackfill }, '全量回填'),
+        storage
+          ? h('span', {
+              style: Object.assign({}, S.pill, wikiActive
+                ? { color: C.green, borderColor: 'rgba(16, 185, 129, 0.35)', background: C.greenLight }
+                : { color: C.blue, borderColor: C.blueBorder, background: C.blueLight }),
+              title: wikiActive ? 'Markdown 记忆库（全文检索，无需向量化）' : 'mem0 向量库（语义检索）',
+            }, wikiActive ? 'wiki · 全文' : 'mem0 · 向量')
+          : null,
         scope === 'all' ? h('button', { style: S.btn, onClick: function () { expandAll(allKeys) } }, '全部展开') : null,
         scope === 'all' ? h('button', { style: S.btn, onClick: function () { collapseAll(allKeys) } }, '全部折叠') : null,
         h('button', { style: S.btn, onClick: load, disabled: loading }, loading ? '加载中…' : '刷新'),
@@ -1695,7 +1883,8 @@ function MemoryPanel() {
       onStart: startBackfill, onStop: stopBackfill,
       onSaved: load,
       onClose: function () { setShowSettings(false) },
-    }) : null
+    }) : null,
+    pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') } }) : null
   )
 }
 

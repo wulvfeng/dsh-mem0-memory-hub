@@ -17,6 +17,18 @@ _DIR_SIZE_CACHE = {"at": 0.0, "mb": 0.0}
 _PANEL_MEM_CACHE = {"at": 0.0, "user": "", "payload": None}
 
 
+def _wiki_backend() -> bool:
+    try:
+        return mem.storage_backend() == "wiki"
+    except AttributeError:
+        return False
+
+
+def _wiki_fetch():
+    """Every memory straight from the Markdown vault, already in row shape."""
+    return mem._wiki().list_everything(limit=100000)
+
+
 def _invalidate_panel_cache() -> None:
     _PANEL_MEM_CACHE["at"] = 0.0
     _PANEL_MEM_CACHE["payload"] = None
@@ -42,6 +54,8 @@ def _release_server_lock() -> None:
 
 
 def _fetch(user_id: str, attempts: int | None = None):
+    if _wiki_backend():
+        return _wiki_fetch()
     kwargs = {"attempts": attempts} if attempts else {}
     with mem.memory_session(**kwargs) as m:
         res = m.get_all(filters={"user_id": user_id}, top_k=FETCH_LIMIT)
@@ -64,6 +78,7 @@ def _stats_text(user, items=None) -> str:
     created = sorted(str(item.get("created_at") or "") for item in items)
     return json.dumps({
         "ok": True,
+        "backend": "wiki" if _wiki_backend() else "mem0",
         "total": len(items),
         "by_project": by_project,
         "by_source": by_source,
@@ -104,6 +119,16 @@ def _cached_store_mb() -> float:
 
 
 def _rows(user, project="", scope="all", about="all", contains="", limit=1000, session="", attempts=None):
+    if _wiki_backend():
+        items = mem._wiki().list_everything(
+            limit=100000,
+            contains=contains,
+            scope=scope,
+            about=about,
+            project=project,
+            session=session,
+        )
+        return [{**item} for item in items[:limit]]
     items = _fetch(user, attempts)
     hits = []
     for item in items:
@@ -284,6 +309,18 @@ def cmd_set(args) -> int:
         md["scope"] = args.scope
     if getattr(args, "about", ""):
         md["about"] = args.about
+    if _wiki_backend():
+        result = mem.wiki_update(str(args.id), text=args.text or None, patch=md or None)
+        if not result.get("ok"):
+            print(json.dumps(result, ensure_ascii=False))
+            return 1
+        patch = dict(md)
+        if args.text:
+            patch["memory"] = args.text
+        if patch:
+            _update_panel_cache({args.id: patch})
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     try:
         with mem.memory_session() as m:
             res = m.update(args.id, text=args.text or None, metadata=md or None)
@@ -341,6 +378,30 @@ def _update_panel_cache(patches_map: dict):
         pass
 
 
+def _delete_ids(target_ids):
+    """Delete by id through whichever backend is active; returns the count."""
+    deleted = 0
+    if _wiki_backend():
+        wiki = mem._wiki()
+        for tid in target_ids:
+            try:
+                if wiki.delete_memory(str(tid)):
+                    deleted += 1
+            except Exception:
+                pass
+        _purge_panel_cache(target_ids)
+        return deleted
+    with mem.memory_session() as m:
+        for tid in target_ids:
+            try:
+                m.delete(tid)
+                deleted += 1
+            except Exception:
+                pass
+    _purge_panel_cache(target_ids)
+    return deleted
+
+
 def cmd_rm(args) -> int:
     target_ids = list(dict.fromkeys((getattr(args, "ids", []) or []) + (getattr(args, "id", []) or [])))
     if target_ids:
@@ -349,15 +410,7 @@ def cmd_rm(args) -> int:
             print(json.dumps({"ok": True, "dry_run": True, "matched": len(target_ids), "sample": preview,
                               "hint": "re-run with --yes to delete"}, ensure_ascii=False, indent=2))
             return 0
-        deleted = 0
-        with mem.memory_session() as m:
-            for tid in target_ids:
-                try:
-                    m.delete(tid)
-                    deleted += 1
-                except Exception:
-                    pass
-        _purge_panel_cache(target_ids)
+        deleted = _delete_ids(target_ids)
         print(json.dumps({"ok": True, "deleted": deleted}, ensure_ascii=False, indent=2))
         return 0
 
@@ -384,15 +437,7 @@ def cmd_rm(args) -> int:
         print(json.dumps({"ok": True, "dry_run": True, "matched": len(targets), "sample": preview,
                           "hint": "re-run with --yes to delete"}, ensure_ascii=False, indent=2))
         return 0
-    deleted = 0
-    with mem.memory_session() as m:
-        for item in targets:
-            try:
-                m.delete(item["id"])
-                deleted += 1
-            except Exception:
-                pass
-    _purge_panel_cache([t["id"] for t in targets])
+    deleted = _delete_ids([t["id"] for t in targets])
     print(json.dumps({"ok": True, "deleted": deleted}, ensure_ascii=False, indent=2))
     return 0
 
@@ -802,6 +847,19 @@ def cmd_promote(args) -> int:
         return 0
     done = 0
     patches = {}
+    if _wiki_backend():
+        wiki = mem._wiki()
+        for item in targets:
+            try:
+                if wiki.update_memory(str(item["id"]), patch={"scope": args.to}) is not None:
+                    done += 1
+                    patches[item["id"]] = {"scope": args.to}
+            except Exception:
+                pass
+        if patches:
+            _update_panel_cache(patches)
+        print(json.dumps({"ok": True, "promoted": done, "to": args.to}, ensure_ascii=False))
+        return 0
     with mem.memory_session() as m:
         for item in targets:
             md = dict(_meta(item))
@@ -836,6 +894,10 @@ def cmd_expire(args) -> int:
         print(json.dumps({"ok": True, "dry_run": True, "matched": len(targets), "expire_on": when}, ensure_ascii=False))
         return 0
     done = 0
+    if _wiki_backend():
+        print(json.dumps({"ok": False, "error": "expiration dates need the mem0 backend; the wiki backend has no TTL"},
+                         ensure_ascii=False))
+        return 1
     with mem.memory_session() as m:
         for item in targets:
             try:
@@ -1047,6 +1109,29 @@ def cmd_gc(args) -> int:
 
     deleted = 0
     promoted = 0
+    if _wiki_backend():
+        wiki = mem._wiki()
+        for sid, rows in ready.items():
+            for item in rows:
+                try:
+                    if policy == "promote":
+                        if wiki.update_memory(str(item["id"]), patch={"scope": "project"}) is not None:
+                            promoted += 1
+                    elif wiki.delete_memory(str(item["id"])):
+                        deleted += 1
+                except Exception:
+                    pass
+        _purge_panel_cache([str(item["id"]) for rows in ready.values() for item in rows])
+        home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
+        for sid in ready:
+            for folder, ext in (("persona", ".md"), ("instructions", ".md")):
+                try:
+                    os.remove(os.path.join(home, "mem0", folder, sid + ext))
+                except OSError:
+                    pass
+        print(json.dumps({"ok": True, "policy": policy, "sessions": len(ready),
+                          "deleted": deleted, "promoted": promoted}, ensure_ascii=False))
+        return 0
     with mem.memory_session() as m:
         for sid, rows in ready.items():
             for item in rows:
@@ -1076,9 +1161,50 @@ def cmd_forget_all(args) -> int:
     if not args.yes:
         print(json.dumps({"ok": True, "dry_run": True, "hint": "re-run with --yes to delete every memory of this user"}, ensure_ascii=False))
         return 0
+    if _wiki_backend():
+        rows = mem._wiki().list_everything(limit=1000000)
+        deleted = _delete_ids([row["id"] for row in rows])
+        print(json.dumps({"ok": True, "deleted": deleted}, ensure_ascii=False, indent=2))
+        return 0
     with mem.memory_session() as m:
         res = m.delete_all(user_id=args.user)
     print(json.dumps({"ok": True, "result": res}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_migrate(args) -> int:
+    """Copy the existing mem0 store into the Markdown wiki."""
+    if mem.storage_backend() != "wiki":
+        print(json.dumps({"ok": True, "skipped": True,
+                          "reason": "the mem0 backend is active; set the backend to wiki first"},
+                         ensure_ascii=False))
+        return 0
+    result = mem.migrate_mem0_to_wiki(force=bool(getattr(args, "force", False)))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def cmd_storage(args) -> int:
+    """Show or switch the storage backend."""
+    if getattr(args, "backend", ""):
+        result = mem.save_storage_backend(args.backend)
+        if result.get("ok") and args.backend == "wiki" and getattr(args, "migrate", False):
+            result["migration"] = mem.ensure_wiki_migrated()
+        result["active"] = mem.storage_backend()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+    active = mem.storage_backend()
+    payload = {"ok": True, "backend": active, "settingsPath": mem._SETTINGS_PATH}
+    if active == "wiki":
+        payload["vault"] = mem._wiki()._root()
+        payload["stats"] = mem._wiki().stats()
+    payload["migration"] = mem._storage_settings().get("migration") or {}
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_wiki_health(args) -> int:
+    print(json.dumps(mem.wiki_health(), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1135,6 +1261,9 @@ def legacy(argv) -> int:
         ("dedupe", cmd_dedupe, {}),
         ("panel", cmd_panel, {}),
         ("gc", cmd_gc, {}),
+        ("migrate", cmd_migrate, {}),
+        ("storage", cmd_storage, {}),
+        ("health", cmd_wiki_health, {}),
     ):
         sp = sub.add_parser(name, help=kwargs.get("help", name))
         sp.set_defaults(func=fn)
@@ -1143,7 +1272,8 @@ def legacy(argv) -> int:
                sub.choices["export"], sub.choices["import"], sub.choices["show"], sub.choices["set"],
                sub.choices["titles"], sub.choices["sessions"], sub.choices["ingest"],
                sub.choices["backfill"], sub.choices["promote"], sub.choices["expire"],
-               sub.choices["dedupe"], sub.choices["panel"], sub.choices["gc"]):
+               sub.choices["dedupe"], sub.choices["panel"], sub.choices["gc"],
+               sub.choices["migrate"], sub.choices["storage"], sub.choices["health"]):
         sp.add_argument("--user", default="")
     sub.choices["ls"].add_argument("--project", default="")
     sub.choices["ls"].add_argument("--source", default="")
@@ -1190,10 +1320,17 @@ def legacy(argv) -> int:
     sub.choices["gc"].add_argument("--force", action="store_true")
     sub.choices["gc"].add_argument("--all-scopes", dest="all_scopes", action="store_true")
     sub.choices["dedupe"].add_argument("--yes", action="store_true")
+    sub.choices["migrate"].add_argument("--force", action="store_true",
+                                        help="re-run even when a previous migration finished")
+    sub.choices["migrate"].add_argument("--to", choices=["wiki"], default="wiki")
+    sub.choices["storage"].add_argument("--backend", choices=["wiki", "mem0"], default="",
+                                        help="switch the storage backend")
+    sub.choices["storage"].add_argument("--migrate", action="store_true",
+                                        help="with --backend wiki, copy mem0 memories first")
 
     args = parser.parse_args(argv)
 
-    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc"):
+    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health"):
         if not args.user:
             args.user = mem.DEFAULT_USER
         return args.func(args)
