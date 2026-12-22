@@ -267,6 +267,8 @@ function Row(props) {
       row.scope ? h('span', { style: S.pill }, row.scope) : null
     ),
     editing ? null : h('div', { style: S.actions },
+      props.onPage ? h('button', { style: S.tiny, onClick: function () { props.onPage(row.id) } }, '页面') : null,
+      props.onTranscript ? h('button', { style: S.tiny, onClick: function () { props.onTranscript(row.id) } }, '原文') : null,
       h('button', { style: S.tiny, onClick: function () { props.onEdit(row) } }, '编辑'),
       h('button', {
         style: S.tiny,
@@ -470,21 +472,78 @@ function SessionsView(props) {
 
 
 
+/**
+ * Build the /add request body for one scope.
+ *
+ * Kept as a pure function so the rules can be tested without a DOM:
+ * - session: sends `session` only; the store derives the project from it.
+ * - project: requires and sends `project`.
+ * - global: sends neither - a global memory belongs to no project, and
+ *   demanding one made the dialog unusable on an empty vault.
+ */
+function buildAddPayload(input) {
+  const text = String((input && input.text) || '').trim()
+  const scope = String((input && input.scope) || 'project')
+  const about = String((input && input.about) || 'user')
+  const project = String((input && input.project) || '')
+  const session = String((input && input.session) || '')
+  if (!text) return { error: '请先填写记忆内容' }
+  if (scope === 'session') {
+    if (!session) return { error: '没有可用的当前会话，请先打开一个会话，或改选「本项目」/「全局」' }
+    return { payload: { text: text, scope: scope, about: about, session: session } }
+  }
+  if (scope === 'global') {
+    return { payload: { text: text, scope: scope, about: about } }
+  }
+  if (!project) return { error: '请选择项目，或改选「全局」' }
+  return { payload: { text: text, scope: scope, about: about, project: project } }
+}
+
 function AddDialog(props) {
   const [text, setText] = useState('')
   const [scope, setScope] = useState('project')
   const [about, setAbout] = useState('user')
   const [project, setProject] = useState(props.projects[0] || '')
+  // Which session a "this session only" memory belongs to. Sent explicitly so
+  // the store never has to guess from the live marker: with two sessions open
+  // the guess could file the memory under the other one - or downgrade it to
+  // a project-wide memory.
+  const [session, setSession] = useState(props.currentSession || '')
   const [busy, setBusy] = useState(false)
+  // Errors must be visible inside the dialog: the previous version only set a
+  // parent state that nothing rendered, so a failure looked like a no-op.
+  const [error, setError] = useState('')
+
+  useEffect(function () {
+    if (!session && props.currentSession) setSession(props.currentSession)
+  }, [props.currentSession, session])
 
   const save = useCallback(function () {
     if (!text.trim()) return
+    setError('')
+    // Scope decides what the request may carry:
+    //   session -> only the session; the store derives the project from it
+    //   project -> requires and sends a project
+    //   global  -> sends neither (it belongs to no project)
+    const built = buildAddPayload({ text: text, scope: scope, about: about, project: project, session: session })
+    if (built.error) {
+      setError(built.error)
+      return
+    }
+    const payload = built.payload
     setBusy(true)
-    post('/add', { text: text.trim(), scope: scope, about: about, project: project }).then(function (res) {
+    post('/add', payload).then(function (res) {
       setBusy(false)
-      if (res && res.ok) { props.onSaved(); props.onClose() } else props.onError('保存失败')
+      if (res && res.ok) {
+        props.onSaved()
+        props.onClose()
+        return
+      }
+      const reason = (res && (res.error || (res.status ? 'HTTP ' + res.status : ''))) || '保存失败'
+      setError(String(reason))
+      if (props.onError) props.onError(String(reason))
     })
-  }, [text, scope, about, project, props])
+  }, [text, scope, about, project, session, props])
 
   return h('div', { style: S.overlay, onClick: function () { props.onClose() } },
     h('div', { style: Object.assign({}, S.modal, { width: 'min(520px, 92vw)' }), onClick: function (e) { e.stopPropagation() } },
@@ -509,18 +568,40 @@ function AddDialog(props) {
               h('option', { value: 'project' }, '本项目'),
               h('option', { value: 'global' }, '全局')
             ),
-            scope === 'project' && props.projects.length
-              ? h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) } },
-                  props.projects.map(function (name) { return h('option', { key: name, value: name }, name) })
-                )
+            // Always offer a project when one is required: on an empty vault
+            // props.projects is empty, and hiding the control left the user
+            // unable to save a project-level memory at all.
+            scope === 'project'
+              ? (props.projects.length
+                ? h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) } },
+                    props.projects.map(function (name) { return h('option', { key: name, value: name }, name) })
+                  )
+                : h('input', {
+                    style: S.input, value: project, placeholder: '项目名，如 dsh-mem0-memory-hub',
+                    onChange: function (e) { setProject(e.target.value) },
+                  }))
               : null,
             h('select', { style: S.select, value: about, onChange: function (e) { setAbout(e.target.value) } },
               h('option', { value: 'user' }, '关于我'),
               h('option', { value: 'agent' }, '关于助手')
             )
           ),
-          h('div', { style: S.hint }, '「关于助手」会原文入库，不经过提炼。')
+          h('div', { style: S.hint }, '「关于助手」会原文入库，不经过提炼。'),
+          scope === 'session'
+            ? h('div', { style: S.hint }, session
+                ? '这条记忆只属于当前会话，落盘时沿用该会话所在的项目。'
+                : '当前没有打开中的会话，无法写入会话级记忆。')
+            : null
         ),
+        error
+          ? h('div', {
+              style: {
+                fontSize: '12px', color: '#ef4444', lineHeight: 1.5,
+                background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.35)',
+                borderRadius: '8px', padding: '8px 10px', wordBreak: 'break-word',
+              },
+            }, error)
+          : null,
         h('div', { style: S.sectionRow },
           h('span', { style: S.spacer }),
           h('button', { style: S.btnPrimary, onClick: save }, busy ? '保存中…' : '保存')
@@ -585,6 +666,15 @@ function Settings(props) {
   const [draftAgent, setDraftAgent] = useState('')
   const [policy, setPolicy] = useState('delete')
   const [autoAgentNote, setAutoAgentNote] = useState(false)
+  const [embed, setEmbed] = useState(null)
+  const [embedBase, setEmbedBase] = useState('')
+  const [embedModel, setEmbedModel] = useState('bge-m3')
+  const [embedKey, setEmbedKey] = useState('')
+  const [embedMsg, setEmbedMsg] = useState('')
+  const [showEmbedForm, setShowEmbedForm] = useState(false)
+  const [storage, setStorage] = useState(null)
+  const [storageMsg, setStorageMsg] = useState('')
+  const [migrating, setMigrating] = useState(false)
   const deletedMemories = useRef(new Set())
 
   const grouped = useMemo(function () {
@@ -601,6 +691,63 @@ function Settings(props) {
 
   const activeGroup = grouped.filter(function (group) { return group.name === project })[0]
   const projectSessions = activeGroup ? activeGroup.items : []
+
+  const loadEmbed = useCallback(function () {
+    setEmbedMsg('检测中…')
+    get('/embed/status').then(function (res) {
+      if (!res) { setEmbedMsg('检测失败'); return }
+      setEmbed(res)
+      setEmbedMsg('')
+      if (res.saved && res.saved.baseUrl) setEmbedBase(res.saved.baseUrl)
+      if (res.saved && res.saved.model) setEmbedModel(res.saved.model)
+    })
+  }, [])
+
+  const loadStorage = useCallback(function () {
+    get('/storage').then(function (res) {
+      if (res && res.ok) setStorage(res)
+    })
+  }, [])
+
+  const wikiActive = !!(storage && storage.backend === 'wiki')
+
+  useEffect(function () { loadEmbed() }, [loadEmbed])
+  useEffect(function () { loadStorage() }, [loadStorage])
+
+  const switchStorage = useCallback(function (backend) {
+    if (backend === (storage && storage.backend)) return
+    setStorageMsg('切换中…')
+    post('/storage', { backend: backend }).then(function (res) {
+      if (!res || !res.ok) { setStorageMsg((res && res.error) || '切换失败'); return }
+      setStorage(res)
+      setStorageMsg(backend === 'wiki' ? '已切换到 Markdown 记忆库' : '已切换到 mem0 向量库')
+    })
+  }, [storage])
+
+  const runMigrate = useCallback(function () {
+    setMigrating(true)
+    setStorageMsg('迁移中…')
+    post('/migrate', { force: true }).then(function (res) {
+      setMigrating(false)
+      if (!res || !res.ok) { setStorageMsg((res && res.error) || '迁移失败'); return }
+      setStorageMsg('迁移完成：' + (res.migrated || 0) + ' 条已导入，跳过 ' + (res.skipped || 0) + ' 条')
+      loadStorage()
+    })
+  }, [loadStorage])
+
+  const saveEmbed = useCallback(function () {
+    if (!embedBase) { setEmbedMsg('请填写接口地址'); return }
+    setEmbedMsg('保存中…')
+    post('/embed/config', { baseUrl: embedBase, model: embedModel, apiKey: embedKey }).then(function (res) {
+      if (!res || !res.ok) { setEmbedMsg((res && res.error) || '保存失败'); return }
+      setEmbedKey('')
+      // Refresh the status without letting the transient "检测中" hide the outcome.
+      get('/embed/status').then(function (next) {
+        if (next) setEmbed(next)
+        setEmbedMsg('已保存并生效')
+      })
+    })
+  }, [embedBase, embedModel, embedKey])
 
   const loadSession = useCallback(function (id) {
     if (!id) return
@@ -923,6 +1070,75 @@ function Settings(props) {
               h('div', { style: S.divider }),
 
               h('div', { style: S.sectionRow },
+                h('span', { style: S.sectionTitle }, '存储后端'),
+                h('span', { style: S.muted }, storage
+                  ? (wikiActive
+                    ? 'Markdown 记忆库 · 全文检索，无需向量化 · ' + ((storage.stats || {}).total || 0) + ' 条'
+                    : 'mem0 · Qdrant 向量库 · 语义检索')
+                  : '读取中…'),
+                h('span', { style: S.spacer }),
+                h('button', {
+                  style: Object.assign({}, S.btn, wikiActive ? {} : S.btnPrimary),
+                  onClick: function () { switchStorage('wiki') },
+                }, 'Markdown 记忆库'),
+                h('button', {
+                  style: Object.assign({}, S.btn, wikiActive ? S.btnPrimary : {}),
+                  onClick: function () { switchStorage('mem0') },
+                }, 'mem0 向量库')
+              ),
+              h('div', { style: S.hint }, wikiActive
+                ? '每条记忆是一个 Markdown 文件，可以直接用编辑器打开、用 git 管理；检索走 SQLite FTS5 全文索引，中文按子串匹配，不需要 embedding 接口。'
+                : 'mem0 后端把记忆写进本地 Qdrant，写入和检索都要调用一次 embedding 接口，需要下面「向量化」可用。'),
+              wikiActive
+                ? h('div', { style: S.sectionRow },
+                    h('span', { style: Object.assign({}, S.hint, { flex: 1 }) }, storage && storage.vault ? '目录：' + storage.vault : ''),
+                    (storage && storage.migration && storage.migration.migrated)
+                      ? h('span', { style: S.muted }, '已从 mem0 迁移 ' + storage.migration.migrated + ' 条')
+                      : null,
+                    h('button', { style: S.btn, disabled: migrating, onClick: runMigrate }, migrating ? '迁移中…' : '从 mem0 导入记忆')
+                  )
+                : null,
+              storageMsg ? h('div', { style: S.hint }, storageMsg) : null,
+
+              h('div', { style: S.divider }),
+
+              h('div', { style: S.sectionRow },
+                h('span', { style: S.sectionTitle }, '向量化（Embedding）'),
+                h('span', { style: S.muted }, embed === null
+                  ? '检测中…'
+                  : (embed.ok
+                    ? '已就绪 · ' + ((function () { const w = (embed.candidates || []).filter(function (c) { return c.ok })[0] || {}; return (w.provider || '') + ' · ' + embed.model + ' · ' + (w.dims || '?') + ' 维' })())
+                    : (wikiActive ? '当前后端不需要（仅 mem0 使用）' : '不可用，记忆无法写入'))),
+                h('span', { style: S.spacer }),
+                h('button', { style: S.btn, onClick: function () { setShowEmbedForm(!showEmbedForm) } }, showEmbedForm ? '收起' : '修改'),
+                h('button', { style: S.btn, onClick: loadEmbed }, '重新检测')
+              ),
+              embed && (!embed.ok || showEmbedForm)
+                ? h('div', { style: S.section },
+                    h('div', { style: S.hint }, '记忆写入前必须先做向量化。当前对话网关不提供 /v1/embeddings，请填一个支持它的地址（例如本地 Ollama：http://127.0.0.1:11434/v1，模型 bge-m3）。'),
+                    h('input', {
+                      style: S.input, value: embedBase, placeholder: '接口地址，如 http://127.0.0.1:11434/v1',
+                      onChange: function (e) { setEmbedBase(e.target.value) },
+                    }),
+                    h('input', {
+                      style: S.input, value: embedModel, placeholder: '模型名，如 bge-m3',
+                      onChange: function (e) { setEmbedModel(e.target.value) },
+                    }),
+                    h('input', {
+                      style: S.input, type: 'password', value: embedKey, placeholder: 'API Key（留空则用 DSH 已保存的凭据）',
+                      onChange: function (e) { setEmbedKey(e.target.value) },
+                    }),
+                    h('div', { style: S.sectionRow },
+                      h('span', { style: S.hint }, embedMsg),
+                      h('span', { style: S.spacer }),
+                      h('button', { style: S.btn, onClick: saveEmbed }, '保存并生效')
+                    )
+                  )
+                : (embedMsg ? h('div', { style: S.hint }, embedMsg) : null),
+
+              h('div', { style: S.divider }),
+
+              h('div', { style: S.sectionRow },
                 h('span', { style: S.sectionTitle }, '清理'),
                 h('span', { style: S.hint }, '已删除/归档会话的会话级记忆'),
                 h('span', { style: S.spacer }),
@@ -970,6 +1186,229 @@ function Settings(props) {
   )
 }
 
+/**
+ * Raw conversation viewer. Two modes: provenance for one memory (the turn it
+ * was distilled from) and a free search over the transcript index. The
+ * transcripts themselves live in DSH's session logs; this reads the index.
+ */
+function TranscriptView(props) {
+  const [turns, setTurns] = useState([])
+  const [query, setQuery] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [memory, setMemory] = useState(null)
+
+  const load = useCallback(function (q) {
+    setLoading(true)
+    setError('')
+    if (props.memoryId) {
+      get('/provenance?id=' + encodeURIComponent(props.memoryId)).then(function (res) {
+        setLoading(false)
+        if (!res || !res.ok) { setError((res && res.error) || '读取失败'); return }
+        setMemory(res.memory || null)
+        setTurns(res.turns || [])
+      })
+      return
+    }
+    get('/transcript?limit=40' + (q ? '&q=' + encodeURIComponent(q) : '')).then(function (res) {
+      setLoading(false)
+      if (!res || !res.ok) { setError((res && res.error) || '读取失败'); return }
+      setTurns(res.results || [])
+    })
+  }, [props.memoryId])
+
+  useEffect(function () { load('') }, [load])
+
+  const turnCard = function (turn) {
+    return h('div', { key: turn.id || turn.turn, style: Object.assign({}, S.gcard, { marginBottom: '10px' }) },
+      h('div', { style: S.meta },
+        h('span', { style: S.pill }, '第 ' + turn.turn + ' 轮'),
+        turn.project ? h('span', { style: S.pill }, turn.project) : null,
+        h('span', null, String(turn.created_at || '').slice(0, 19)),
+        h('span', { style: S.spacer }),
+        h('span', { style: S.muted }, '来自 ' + (turn.source || '对话'))
+      ),
+      h('div', { style: Object.assign({}, S.text, { fontSize: '12.5px' }) },
+        h('strong', null, '👤 用户：'), ' ' + String(turn.user || '（空）')),
+      h('div', { style: Object.assign({}, S.text, { fontSize: '12.5px', opacity: 0.85 }) },
+        h('strong', null, '🤖 助手：'), ' ' + String(turn.assistant || '（空）'))
+    )
+  }
+
+  return h('div', { style: S.overlay, onClick: function (e) { if (e.target === e.currentTarget) props.onClose() } },
+    h('div', { style: S.modal },
+      h('div', { style: S.modalHead },
+        h('h3', { style: S.modalTitle }, props.memoryId ? '这条记忆的原始对话' : '原始对话'),
+        h('span', { style: S.spacer }),
+        h('button', { style: S.btn, onClick: props.onClose }, '关闭')
+      ),
+      h('div', { style: S.modalBody },
+        memory
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, memory.memory),
+              h('div', { style: S.meta },
+                h('span', { style: S.pill }, memory.metadata.scope),
+                memory.metadata.project ? h('span', { style: S.pill }, memory.metadata.project) : null,
+                h('span', null, '来源 ' + (memory.metadata.source || '手动')),
+                String(memory.created_at || '') ? h('span', null, String(memory.created_at).slice(0, 19)) : null
+              )
+            )
+          : null,
+        props.memoryId
+          ? null
+          : h('div', { style: S.sectionRow },
+              h('input', {
+                style: S.input, value: query, placeholder: '🔍 搜索原始对话…',
+                onChange: function (e) { setQuery(e.target.value) },
+                onKeyDown: function (e) { if (e.key === 'Enter') load(query) },
+              }),
+              h('button', { style: S.btn, onClick: function () { load(query) } }, '搜索')
+            ),
+        error ? h('div', { style: { fontSize: '12px', color: C.red } }, error) : null,
+        loading ? h('div', { style: S.empty }, '加载中…') : null,
+        (!loading && !error && turns.length === 0)
+          ? h('div', { style: S.empty },
+              props.memoryId
+                ? '这条记忆没有关联的原始对话（手动写入或不是从对话提炼的）'
+                : '还没有索引到对话。开启自动提炼后，每轮结束会记录一条。')
+          : null,
+        turns.map(turnCard)
+      )
+    )
+  )
+}
+
+/**
+ * Wiki page inspector: the raw Markdown of one memory plus its outgoing
+ * [[links]] and backlinks. This is the part a vector store cannot offer -
+ * memories are files, and the links between them are browsable.
+ */
+function PageView(props) {
+  const [page, setPage] = useState(null)
+  const [graph, setGraph] = useState(null)
+  const [health, setHealth] = useState(null)
+  const [error, setError] = useState('')
+
+  useEffect(function () {
+    setPage(null)
+    setGraph(null)
+    setHealth(null)
+    get('/wiki/page?id=' + encodeURIComponent(props.id)).then(function (res) {
+      if (!res || !res.ok) { setError((res && res.error) || '读取失败'); return }
+      setError('')
+      setPage(res)
+    })
+    get('/wiki/graph?id=' + encodeURIComponent(props.id)).then(function (res) {
+      if (res && res.ok) setGraph(res)
+    })
+    get('/wiki/health').then(function (res) {
+      if (res && res.ok) setHealth(res)
+    })
+  }, [props.id])
+
+  const [queries, setQueries] = useState([])
+  const [cache, setCache] = useState(null)
+  useEffect(function () {
+    get('/queries?limit=10').then(function (res) {
+      if (res && res.ok) setQueries(res.results || [])
+    })
+    get('/cache').then(function (res) {
+      if (res && res.ok) setCache(res)
+    })
+  }, [])
+
+  return h('div', { style: S.overlay, onClick: function (e) { if (e.target === e.currentTarget) props.onClose() } },
+    h('div', { style: S.modal },
+      h('div', { style: S.modalHead },
+        h('h3', { style: S.modalTitle }, '记忆页面'),
+        h('span', { style: S.hint }, page ? String(page.path || '').split(/[\\/]/).slice(-3).join(' / ') : ''),
+        h('span', { style: S.spacer }),
+        h('button', { style: S.btn, onClick: props.onClose }, '关闭')
+      ),
+      h('div', { style: S.modalBody },
+        error ? h('div', { style: { fontSize: '12px', color: C.red } }, error) : null,
+        page && page.page
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, page.page.memory),
+              h('div', { style: S.meta },
+                h('span', { style: S.pill }, page.page.metadata.scope),
+                page.page.metadata.project ? h('span', { style: S.pill }, page.page.metadata.project) : null,
+                h('span', { style: S.pill }, page.page.metadata.about === 'agent' ? '助手笔记' : '关于我'),
+                h('span', null, String(page.page.created_at || '').slice(0, 19))
+              )
+            )
+          : null,
+        page && page.markdown
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, 'Markdown 原文'),
+              h('pre', {
+                style: Object.assign({}, S.editor, {
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                  fontSize: '11.5px', whiteSpace: 'pre-wrap', minHeight: '140px', margin: 0,
+                }),
+              }, page.markdown),
+              h('div', { style: S.sectionRow },
+                h('span', { style: S.spacer }),
+                h('button', {
+                  style: S.btn,
+                  onClick: function () { try { navigator.clipboard.writeText(page.markdown) } catch (error) { void error } },
+                }, '复制原文')
+              )
+            )
+          : null,
+        graph
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, '链接'),
+              h('div', { style: S.hint }, (graph.links || []).length
+                ? '此页面指向：' + graph.links.join('、')
+                : '此页面没有 [[双链]]。在记忆正文里写 [[目标]] 就能把两条记忆连起来。'),
+              h('div', { style: S.hint }, (graph.backlinks || []).length
+                ? '被这些记忆引用：'
+                : '还没有其他记忆引用它。'),
+              (graph.backlinks || []).map(function (item) {
+                return h('div', { style: S.memRow, key: item.id },
+                  h('span', { style: Object.assign({}, S.dot, { background: C.blue, marginTop: '6px' }) }),
+                  h('span', { style: Object.assign({}, S.text, { fontSize: '12.5px', flex: 1 }) }, item.memory)
+                )
+              })
+            )
+          : null,
+        health
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, '记忆库健康'),
+              h('div', { style: S.hint },
+                (health.total || 0) + ' 个页面 · 有效链接 ' + (health.edges || 0) +
+                ' 条 · 断链 ' + (health.deadLinks || []).length +
+                ' 处 · 孤立页面 ' + (health.orphans || []).length + ' 个'),
+              (health.deadLinks || []).length
+                ? h('div', { style: S.hint }, '断链目标：' + health.deadLinks.map(function (d) { return d.target }).join('、'))
+                : null,
+              cache
+                ? h('div', { style: S.hint },
+                    '检索缓存 ' + cache.size + '/' + cache.maxsize + ' 条 · 命中率 ' +
+                    (Math.round((cache.hitRate || 0) * 100)) + '%')
+                : null
+            )
+          : null,
+        queries && queries.length
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, '保存的问答'),
+              queries.map(function (item) {
+                return h('div', { style: S.memRow, key: item.id },
+                  h('span', { style: Object.assign({}, S.dot, { background: C.amber, marginTop: '6px' }) }),
+                  h('div', { style: { flex: 1, minWidth: 0 } },
+                    h('div', { style: S.text }, item.question),
+                    h('div', { style: S.meta }, String(item.created_at || '').slice(0, 19))
+                  )
+                )
+              })
+            )
+          : null
+      )
+    )
+  )
+}
+
 function MemoryPanel() {
   const [rows, setRows] = useState([])
   const [query, setQuery] = useState('')
@@ -992,11 +1431,24 @@ function MemoryPanel() {
   const [showAdd, setShowAdd] = useState(false)
   const [addError, setAddError] = useState('')
   const [about, setAbout] = useState('all')
+  const [storage, setStorage] = useState(null)
+  const [pageFor, setPageFor] = useState('')
+  const [transcriptFor, setTranscriptFor] = useState(null)
   const initialized = useRef(false)
   const deletedSet = useRef(new Set())
   const pendingPatches = useRef(new Map())
 
   const retries = useRef(0)
+
+  const loadStorage = useCallback(function () {
+    get('/storage').then(function (res) {
+      if (res && res.ok) setStorage(res)
+    })
+  }, [])
+
+  useEffect(function () { loadStorage() }, [loadStorage])
+
+  const wikiActive = !!(storage && storage.backend === 'wiki')
 
   const load = useCallback(function (silent) {
     if (!silent) setLoading(true)
@@ -1245,9 +1697,15 @@ function MemoryPanel() {
 
   const projectNames = useMemo(function () {
     const names = {}
-    for (const row of rows) if (row.project) names[row.project] = (names[row.project] || 0) + 1
+    // Memory rows are the primary source, but a brand-new vault has none while
+    // its sessions still belong to real projects. Include those so a project
+    // can be chosen before the first memory exists.
+    for (const row of rows) if (row.project) names[row.project] = (names[row.project] || 0) + 1000
+    for (const item of sessions) {
+      if (item && item.project) names[item.project] = (names[item.project] || 0) + 1
+    }
     return Object.keys(names).sort(function (a, b) { return names[b] - names[a] })
-  }, [rows])
+  }, [rows, sessions])
 
   const allKeys = useMemo(function () {
     const keys = tree.globals.length ? ['global'] : []
@@ -1424,6 +1882,8 @@ function MemoryPanel() {
     selected: selected, onSelect: toggleSelect, onAbout: toggleAbout,
     onRemove: remove, onPromote: promote, onEdit: startEdit,
     onDraft: setDraft, onCancel: function () { setEditingId(''); setDraft('') }, onSave: saveEdit,
+    onPage: wikiActive ? function (id) { setPageFor(id) } : null,
+    onTranscript: wikiActive ? function (id) { setTranscriptFor(id) } : null,
   }
 
   const tab = function (id, label, count) {
@@ -1557,6 +2017,17 @@ function MemoryPanel() {
         backfill.state === 'running'
           ? h('button', { style: Object.assign({}, S.btn, S.danger), onClick: stopBackfill }, '停止回填')
           : h('button', { style: S.btn, onClick: startBackfill }, '全量回填'),
+        storage
+          ? h('span', {
+              style: Object.assign({}, S.pill, wikiActive
+                ? { color: C.green, borderColor: 'rgba(16, 185, 129, 0.35)', background: C.greenLight }
+                : { color: C.blue, borderColor: C.blueBorder, background: C.blueLight }),
+              title: wikiActive ? 'Markdown 记忆库（全文检索，无需向量化）' : 'mem0 向量库（语义检索）',
+            }, wikiActive ? 'wiki · 全文' : 'mem0 · 向量')
+          : null,
+        wikiActive
+          ? h('button', { style: S.btn, title: '查看原始对话记录', onClick: function () { setTranscriptFor('') } }, '原始对话')
+          : null,
         scope === 'all' ? h('button', { style: S.btn, onClick: function () { expandAll(allKeys) } }, '全部展开') : null,
         scope === 'all' ? h('button', { style: S.btn, onClick: function () { collapseAll(allKeys) } }, '全部折叠') : null,
         h('button', { style: S.btn, onClick: load, disabled: loading }, loading ? '加载中…' : '刷新'),
@@ -1620,18 +2091,29 @@ function MemoryPanel() {
     showAdd ? h(AddDialog, {
       projects: projectNames, onClose: function () { setShowAdd(false) },
       onSaved: load, onError: setAddError,
+      currentSession: currentSession,
     }) : null,
     showSettings ? h(Settings, {
       sessions: sessions, titles: titles, backfill: backfill, initialSession: settingsFor,
       onStart: startBackfill, onStop: stopBackfill,
       onSaved: load,
       onClose: function () { setShowSettings(false) },
-    }) : null
+    }) : null,
+    pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') } }) : null,
+    transcriptFor !== null
+      ? h(TranscriptView, {
+          memoryId: transcriptFor || '',
+          onClose: function () { setTranscriptFor(null) },
+        })
+      : null
   )
 }
 
 exports.name = 'dsh-mem0'
 exports.inject = ['slots', 'locale']
+// Exported for the payload tests: the scope rules must be verified as code,
+// not by grepping the bundle.
+exports.buildAddPayload = buildAddPayload
 
 exports.apply = function apply(ctx) {
   ctx.effect(function () { return ctx.locale.register(NS, DICT) }, 'dsh-mem0: locale')

@@ -6,6 +6,8 @@
 
 ![记忆面板：助理卡片与记忆列表](plugin/docs/preview.svg)
 
+完整变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
 ---
 
 ## 特性
@@ -17,6 +19,97 @@
 - **侧边栏面板**：总览全部记忆、管理专属助理、搜索高亮、行内编辑、批量提升层级、手动新建，适配深浅主题。
 - **并发安全**：记忆工具由插件直接注册为宿主工具，每次调用都带调用方的会话 / 项目上下文，多会话并发不会串项目。
 - **本地优先**：Qdrant 本地模式 + SQLite，无需 Docker；面板开窗直读磁盘快照（0ms），后台异步刷新（~80ms）。
+- **可切换存储后端**：默认 `wiki`（Markdown 文件 + SQLite FTS5 全文检索，**不需要 embedding 接口**）；需要语义检索时一行切回 `mem0`（Qdrant 向量库）。切换无需重启。
+
+---
+
+## 存储后端：wiki（默认）与 mem0
+
+记忆存在哪儿是一个开关，两种后端提供同一套 `memory_*` 工具、同一套面板和 CLI。
+
+| | `wiki`（默认） | `mem0` |
+|---|---|---|
+| 存储形态 | 每条记忆一个 Markdown 文件，可读可编辑可进 git | Qdrant 向量库 |
+| 检索方式 | SQLite FTS5 `trigram` 全文检索（中文按子串匹配，CJK 一等公民） | embedding + 余弦相似度 |
+| 需要 embedding 接口 | **不需要** | 需要 |
+| 写入 / 检索耗时 | 毫秒级 | 约 2–5 秒（走一次网络） |
+| 单进程写锁 | 无 | Qdrant 本地模式有，回填与 CLI 会抢锁 |
+| 额外依赖 | `zstandard`（读 DSH 会话日志用；记忆读写本身只需标准库） | 再加上 `mem0ai`、`qdrant-client`、`openai` |
+| 适用 | 偏好、决定、约定、路径这类短事实 | 需要模糊语义召回的长期知识 |
+
+`wiki` 后端的目录结构（`<安装目录>/data/wiki/`，也可用 `MEM0_WIKI_DIR` 指到别处）：
+
+```
+data/wiki/
+├── global/<memory-id>.md                    # 全局记忆
+├── project/<项目>/<memory-id>.md            # 项目级记忆
+├── session/<项目>/<会话>/<memory-id>.md      # 会话级记忆
+├── queries/<日期>-<问题>-<短id>.md          # 保存下来的问答（含依据的记忆链接）
+├── SCHEMA.md                                # 自动生成的记忆库说明
+└── index.db                                 # FTS5 + 双链 + 对话索引（可删，下次查询自动重建）
+```
+
+三层 `scope` 就是三层目录，读取时按路径前缀 + 会话相等过滤，**跨项目隔离由存储层本身保证**。文件头的 frontmatter 才是数据源，`index.db` 只是缓存，删掉不影响任何记忆。
+
+一条记忆长这样：
+
+```markdown
+---
+id: 195948a63558412ba283
+scope: project
+project: dsh-mem0-memory-hub
+session: ""
+about: user
+created_at: "2026-12-22 21:32:04"
+updated_at: "2026-12-22 21:32:04"
+source: manual
+tags: []
+---
+用户偏好使用 pnpm，不要 npm
+```
+
+在正文里写 `[[另一条记忆]]` 就能建立双链，`memory_graph` 工具、面板「页面」按钮和 `mem0.cmd health` 会用到它。
+
+### 原始对话可回看
+
+记忆是从对话里提炼的，反过来也能查回原文：
+
+- 每轮对话结束，sweeper 在提炼记忆的同时，把这一轮的原文投影进 `index.db` 的 `turns` 表（按 trigram 建索引）。**对话本身仍留在 DSH 自己的会话日志里**，这里只是可检索的索引，不复制全文。
+- 记忆文件头部会记下 `session` 和 `turn`，所以任何一条自动提炼的记忆都能溯源到具体某一轮。
+- 面板里每条记忆有「原文」按钮，直接看它出自哪一轮；标题栏「原始对话」按钮可按关键词搜历史轮次。
+- 命令行：`mem0.cmd transcript pnpm --all`。
+
+> 这一步刻意没有采用 llmwiki 的 `chronicle → curate` 两层：那套流程是「用 LLM 摘要替换原文」，短条目还会被 `len(content) < 20` 过滤掉，恰好做不到「原文可回看」。这里保住原文，也省掉一份冗余存储和一套归档逻辑。
+
+### 切换后端
+
+```powershell
+mem0.cmd storage                      # 看当前后端、记忆库位置、迁移状态
+mem0.cmd storage --backend mem0       # 切回向量库
+mem0.cmd storage --backend wiki --migrate   # 切到 wiki 并把 mem0 里的记忆导入
+mem0.cmd migrate [--force]            # 只做迁移
+mem0.cmd health                       # 断链 / 孤立页面
+```
+
+面板「设置 ⚙ → 存储后端」里也能一键切换。优先级：`MEM0_BACKEND` 环境变量 > `data/storage.json` > `server/mem0_config.json` 的 `storage.backend` > 默认 `wiki`。
+
+**依赖是怎么分的**：插件按后端安装依赖，清单拆成两份——`requirements-wiki.txt`（只有 `zstandard`）和 `requirements-mem0.txt`（`mem0ai` / `qdrant-client` / `openai`）。两份都在仓库根和 `plugin/` 下各放一份：`plugin/*.txt` 在 npm 打包白名单里，安装后的插件就近读取；`requirements.txt` 保留为两者合集，供手动安装。
+
+依赖是否就绪由**真实 import** 判定（不是"文件在不在"），所以一个装了却导入报错的包会被正确识别为缺失。
+
+> `zstandard` 也不能省：会话日志是 zstd 压缩的，缺了它记忆读写仍可用，但 sweeper、回填、`ingest` 和原文索引会全部失效。
+
+**运行时切到 mem0**：面板切换前会先检查 mem0 依赖。缺失时不会假装成功，而是启动后台安装并返回 409 与缺失的包名，装完再切一次即可；`GET /mem0/api/storage` 的 `deps` 字段能查到当前的安装状态。
+
+安装完成后**无需重启服务**：`pylibs/` 及其 `win32`、`win32/lib` 子目录在服务启动时就已加入 `sys.path`（无论目录当时是否存在），每次准备导入 mem0 前还会重新激活并清空导入缓存，因此运行中装好的包会被立刻发现。
+
+**自动迁移**：第一次以 `wiki` 后端运行、且 wiki 库还是空的时候，服务启动时会在后台把 mem0 里已有的记忆连同 `scope / project / session / about / created_at` 一起导入，结果记在 `data/storage.json` 的 `migration` 里，不会重复执行。
+
+依赖是后台安装的，可能与这次尝试赛跑；也可能你是以 `mem0` 启动、运行中才切到空 wiki。两种情况都由一个常驻检查覆盖：每 60 秒（`MEM0_MIGRATION_RETRY_SEC=0` 关闭）重新读取一次当前后端，遇到可重试的失败（mem0 未装、存储暂不可用）就继续尝试，直到库里有数据或迁移完成。
+
+上限按**真正发起的迁移尝试**计算（`MEM0_MIGRATION_MAX_ATTEMPTS`，默认 240 次，约 4 小时）；停留在 `mem0` 后端的时间不计入，所以切到 wiki 时仍有完整配额。想重来用 `mem0.cmd migrate --force`。
+
+> `expire`（过期时间）只在 `mem0` 后端可用；`wiki` 后端没有 TTL 概念，会直接提示。
 
 ---
 
@@ -30,8 +123,9 @@
 | mem0 | `mem0ai 2.2.1` |
 | Embedder | 任意 OpenAI 兼容的 embedding 端点（示例用 `bge-m3`，1024 维，多语言） |
 | LLM | 任意 OpenAI 兼容的 chat 端点（用于记忆事实提炼） |
-| 向量库 | Qdrant 本地模式（`data/qdrant`，无需 Docker） |
+| 向量库 | Qdrant 本地模式（`data/qdrant`，无需 Docker）；仅 `mem0` 后端使用 |
 | 历史库 | SQLite（`data/history.db`） |
+| wiki 索引 | SQLite FTS5 trigram（Python 自带，`data/wiki/index.db` 可删可重建） |
 
 ---
 
@@ -40,9 +134,9 @@
 ```
 ┌──────────────────────────── DeepSeek Harness ────────────────────────────┐
 │                                                                          │
-│  ┌──────────────────────┐        ┌────────────────────────────────────┐  │
+│  ├──────────────────────┐        ┌────────────────────────────────────┐  │
 │  │  Agent / 模型         │  tool  │  plugin/index.js（宿主插件）        │  │
-│  │  memory_* 四个工具 ◄──┼────────┤  · 注册工具，带 session/cwd 上下文  │  │
+│  │  memory_* 工具 ◄─────┼────────┤  · 注册工具，带 session/cwd 上下文  │  │
 │  │                      │        │  · 会话创建/每步注入分层人设        │  │
 │  └──────────────────────┘        │  · 挂 /mem0/api/* 管理接口          │  │
 │                                  │  · 写 live/<session>.json 供后端识别│  │
@@ -55,8 +149,11 @@
                        ┌─────────────────────────────────────────────────────┐
                        │  Python 回环服务  server/mem0_mcp_server.py          │
                        │  · HTTP 读写 /tools/*  · sweeper 线程  · 面板数据    │
-                       │                    ▼                                 │
-                       │  mem0 + Qdrant（本地） + SQLite history              │
+                       │  · storage_backend() 分发：wiki ↓ / mem0 ↓           │
+                       │        ┌──────────────────┴──────────────────┐       │
+                       │        ▼                                     ▼       │
+                       │  mem0_wiki.py（默认）              mem0 + Qdrant       │
+                       │  Markdown 文件 + FTS5 trigram      + embedding 接口    │
                        └─────────────────────────────────────────────────────┘
 ```
 
@@ -211,8 +308,37 @@ powershell -ExecutionPolicy Bypass -File .\install-to-dsh.ps1 -ProfilePath "$env
 | `memory_list(scope?, about?, limit?)` | 按时间列出记忆 |
 | `memory_add(text, scope?, about?)` | 新增一条记忆 |
 | `memory_delete(memory_id)` | 按 id 删除一条记忆 |
+| `memory_recall(query, token_budget?, scope?, about?)` | 检索后装配成**一段控制在 token 预算内**的上下文，可直接读 |
+| `memory_graph(memory_id)` | 看一条记忆的出链与反向链接（wiki 后端） |
+| `memory_health()` | 报告断链与孤立页面（wiki 后端） |
+| `memory_transcript(query?, limit?, include_all?)` | 搜索**原始对话轮次**（默认只读本会话） |
+| `memory_provenance(memory_id)` | 查一条记忆是**哪一轮对话**提炼出来的 |
+| `memory_save_query(question, answer, memory_ids?)` | 把一个问答存成 `queries/` 页面 |
 
 会话上下文（session / project）由宿主自动注入，**无需手动传 session 参数**。
+
+### 检索是怎么排序的
+
+`memory_search` 走三路召回再融合，不是单一关键词排序：
+
+| 路 | 做什么 |
+|---|---|
+| `keyword` | FTS5 trigram 子串匹配（中文天然可用）→ 词元前缀 LIKE → 单字 LIKE |
+| `graph` | 从关键词命中出发，沿 `[[双链]]` 加权遍历：正向 1.0 / 反向 0.8 / 二跳 0.5 |
+| `temporal` | 近 7 天的记忆，按 **CJK bigram 覆盖率** + 时间新鲜度打分 |
+
+三路结果用 **RRF（Reciprocal Rank Fusion，k=60）** 合并。每条结果都带：
+
+- `via`：被哪几路命中（`["keyword","graph"]`），排序可解释；
+- `strength`：**遗忘曲线**强度。记忆被检索一次就提升，久不使用按 `exp(-天后数 / (7 × ln(1+强度)))` 衰减；从未被检索过的记忆保持中性值 1.0，不会被惩罚。
+
+> bigram 只用在 temporal 那一路做覆盖率打分；主索引仍是 trigram 子串匹配，两者互补而不是替代。
+
+**缓存与链接解析**（对应 llmwiki 的 `Cache` 与 `LinkGraph`）：
+
+- 检索结果走 128 条 / 120 秒的 LRU 缓存，**任何写入都会立即让缓存失效**，所以不会读到过期结果。
+- `[[链接]]` 在**建立索引时**一次性解析成目标记忆 id，解析不到记为空（死链）。新写入的记忆会触发一次悬空链接的重新解析，所以「先写引用、后写目标」也能连上；删除目标会把相关边重新标记为死链。
+- `mem0.cmd health` 报告的断链、孤立页面都来自这张已解析的边表，不是每次查询时的模糊猜测。
 
 ### 侧边栏「记忆」面板
 
@@ -248,6 +374,15 @@ mem0.cmd backfill [--days 7] [--max-turns N]
 mem0.cmd gc [--grace 60] [--policy delete|delete-all|promote|keep] [--yes]
 mem0.cmd sessions | titles --ids a,b | panel | ingest --session ID
 mem0.cmd export data\backup.json | import data\backup.json
+
+> 导出会带上 `scope / project / session_id / about / source / turn / tags / created_at`。`wiki` 后端导入时全部还原；`mem0` 后端**无法还原 `created_at`**（写入时间由 mem0 自己决定），导入结果里的 `timestampsPreserved` 会明确反映这一点。
+mem0.cmd storage [--backend wiki|mem0] [--migrate]   # 查看 / 切换存储后端
+mem0.cmd migrate [--force]                           # 把 mem0 记忆导入 wiki
+mem0.cmd health                                      # wiki 断链 / 孤立页面
+mem0.cmd transcript [关键词] [--session ID] [--all]   # 搜索原始对话轮次
+mem0.cmd save-query "问题" --answer "回答"             # 存成 queries/ 页面
+mem0.cmd queries                                      # 列出保存的问答
+mem0.cmd schema                                       # 重新生成 SCHEMA.md
 ```
 
 ### HTTP API
@@ -255,6 +390,9 @@ mem0.cmd export data\backup.json | import data\backup.json
 回环服务（`127.0.0.1`，端口写在 `data/http-port.txt`，默认 8799）：
 
 - 内置只读：`GET /health`、`GET /panel`、`GET /list?...`
+- 后端与 wiki：`GET /storage`、`GET /wiki/page?id=`、`GET /wiki/graph?id=`、`GET /wiki/health`；`POST /storage`、`POST /migrate`、`POST /wiki/update`、`POST /wiki/sync`
+- 原始对话：`GET /transcript?q=&session=&project=&all=`、`GET /provenance?id=`
+- 缓存 / 文档 / 问答：`GET /cache`、`GET /schema`、`GET /queries`、`POST /queries`
 - 管理接口挂在 DSH web 服务的 `/mem0/api/*`：`panel` / `list` / `sessions` / `current` / `backfill/status`，以及 `POST add` / `delete` / `set` / `batch` / `persona` / `session-config` / `settings` / `gc` / `ingest` / `backfill`。
 
 ---
@@ -284,7 +422,21 @@ mem0.cmd export data\backup.json | import data\backup.json
 | `global` | 仅全局 |
 | `all` | **本项目所有会话** + 全局（不是全库） |
 
-要读另一个项目，须显式传 `project="<项目名>"`，此时不会混入当前会话记忆。该规则由后端 `_scopes_for()` 强制执行。
+要读另一个项目，须显式传 `project="<项目名>"`。该规则由后端 `_scopes_for()`（mem0）和 `_filters_for()`（wiki）强制执行，两套后端语义一致。
+
+> `all` 会读到同项目其他会话的记忆（正是它和 `auto` 的区别）；`memory_transcript` 的 `include_all` 同样只扩大到本项目，跨项目必须显式传 `project`。
+
+### 面板接口的安全边界
+
+`/mem0/api` 挂在 DSH 的 web 服务上，因此写操作受到三层约束：
+
+| 层 | 作用 |
+|---|---|
+| Host 校验 | 路由以 `auth` 函数注册，非 `127.0.0.1` / `localhost` / `[::1]` 的 Host 直接拒绝（挡住 DNS rebinding） |
+| 同源校验 | `POST` 等写操作要求 `Origin` 或 `Referer` 与 Host 一致，跨站页面无法代为触发 |
+| 输入约束 | 请求体上限 512 KB、只接受 `application/json`；会话 ID 必须匹配已知会话，项目 `cwd` 必须落在 DSH 实际运行的工作区内，`..` 与路径分隔符一律拒绝 |
+
+人设文件的路径由 `personaFile()` 基于上述校验结果拼出，未通过校验时返回空路径而不是写入。
 
 ### 自动提炼
 
@@ -328,11 +480,26 @@ dsh-mem0-memory-hub/
 │   └── node_modules/             # 运行时依赖（已扁平化，随包分发）
 ├── server/
 │   ├── mem0_mcp_server.py        # 回环 HTTP + 记忆实现 + sweeper
+│   ├── mem0_wiki.py              # wiki 后端：Markdown 存储 + FTS5 检索 + 双链
 │   ├── mem0_autosave.py          # 会话日志解码 / 轮次提炼 / gc
 │   ├── mem0_cli.py               # CLI + 面板数据装配
 │   ├── dsh_llm.py                # 读取 DSH 的 LLM 配置（零依赖 YAML 子集解析）
 │   ├── mem0_config.json          # use_dsh 开关 + 向量库配置（不含密钥）
-│   └── selftest_isolation.py     # 隔离自测脚本
+│   ├── selftest_isolation.py     # 隔离自测（带数据，两种后端都能跑）
+│   ├── selftest_wiki.py          # wiki 后端端到端自测
+│   ├── selftest_recall.py        # 多路检索 / 遗忘曲线 / 对话索引自测
+│   ├── selftest_wiki_extras.py   # 缓存 / 链接预解析 / SCHEMA / queries 自测
+│   ├── selftest_audit.py         # 回填归属 / 失败游标 / scope=all / 隔离 / GC / 导入导出
+│   ├── selftest_home.py          # config.home 贯通子进程、历史会话与工作区可见性
+│   ├── selftest_migrate_schema.py # 旧 index.db 升级后 turn/tags 回填
+│   ├── selftest_pylibs.py        # 运行中安装到 pylibs 的包可被服务发现
+│   ├── selftest_plugin.mjs       # 面板路由、请求安全边界、依赖判定、runCli 真实调用（node）
+│   ├── selftest_package.mjs      # 真实 npm pack：产物含全部依赖清单（node）
+│   ├── selftest_service.mjs      # 端口失效、身份校验与冷却（node）
+│   ├── selftest_recovery.mjs     # 请求失败后的重试：5xx/超时/冷启动（node）
+│   ├── selftest_restart.mjs      # 真实重启：同端口/不同端口、实例 token 校验（node）
+│   ├── selftest_launcher.mjs     # 两进程启动器（py.exe/venv 场景）的真实端到端验证（node）
+│   └── selftest_client_payload.mjs # 新建记忆弹窗的 scope/payload 规则（node）
 ├── sitepatch/sitecustomize.py    # 让 pip 在受限沙箱中可写
 ├── skill/SKILL.md                # 给 agent 的记忆使用技能
 ├── AGENTS-workspace.md           # 工作区约定示例（可并入自己的 AGENTS.md）

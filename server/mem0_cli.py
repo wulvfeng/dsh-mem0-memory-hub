@@ -17,6 +17,18 @@ _DIR_SIZE_CACHE = {"at": 0.0, "mb": 0.0}
 _PANEL_MEM_CACHE = {"at": 0.0, "user": "", "payload": None}
 
 
+def _wiki_backend() -> bool:
+    try:
+        return mem.storage_backend() == "wiki"
+    except AttributeError:
+        return False
+
+
+def _wiki_fetch():
+    """Every memory straight from the Markdown vault, already in row shape."""
+    return mem._wiki().list_everything(limit=100000)
+
+
 def _invalidate_panel_cache() -> None:
     _PANEL_MEM_CACHE["at"] = 0.0
     _PANEL_MEM_CACHE["payload"] = None
@@ -42,6 +54,8 @@ def _release_server_lock() -> None:
 
 
 def _fetch(user_id: str, attempts: int | None = None):
+    if _wiki_backend():
+        return _wiki_fetch()
     kwargs = {"attempts": attempts} if attempts else {}
     with mem.memory_session(**kwargs) as m:
         res = m.get_all(filters={"user_id": user_id}, top_k=FETCH_LIMIT)
@@ -64,6 +78,7 @@ def _stats_text(user, items=None) -> str:
     created = sorted(str(item.get("created_at") or "") for item in items)
     return json.dumps({
         "ok": True,
+        "backend": "wiki" if _wiki_backend() else "mem0",
         "total": len(items),
         "by_project": by_project,
         "by_source": by_source,
@@ -104,6 +119,16 @@ def _cached_store_mb() -> float:
 
 
 def _rows(user, project="", scope="all", about="all", contains="", limit=1000, session="", attempts=None):
+    if _wiki_backend():
+        items = mem._wiki().list_everything(
+            limit=100000,
+            contains=contains,
+            scope=scope,
+            about=about,
+            project=project,
+            session=session,
+        )
+        return [{**item} for item in items[:limit]]
     items = _fetch(user, attempts)
     hits = []
     for item in items:
@@ -284,6 +309,18 @@ def cmd_set(args) -> int:
         md["scope"] = args.scope
     if getattr(args, "about", ""):
         md["about"] = args.about
+    if _wiki_backend():
+        result = mem.wiki_update(str(args.id), text=args.text or None, patch=md or None)
+        if not result.get("ok"):
+            print(json.dumps(result, ensure_ascii=False))
+            return 1
+        patch = dict(md)
+        if args.text:
+            patch["memory"] = args.text
+        if patch:
+            _update_panel_cache({args.id: patch})
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     try:
         with mem.memory_session() as m:
             res = m.update(args.id, text=args.text or None, metadata=md or None)
@@ -341,6 +378,30 @@ def _update_panel_cache(patches_map: dict):
         pass
 
 
+def _delete_ids(target_ids):
+    """Delete by id through whichever backend is active; returns the count."""
+    deleted = 0
+    if _wiki_backend():
+        wiki = mem._wiki()
+        for tid in target_ids:
+            try:
+                if wiki.delete_memory(str(tid)):
+                    deleted += 1
+            except Exception:
+                pass
+        _purge_panel_cache(target_ids)
+        return deleted
+    with mem.memory_session() as m:
+        for tid in target_ids:
+            try:
+                m.delete(tid)
+                deleted += 1
+            except Exception:
+                pass
+    _purge_panel_cache(target_ids)
+    return deleted
+
+
 def cmd_rm(args) -> int:
     target_ids = list(dict.fromkeys((getattr(args, "ids", []) or []) + (getattr(args, "id", []) or [])))
     if target_ids:
@@ -349,15 +410,7 @@ def cmd_rm(args) -> int:
             print(json.dumps({"ok": True, "dry_run": True, "matched": len(target_ids), "sample": preview,
                               "hint": "re-run with --yes to delete"}, ensure_ascii=False, indent=2))
             return 0
-        deleted = 0
-        with mem.memory_session() as m:
-            for tid in target_ids:
-                try:
-                    m.delete(tid)
-                    deleted += 1
-                except Exception:
-                    pass
-        _purge_panel_cache(target_ids)
+        deleted = _delete_ids(target_ids)
         print(json.dumps({"ok": True, "deleted": deleted}, ensure_ascii=False, indent=2))
         return 0
 
@@ -384,41 +437,112 @@ def cmd_rm(args) -> int:
         print(json.dumps({"ok": True, "dry_run": True, "matched": len(targets), "sample": preview,
                           "hint": "re-run with --yes to delete"}, ensure_ascii=False, indent=2))
         return 0
-    deleted = 0
-    with mem.memory_session() as m:
-        for item in targets:
-            try:
-                m.delete(item["id"])
-                deleted += 1
-            except Exception:
-                pass
-    _purge_panel_cache([t["id"] for t in targets])
+    deleted = _delete_ids([t["id"] for t in targets])
     print(json.dumps({"ok": True, "deleted": deleted}, ensure_ascii=False, indent=2))
     return 0
 
 
+EXPORT_FIELDS = ("scope", "project", "session_id", "about", "source", "turn", "tags")
+
+
 def cmd_export(args) -> int:
     items = _fetch(args.user)
-    rows = [{"memory": i.get("memory"), "metadata": _meta(i), "created_at": i.get("created_at")} for i in items]
+    rows = []
+    for item in items:
+        meta = _meta(item)
+        row = {
+            "memory": item.get("memory"),
+            "created_at": item.get("created_at"),
+            "metadata": meta,
+        }
+        # Flatten the identity fields so an import does not have to guess
+        # which of them the destination store would otherwise recompute.
+        for key in EXPORT_FIELDS:
+            if meta.get(key) is not None:
+                row[key] = meta.get(key)
+        rows.append(row)
     with open(args.path, "w", encoding="utf-8") as fh:
-        json.dump({"user_id": args.user, "count": len(rows), "memories": rows}, fh, ensure_ascii=False, indent=1)
+        json.dump({"user_id": args.user, "count": len(rows), "memories": rows},
+                  fh, ensure_ascii=False, indent=1)
     print(json.dumps({"ok": True, "exported": len(rows), "path": args.path}, ensure_ascii=False))
     return 0
 
 
 def cmd_import(args) -> int:
+    """Recreate memories with their original identity and timestamps.
+
+    A plain add() lets the store recompute scope/project/session/about from
+    whatever is active right now, and drops created_at - so a backup restored
+    later would silently change ownership and lose its history. The import
+    therefore writes the recorded fields explicitly.
+    """
     with open(args.path, "r", encoding="utf-8") as fh:
         doc = json.load(fh)
-    added = 0
+    imported = 0
+    skipped = 0
+    failed = 0
+    lost_timestamps = [0]
+    wiki = mem._wiki() if _wiki_backend() else None
     for row in doc.get("memories") or []:
-        text = row.get("memory")
+        text = str(row.get("memory") or "").strip()
         if not text:
+            skipped += 1
             continue
-        out = mem.add(str(text), user_id=args.user, metadata=row.get("metadata") or {})
-        if '"ok": true' in out:
-            added += 1
-    print(json.dumps({"ok": True, "imported": added}, ensure_ascii=False))
-    return 0
+        meta = dict(row.get("metadata") or {})
+        for key in EXPORT_FIELDS:
+            if row.get(key) is not None:
+                meta[key] = row.get(key)
+        scope = str(meta.get("scope") or "project")
+        project = str(meta.get("project") or "")
+        session = str(meta.get("session_id") or "")
+        about = str(meta.get("about") or "user")
+        source = str(meta.get("source") or "")
+        created_at = row.get("created_at") or meta.get("created_at") or ""
+        tags = meta.get("tags") or []
+        if isinstance(tags, str):
+            tags = [t for t in tags.split(",") if t]
+        try:
+            if wiki is not None:
+                extra = {"source": source}
+                if created_at:
+                    extra["created_at"] = str(created_at)
+                if meta.get("turn") not in (None, ""):
+                    extra["turn"] = str(meta.get("turn"))
+                if tags:
+                    extra["tags"] = list(tags)
+                wiki.write_memory(text, scope=scope, project=project, session=session,
+                                  about=about, source=source, extra=extra)
+                imported += 1
+                continue
+            # mem0 assigns created_at itself on write and exposes no field to
+            # override it, so a restore through this branch keeps identity and
+            # tags but gets a fresh timestamp. The wiki backend preserves it.
+            metadata = dict(meta, scope=scope, project=project, session_id=session,
+                            about=about, source=source)
+            if tags:
+                metadata["tags"] = list(tags)
+            out = mem.add(str(text), user_id=args.user, metadata=metadata,
+                          session=session, project=project, scope=scope, about=about)
+            if '"ok": true' in out:
+                imported += 1
+                if created_at:
+                    lost_timestamps[0] += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+    if wiki is not None:
+        _purge_panel_cache([])
+    payload = {"ok": failed == 0, "imported": imported, "skipped": skipped,
+               "timestampsPreserved": wiki is not None}
+    if wiki is None and lost_timestamps[0]:
+        payload["timestampsPreserved"] = False
+        payload["warning"] = ("the mem0 backend cannot restore created_at; "
+                              + str(lost_timestamps[0]) + " memories were imported with a new timestamp")
+    if failed:
+        payload["failed"] = failed
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if failed == 0 else 1
 
 
 
@@ -571,17 +695,38 @@ def _session_index():
 
 
 def _header_cwd(path: str) -> str:
+    """The workspace a session was opened in, from its log header.
+
+    The header is not necessarily the first line (a session event is preceded
+    by other records), and a tiny read can stop mid-frame, so decompress a
+    bounded prefix with the streaming reader and scan lines until one names the
+    cwd. Returns "" rather than raising when the log is unreadable.
+    """
     try:
+        import io
         import zstandard as zstd
+    except ImportError:
+        return ""
+    try:
         with open(path, "rb") as fh:
-            chunk = fh.read(8192)
-        obj = zstd.ZstdDecompressor().decompressobj()
-        head = obj.decompress(chunk)
-        line = head.split(b"\n", 1)[0]
-        event = json.loads(line.decode("utf-8", "replace"))
-        return str(event.get("cwd") or "")
+            raw = fh.read(262144)
+        reader = zstd.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True)
+        head = reader.read().decode("utf-8", "replace")
     except Exception:
         return ""
+    for line in head.split("\n"):
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        cwd = (data or {}).get("cwd") or event.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            return cwd
+    return ""
 
 
 def _session_rows(counts, projects=None) -> list:
@@ -625,6 +770,65 @@ def cmd_sessions(args) -> int:
     return 0
 
 
+def _project_from_log(path: str) -> tuple[str, str]:
+    """The (cwd, project) a session log belongs to, read from its own header.
+
+    Ingest and backfill replay sessions that are usually NOT the one running
+    now, so the active project must never be used for them: the store would
+    otherwise file one project's history under another project's memories.
+    """
+    try:
+        events = _read_header_events(path)
+    except Exception:
+        return "", ""
+    for event in events:
+        if event.get("type") == "session":
+            data = event.get("data") or event
+            cwd = str(data.get("cwd") or "")
+            if cwd:
+                return cwd, os.path.basename(cwd.rstrip("\\/"))
+    return "", ""
+
+
+def _read_header_events(path: str) -> list:
+    """Just the events needed to find the session header (first few KB)."""
+    try:
+        import io
+        import zstandard as zstd
+        with open(path, "rb") as fh:
+            raw = fh.read(65536)
+        reader = zstd.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True)
+        text = reader.read().decode("utf-8", "replace")
+    except Exception:
+        return []
+    events = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            continue
+    return events
+
+
+def _write_turn_index(session_id: str, project: str, turn: dict,
+                      user: str, assistant: str, source: str) -> None:
+    """Project a successfully distilled turn into the transcript index."""
+    try:
+        if not _wiki_backend():
+            return
+        mem._wiki().record_turn(
+            session_id, project, turn.get("turn"), user, assistant,
+            start_seq=int(turn.get("start") or 0),
+            end_seq=int(turn.get("end") or 0),
+            source=source,
+        )
+    except Exception:
+        pass
+
+
 def cmd_ingest(args) -> int:
     session_id = args.session
     if not session_id:
@@ -640,30 +844,78 @@ def cmd_ingest(args) -> int:
     cursor = int(state.get(session_id, {}).get("last_end", -1))
     events = auto.read_events(info["path"])
     turns = auto.extract_turns(events, cursor)
+    # The session's own project, never the one that happens to be active now.
+    _cwd, project = _project_from_log(info["path"])
     limit = max(1, int(args.max_turns or 8))
     done = 0
+    skipped = 0
+    failed = 0
     for turn in turns[:limit]:
         user = "\n".join(turn["user"])[:auto.USER_MAX]
         assistant = "\n".join(turn["assistant"])[:auto.ASSISTANT_MAX]
-        state.setdefault(session_id, {})["last_end"] = turn["end"]
         if not auto.worth_remembering(user, assistant):
+            # Nothing worth storing: safe to move past this turn.
+            state.setdefault(session_id, {})["last_end"] = turn["end"]
             auto.save_state(state)
+            skipped += 1
             continue
         messages = []
         if user:
             messages.append({"role": "user", "content": user})
         if assistant:
             messages.append({"role": "assistant", "content": assistant})
-        result = mem.add(messages, session=session_id, scope="session",
+        result = mem.add(messages, user_id=_effective_user(args), session=session_id,
+                         project=project, scope="session",
                          metadata={"source": "ingest", "turn": turn.get("turn")})
         auto._log("ingest " + session_id[:20] + " turn " + str(turn.get("turn")) + " -> " + result[:80])
-        auto.save_state(state)
         if '"ok": true' not in result:
+            # Do NOT advance the cursor: this turn must be retried, otherwise a
+            # transient model/embedding failure loses it forever.
+            failed += 1
             break
+        _write_turn_index(session_id, project, turn, user, assistant, "ingest")
+        state.setdefault(session_id, {})["last_end"] = turn["end"]
+        auto.save_state(state)
         done += 1
-    print(json.dumps({"ok": True, "session": session_id, "turns": len(turns), "processed": done}, ensure_ascii=False))
-    return 0
+    payload = {
+        "ok": failed == 0,
+        "session": session_id,
+        "project": project,
+        "turns": len(turns),
+        "processed": done,
+        "skipped": skipped,
+    }
+    if failed:
+        payload["failed"] = failed
+        payload["error"] = "a turn failed to store; the cursor was left before it so it will be retried"
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if failed == 0 else 1
 
+
+
+def cmd_known(args) -> int:
+    """Known sessions and their workspaces, read from DSH's session logs.
+
+    The panel lists sessions straight from disk, so validating a persona write
+    against only the *active* agents rejects every archived-conversation or
+    older workspace the user legitimately wants to edit. This exposes the same
+    disk-derived view so the host can validate against it - without ever
+    trusting a caller-supplied path.
+    """
+    index = _session_index()
+    sessions = {}
+    workspaces = set()
+    for sid, info in index.items():
+        cwd = _header_cwd(info["path"]) or ""
+        sessions[sid] = {"cwd": cwd, "project": os.path.basename(cwd.rstrip("\\/")) if cwd else ""}
+        if cwd:
+            workspaces.add(cwd.replace("\\", "/").rstrip("/"))
+    print(json.dumps({
+        "ok": True,
+        "sessions": sessions,
+        "workspaces": sorted(workspaces),
+    }, ensure_ascii=False))
+    return 0
 
 
 def _write_status(path, payload):
@@ -672,6 +924,18 @@ def _write_status(path, payload):
             json.dump(payload, fh, ensure_ascii=False)
     except OSError:
         pass
+
+
+def _effective_user(args) -> str:
+    """The user a write should land under.
+
+    The panel spawns backfill detached with MEM0_USER_ID in the environment,
+    so an empty --user must fall back to that rather than to DEFAULT_USER.
+    """
+    value = str(getattr(args, "user", "") or "").strip()
+    if value:
+        return value
+    return str(os.environ.get("MEM0_USER_ID", "") or "").strip()
 
 
 def cmd_backfill(args) -> int:
@@ -726,6 +990,10 @@ def cmd_backfill(args) -> int:
         except Exception:
             status["doneSessions"] += 1
             continue
+        # Each session is filed under the project it was opened in. Using the
+        # active project here would move a whole project's history into a
+        # different project's memory space.
+        _cwd, project = _project_from_log(path)
         status["current"] = sid
         for turn in turns:
             if max_turns and processed >= max_turns:
@@ -735,23 +1003,33 @@ def cmd_backfill(args) -> int:
                 break
             user = "\n".join(turn["user"])[:auto.USER_MAX]
             assistant = "\n".join(turn["assistant"])[:auto.ASSISTANT_MAX]
+            if not auto.worth_remembering(user, assistant):
+                # Filtered out by the same threshold sweep uses: advance.
+                state.setdefault(sid, {})["last_end"] = turn["end"]
+                auto.save_state(state)
+                status["updatedAt"] = int(_time.time())
+                _write_status(status_path, status)
+                continue
+            messages = []
+            if user:
+                messages.append({"role": "user", "content": user})
+            if assistant:
+                messages.append({"role": "assistant", "content": assistant})
+            result = mem.add(messages, user_id=_effective_user(args), session=sid,
+                             project=project, scope="session",
+                             metadata={"source": "backfill", "turn": turn.get("turn")})
+            auto._log("backfill " + sid[:20] + " turn " + str(turn.get("turn")) + " -> " + result[:60])
+            if '"ok": true' not in result:
+                # Leave the cursor untouched so this turn is retried later.
+                status["state"] = "error"
+                status["error"] = "turn " + str(turn.get("turn")) + " failed to store; it will be retried"
+                _write_status(status_path, status)
+                return 1
+            _write_turn_index(sid, project, turn, user, assistant, "backfill")
             state.setdefault(sid, {})["last_end"] = turn["end"]
             auto.save_state(state)
-            if len(user) >= 8:
-                messages = []
-                if user:
-                    messages.append({"role": "user", "content": user})
-                if assistant:
-                    messages.append({"role": "assistant", "content": assistant})
-                result = mem.add(messages, session=sid, scope="session",
-                                 metadata={"source": "backfill", "turn": turn.get("turn")})
-                processed += 1
-                status["turns"] = processed
-                auto._log("backfill " + sid[:20] + " turn " + str(turn.get("turn")) + " -> " + result[:60])
-                if '"ok": true' not in result:
-                    status["state"] = "error"
-                    _write_status(status_path, status)
-                    return 1
+            processed += 1
+            status["turns"] = processed
             status["updatedAt"] = int(_time.time())
             _write_status(status_path, status)
         status["doneSessions"] += 1
@@ -802,6 +1080,19 @@ def cmd_promote(args) -> int:
         return 0
     done = 0
     patches = {}
+    if _wiki_backend():
+        wiki = mem._wiki()
+        for item in targets:
+            try:
+                if wiki.update_memory(str(item["id"]), patch={"scope": args.to}) is not None:
+                    done += 1
+                    patches[item["id"]] = {"scope": args.to}
+            except Exception:
+                pass
+        if patches:
+            _update_panel_cache(patches)
+        print(json.dumps({"ok": True, "promoted": done, "to": args.to}, ensure_ascii=False))
+        return 0
     with mem.memory_session() as m:
         for item in targets:
             md = dict(_meta(item))
@@ -836,6 +1127,10 @@ def cmd_expire(args) -> int:
         print(json.dumps({"ok": True, "dry_run": True, "matched": len(targets), "expire_on": when}, ensure_ascii=False))
         return 0
     done = 0
+    if _wiki_backend():
+        print(json.dumps({"ok": False, "error": "expiration dates need the mem0 backend; the wiki backend has no TTL"},
+                         ensure_ascii=False))
+        return 1
     with mem.memory_session() as m:
         for item in targets:
             try:
@@ -930,6 +1225,12 @@ def cmd_dedupe(args) -> int:
 
 
 def _live_sessions() -> set:
+    """Sessions whose log still exists AND that the user has not archived.
+
+    An archived session keeps its log file on disk, so testing the file alone
+    made every archived session look alive and the gc skipped it forever -
+    archived sessions are exactly what the delete/promote policies are for.
+    """
     home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
     base = os.path.join(home, "sessions")
     live = set()
@@ -943,7 +1244,7 @@ def _live_sessions() -> set:
                     live.add(session)
     except OSError:
         pass
-    return live
+    return live - _archived_sessions()
 
 
 def _archived_sessions() -> set:
@@ -981,12 +1282,22 @@ def _mem0_settings() -> dict:
         return {}
 
 
+def _gc_state_path() -> str:
+    """Bookkeeping location for gc's grace-period tracking.
+
+    MEM0_STATE_DIR lets a test (or a portable install) keep this out of the
+    real data directory.
+    """
+    base = os.environ.get("MEM0_STATE_DIR") or os.path.join(mem.ROOT, "data")
+    return os.path.join(base, "gc.json")
+
+
 def cmd_gc(args) -> int:
     policy = args.policy or _mem0_settings().get("onSessionDelete") or "delete"
     all_scopes = bool(args.all_scopes) or policy == "delete-all"
     live = _live_sessions()
     archived = _archived_sessions()
-    state_path = os.path.join(mem.ROOT, "data", "gc.json")
+    state_path = _gc_state_path()
     try:
         with open(state_path, "r", encoding="utf-8") as fh:
             state = json.load(fh) or {}
@@ -1007,6 +1318,21 @@ def cmd_gc(args) -> int:
         if scope != "session" and not all_scopes:
             continue
         stale.setdefault(sid, []).append(item)
+
+    # A session can leave a transcript index behind with no memory rows left
+    # (the memories were already deleted, or distillation never produced one).
+    # Those sessions are still dead and must be collected, so the transcript
+    # sessions join the same grace-period bookkeeping.
+    transcript_only = set()
+    try:
+        if _wiki_backend():
+            for row in mem._wiki().list_turn_sessions():
+                sid = str(row)
+                if sid and sid not in live and sid not in stale:
+                    transcript_only.add(sid)
+                    stale.setdefault(sid, [])
+    except Exception:
+        transcript_only = set()
 
     ready = {}
     for sid, rows in stale.items():
@@ -1047,6 +1373,39 @@ def cmd_gc(args) -> int:
 
     deleted = 0
     promoted = 0
+    if _wiki_backend():
+        wiki = mem._wiki()
+        for sid, rows in ready.items():
+            for item in rows:
+                try:
+                    if policy == "promote":
+                        if wiki.update_memory(str(item["id"]), patch={"scope": "project"}) is not None:
+                            promoted += 1
+                    elif wiki.delete_memory(str(item["id"])):
+                        deleted += 1
+                except Exception:
+                    pass
+        _purge_panel_cache([str(item["id"]) for rows in ready.values() for item in rows])
+        if policy != "promote" and ready:
+            # Prune transcripts for the sessions this run actually collected -
+            # never for sessions still inside the grace period. Using
+            # _live_sessions() as the allow-list deleted the transcript of any
+            # session that merely looked missing on its first sighting, before
+            # its memories were touched.
+            try:
+                wiki.drop_turns_for_sessions(list(ready.keys()))
+            except Exception:
+                pass
+        home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
+        for sid in ready:
+            for folder, ext in (("persona", ".md"), ("instructions", ".md")):
+                try:
+                    os.remove(os.path.join(home, "mem0", folder, sid + ext))
+                except OSError:
+                    pass
+        print(json.dumps({"ok": True, "policy": policy, "sessions": len(ready),
+                          "deleted": deleted, "promoted": promoted}, ensure_ascii=False))
+        return 0
     with mem.memory_session() as m:
         for sid, rows in ready.items():
             for item in rows:
@@ -1076,9 +1435,84 @@ def cmd_forget_all(args) -> int:
     if not args.yes:
         print(json.dumps({"ok": True, "dry_run": True, "hint": "re-run with --yes to delete every memory of this user"}, ensure_ascii=False))
         return 0
+    if _wiki_backend():
+        rows = mem._wiki().list_everything(limit=1000000)
+        deleted = _delete_ids([row["id"] for row in rows])
+        print(json.dumps({"ok": True, "deleted": deleted}, ensure_ascii=False, indent=2))
+        return 0
     with mem.memory_session() as m:
         res = m.delete_all(user_id=args.user)
     print(json.dumps({"ok": True, "result": res}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_migrate(args) -> int:
+    """Copy the existing mem0 store into the Markdown wiki."""
+    if mem.storage_backend() != "wiki":
+        print(json.dumps({"ok": True, "skipped": True,
+                          "reason": "the mem0 backend is active; set the backend to wiki first"},
+                         ensure_ascii=False))
+        return 0
+    result = mem.migrate_mem0_to_wiki(force=bool(getattr(args, "force", False)))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def cmd_storage(args) -> int:
+    """Show or switch the storage backend."""
+    if getattr(args, "backend", ""):
+        result = mem.save_storage_backend(args.backend)
+        if result.get("ok") and args.backend == "wiki" and getattr(args, "migrate", False):
+            result["migration"] = mem.ensure_wiki_migrated()
+        result["active"] = mem.storage_backend()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+    active = mem.storage_backend()
+    payload = {"ok": True, "backend": active, "settingsPath": mem._SETTINGS_PATH}
+    if active == "wiki":
+        payload["vault"] = mem._wiki()._root()
+        payload["stats"] = mem._wiki().stats()
+    payload["migration"] = mem._storage_settings().get("migration") or {}
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_wiki_health(args) -> int:
+    print(json.dumps(mem.wiki_health(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_transcript(args) -> int:
+    query = " ".join(getattr(args, "query", []) or [])
+    payload = mem.search_transcript(
+        query,
+        session=getattr(args, "session", "") or "",
+        project=getattr(args, "project", "") or "",
+        limit=int(getattr(args, "limit", 20) or 20),
+        include_all=bool(getattr(args, "all", False) or getattr(args, "project", "")),
+    )
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_queries(args) -> int:
+    print(json.dumps(mem.list_query_pages(int(getattr(args, "limit", 50) or 50)),
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_save_query(args) -> int:
+    question = " ".join(getattr(args, "question", []) or [])
+    answer = getattr(args, "answer", "") or ""
+    result = mem.save_query_page(question, answer,
+                                 project=getattr(args, "project", "") or "",
+                                 session=getattr(args, "session", "") or "")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def cmd_schema(args) -> int:
+    print(json.dumps(mem.ensure_schema(), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1135,6 +1569,14 @@ def legacy(argv) -> int:
         ("dedupe", cmd_dedupe, {}),
         ("panel", cmd_panel, {}),
         ("gc", cmd_gc, {}),
+        ("migrate", cmd_migrate, {}),
+        ("storage", cmd_storage, {}),
+        ("health", cmd_wiki_health, {}),
+        ("transcript", cmd_transcript, {}),
+        ("queries", cmd_queries, {}),
+        ("save-query", cmd_save_query, {}),
+        ("schema", cmd_schema, {}),
+        ("known", cmd_known, {}),
     ):
         sp = sub.add_parser(name, help=kwargs.get("help", name))
         sp.set_defaults(func=fn)
@@ -1143,7 +1585,10 @@ def legacy(argv) -> int:
                sub.choices["export"], sub.choices["import"], sub.choices["show"], sub.choices["set"],
                sub.choices["titles"], sub.choices["sessions"], sub.choices["ingest"],
                sub.choices["backfill"], sub.choices["promote"], sub.choices["expire"],
-               sub.choices["dedupe"], sub.choices["panel"], sub.choices["gc"]):
+               sub.choices["dedupe"], sub.choices["panel"], sub.choices["gc"],
+               sub.choices["migrate"], sub.choices["storage"], sub.choices["health"],
+               sub.choices["transcript"], sub.choices["queries"], sub.choices["save-query"],
+               sub.choices["schema"], sub.choices["known"]):
         sp.add_argument("--user", default="")
     sub.choices["ls"].add_argument("--project", default="")
     sub.choices["ls"].add_argument("--source", default="")
@@ -1190,10 +1635,28 @@ def legacy(argv) -> int:
     sub.choices["gc"].add_argument("--force", action="store_true")
     sub.choices["gc"].add_argument("--all-scopes", dest="all_scopes", action="store_true")
     sub.choices["dedupe"].add_argument("--yes", action="store_true")
+    sub.choices["migrate"].add_argument("--force", action="store_true",
+                                        help="re-run even when a previous migration finished")
+    sub.choices["migrate"].add_argument("--to", choices=["wiki"], default="wiki")
+    sub.choices["storage"].add_argument("--backend", choices=["wiki", "mem0"], default="",
+                                        help="switch the storage backend")
+    sub.choices["storage"].add_argument("--migrate", action="store_true",
+                                        help="with --backend wiki, copy mem0 memories first")
+    sub.choices["transcript"].add_argument("query", nargs="*", default=[])
+    sub.choices["transcript"].add_argument("--session", default="")
+    sub.choices["transcript"].add_argument("--project", default="")
+    sub.choices["transcript"].add_argument("--limit", type=int, default=20)
+    sub.choices["transcript"].add_argument("--all", action="store_true",
+                                           help="search outside the current session")
+    sub.choices["queries"].add_argument("--limit", type=int, default=50)
+    sub.choices["save-query"].add_argument("question", nargs="*", default=[])
+    sub.choices["save-query"].add_argument("--answer", default="")
+    sub.choices["save-query"].add_argument("--project", default="")
+    sub.choices["save-query"].add_argument("--session", default="")
 
     args = parser.parse_args(argv)
 
-    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc"):
+    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health", "transcript", "queries", "save-query", "schema", "known"):
         if not args.user:
             args.user = mem.DEFAULT_USER
         return args.func(args)

@@ -1,0 +1,7 @@
+# Minimum Python packages for the wiki (Markdown) backend.
+#
+# The wiki store itself is Markdown + SQLite from the standard library, but
+# reading DSH session logs needs zstandard: the sweeper, backfill, ingest and
+# the transcript index all decompress session.v4.jsonl.zstd. Without it the
+# memory tools still work while automatic capture silently fails.
+zstandard

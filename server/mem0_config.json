@@ -1,4 +1,7 @@
 {
+  "storage": {
+    "backend": "wiki"
+  },
   "llm": {
     "use_dsh": true,
     "provider": "openai",

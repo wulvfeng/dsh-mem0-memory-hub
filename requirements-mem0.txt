@@ -1,0 +1,7 @@
+# Extra packages for the mem0 (Qdrant + embeddings) backend.
+#
+# Installed on top of requirements-wiki.txt. Switching the storage backend to
+# mem0 at runtime triggers an install of exactly this set.
+mem0ai==2.2.1
+qdrant-client
+openai

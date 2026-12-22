@@ -10,18 +10,19 @@
  * plugin loads even when the harness package resolution changes.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import http from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, promises as fsPromises, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, promises as fsPromises, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
 import setup from './setup.cjs'
+import cliRunner from './cli-runner.cjs'
+import service from './service.cjs'
+import recovery from './request-recovery.cjs'
 
 export const name = 'dsh-mem0'
 export const inject = ['tools']
-const loopbackAgent = new http.Agent({ keepAlive: true, maxSockets: 8 })
 
 // Resolve the install root from this file's own location instead of a
 // hard-coded developer path. Layout: <root>/plugin/index.js + <root>/server/.
@@ -156,9 +157,47 @@ export function apply(ctx, config = {}) {
   let cachedPortAt = 0
   let installingDeps = false
   let mem0Child = null
+  // Identity of the instance the current child represents (see startService).
+  let serviceToken = ''
+  let serviceBackoffAt = 0
+  const SERVICE_BACKOFF_MS = 5000
 
-  function startService() {
-    if (mem0Child) return mem0Child
+  function serviceCoolingDown() {
+    return serviceBackoffAt > 0 && (Date.now() - serviceBackoffAt) < SERVICE_BACKOFF_MS
+  }
+
+  /**
+   * Environment for every Python child process.
+   *
+   * Delegates to cli-runner so the exact same construction is exercised by the
+   * tests: DSH_HOME must be set explicitly, because the Python side resolves
+   * sessions, persona files and settings from it and a plugin configured
+   * through config.home would otherwise read one directory while this process
+   * writes another. MEM0_USER_ID keeps writes and reads on the same user id.
+   */
+  function childEnv(extra) {
+    return cliRunner.buildChildEnv(process.env, home, config.userId, extra)
+  }
+
+  function startService(options) {
+    const force = Boolean(options && options.force)
+    // A running child is reused for the token of the instance it represents, so
+    // callers always receive `{ child, pid, token }` and never a bare handle.
+    if (mem0Child && !force) {
+      return { child: mem0Child, pid: mem0Child.pid || 0, token: serviceToken || '' }
+    }
+    if (mem0Child && force) {
+      // A restart was explicitly requested (the old port was proven dead) but
+      // the child handle still looks alive. Handing it back would not spawn
+      // anything, so the port file the caller just dropped would never be
+      // rewritten. Replace the process instead.
+      ctx.logger.warn('dsh-mem0: restarting memory service on request')
+      try { mem0Child.kill() } catch (error) { void error }
+      mem0Child = null
+      invalidatePort()
+      serviceBackoffAt = 0
+    }
+    if (serviceCoolingDown()) return null
     if ((pythonLooksAbsolute && !existsSync(pythonPath)) || !existsSync(serverPath)) {
       ctx.logger.warn('dsh-mem0: mem0 runtime missing (python=' + pythonPath + ', server=' + serverPath + ')')
       return null
@@ -166,29 +205,57 @@ export function apply(ctx, config = {}) {
     try {
       cachedPort = 0
       cachedPortAt = 0
+      // A fresh identity for this spawn. The pid cannot serve as one: on
+      // Windows `py.exe` and venv `python.exe` are launchers that exec a
+      // different interpreter, so the pid Node spawned is not the pid that
+      // answers /health. The token is handed to Python through the environment
+      // and travels with the process no matter how many launcher layers there
+      // are.
+      const instanceToken = randomUUID()
+      serviceToken = instanceToken
       const child = spawn(pythonPath, [serverPath], {
         cwd: root,
-        env: Object.assign({}, process.env, {
+        env: childEnv({
           MEM0_HTTP_ONLY: '1',
+          MEM0_INSTANCE_TOKEN: instanceToken,
           MEM0_DIR: join(root, 'data', 'home'),
-          ...(config.userId ? { MEM0_USER_ID: config.userId } : {}),
           ...(config.embedBaseUrl ? { MEM0_EMBED_BASE_URL: config.embedBaseUrl } : {}),
           ...(config.embedApiKey ? { MEM0_EMBED_API_KEY: config.embedApiKey } : {}),
           ...(config.embedModel ? { MEM0_EMBED_MODEL: config.embedModel } : {}),
           MEM0_TELEMETRY: 'False',
-          PYTHONUTF8: '1',
-          PYTHONIOENCODING: 'utf-8',
         }),
         stdio: 'ignore',
         windowsHide: true,
       })
+      // A crashed service must not leave a dead handle behind: clear it so the
+      // next request or poll can start a fresh process, and back off briefly so
+      // a service that dies on every start does not spin.
+      const died = function (reason) {
+        if (mem0Child !== child) return
+        mem0Child = null
+        // The instance identity dies with the process: a later restart mints a
+        // new token, and keeping this one would make the new service look like
+        // the old one.
+        serviceToken = ''
+        // The advertised port is meaningless now; leaving the file behind
+        // made every later request reuse a port with nothing behind it.
+        invalidatePort()
+        serviceBackoffAt = Date.now()
+        ctx.logger.warn('dsh-mem0: memory service exited (' + reason + '); will restart on next use')
+      }
       child.on('error', function (error) {
         ctx.logger.warn('dsh-mem0: mem0 service failed to start: ' + String(error))
+        died('spawn error')
+      })
+      child.on('exit', function (code, signal) {
+        died('code=' + code + (signal ? ' signal=' + signal : ''))
       })
       child.unref()
       mem0Child = child
       ctx.logger.info('dsh-mem0: started loopback memory service')
-      return child
+      // The token is what proves /health came from THIS spawn; `pid` is kept
+      // for logging only and must not be used for identity.
+      return { child: child, pid: child.pid || 0, token: instanceToken }
     } catch (error) {
       ctx.logger.warn('dsh-mem0: mem0 service spawn failed: ' + String(error))
       return null
@@ -196,16 +263,34 @@ export function apply(ctx, config = {}) {
   }
 
   let depTask = { status: 'idle', cancel: function () {} }
-  try {
+  let depStatus = { status: 'idle', backend: '', needed: [], error: '' }
+  function beginDeps(targetBackend, onReady) {
     depTask = setup.ensureDepsAsync({
       root,
+      backend: targetBackend,
       logger: ctx.logger,
       onReady: function (ok) {
         installingDeps = false
+        depStatus = Object.assign({}, depStatus, {
+          status: ok ? 'ready' : 'failed',
+          backend: targetBackend,
+          error: ok ? '' : (depStatus.error || 'dependency installation failed'),
+        })
         if (ok) startService()
+        if (typeof onReady === 'function') onReady(ok)
       },
     })
-    if (depTask.status === 'installing') installingDeps = true
+    depStatus = {
+      status: depTask.status,
+      backend: targetBackend,
+      needed: depTask.needed || [],
+      error: '',
+    }
+    installingDeps = depTask.status === 'installing'
+    return depTask
+  }
+  try {
+    beginDeps(setup.resolveBackend(root))
   } catch (error) {
     ctx.logger.warn('dsh-mem0: dependency setup failed: ' + String(error))
   }
@@ -218,52 +303,79 @@ export function apply(ctx, config = {}) {
     }
   }, 'dsh-mem0: mem0 service')
 
-  function memoryPort(forceFresh) {
-    const now = Date.now()
-    if (!forceFresh && cachedPort > 0 && now - cachedPortAt < 10000) return cachedPort
-    try {
-      const port = Number(readFileSync(join(root, 'data', 'http-port.txt'), 'utf8').trim())
-      if (Number.isFinite(port) && port > 0) {
-        cachedPort = port
-        cachedPortAt = now
-        return port
-      }
-      return 0
-    } catch (error) {
-      return 0
+  // Probe the embedding route once per launch so a broken endpoint shows up
+  // in the log before the first memory write fails.
+  function probeEmbeddingAtStartup() {
+    let tries = 0
+    const tick = function () {
+      tries += 1
+      if (tries > 12) return
+      httpJsonAll('/embed/status', 45000).then(function (doc) {
+        if (!doc) { setTimeout(tick, 1500); return }
+        const working = (doc.candidates || []).filter(function (c) { return c.ok })
+        if (doc.ok && working.length) {
+          debugLog('embed ready: ' + working.map(function (c) { return c.provider + '@' + (c.dims || '?') }).join(', '))
+          ctx.logger.info('dsh-mem0: embeddings ready via ' + working.map(function (c) { return c.provider }).join(', '))
+        } else {
+          debugLog('embed unavailable: ' + JSON.stringify((doc.candidates || []).map(function (c) { return { p: c.provider, ok: c.ok, e: (c.error || '').slice(0, 80) } })))
+          ctx.logger.warn('dsh-mem0: no embeddings endpoint works; open the memory panel settings to configure one')
+        }
+      })
     }
+    setTimeout(tick, 2500)
   }
 
-  function memoryRequest(path, payload, retried) {
-    return new Promise(function (resolve, reject) {
-      if (installingDeps) {
-        return resolve({ ok: false, error: 'mem0 Python dependencies are installing in the background; please retry shortly.' })
-      }
-      const port = memoryPort(!!retried)
-      if (!port) return reject(new Error('mem0 service is not ready'))
-      const body = JSON.stringify(payload || {})
-      const req = http.request({
-        host: '127.0.0.1', port: port, path: path, method: 'POST', timeout: 30000,
-        agent: loopbackAgent,
-        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
-      }, function (res) {
-        let raw = ''
-        res.setEncoding('utf8')
-        res.on('data', function (chunk) { raw += chunk })
-        res.on('end', function () {
-          try { resolve(JSON.parse(raw)) } catch (error) { reject(error) }
-        })
-      })
-      req.on('timeout', function () { req.destroy(new Error('mem0 service timed out')) })
-      req.on('error', function (err) {
-        cachedPort = 0
-        if (!retried && err && err.code === 'ECONNREFUSED') {
-          return memoryRequest(path, payload, true).then(resolve, reject)
-        }
-        reject(err)
-      })
-      req.write(body)
-      req.end()
+  probeEmbeddingAtStartup()
+
+  const PORT_FILE = join(root, 'data', 'http-port.txt')
+
+  // Port bookkeeping lives in service.cjs so the crash-recovery rules are the
+  // ones the tests execute. cachedPort/cachedPortAt stay as mirrors for the
+  // rest of this file (retry paths reference the port a request just used).
+  const portState = service.createPortState({
+    portFile: PORT_FILE,
+    cooldownMs: SERVICE_BACKOFF_MS,
+  })
+
+  /**
+   * Forget the port a dead service advertised.
+   *
+   * The file is written by the Python process and outlives it, so trusting it
+   * made ensureService() hand back a port nothing was listening on - and a
+   * restart never happened. Removing it plus clearing the cache is what makes
+   * the next ensureService() actually start a process.
+   */
+  function invalidatePort() {
+    portState.invalidate()
+    cachedPort = 0
+    cachedPortAt = 0
+  }
+
+  function memoryPort(forceFresh) {
+    const port = portState.read(!!forceFresh)
+    cachedPort = port
+    cachedPortAt = port ? Date.now() : 0
+    return port
+  }
+
+  function memoryRequest(path, payload) {
+    if (installingDeps) {
+      return Promise.resolve({ ok: false, error: 'mem0 Python dependencies are installing in the background; please retry shortly.' })
+    }
+    // Delegates to request-recovery.cjs: one request, one verified-port retry.
+    // The retry uses the port recovery just proved healthy, even when it is the
+    // same number (a service restarting in place is the common case), and never
+    // invalidates that port again.
+    return recovery.requestWithRecovery({
+      path: path,
+      method: 'POST',
+      body: payload || {},
+      timeoutMs: 30000,
+      ensure: function () { return ensureReady() },
+      recover: function (stalePort) { return recoverService(stalePort) },
+    }).then(function (result) {
+      if (result.ok && result.doc) return result.doc
+      throw new Error(result.error || 'mem0 service is not ready')
     })
   }
 
@@ -380,42 +492,27 @@ export function apply(ctx, config = {}) {
   const python = pythonPath
   const cli = join(root, 'server', 'mem0_cli.py')
 
+  // Delegates to cli-runner so the shipped argument construction is the one
+  // the tests execute. See buildCliArgs for why --user follows the subcommand.
   function runCli(args, cwd) {
-    return new Promise((resolve) => {
-      try {
-        const child = spawn(python, [cli, ...args], {
-          cwd: cwd || root,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: Object.assign({}, process.env, { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }),
-        })
-        let out = ''
-        const timer = setTimeout(function () {
-          try { child.kill() } catch (error) { void error }
-        }, 90000)
-        child.stdout.on('data', (chunk) => { out += chunk })
-        child.stderr.on('data', () => {})
-        child.on('error', (error) => { clearTimeout(timer); resolve({ ok: false, error: String(error) }) })
-        child.on('close', () => {
-          clearTimeout(timer)
-          const at = out.indexOf('{')
-          if (at === -1) return resolve({ ok: false, error: 'no json from cli' })
-          try {
-            resolve(JSON.parse(out.slice(at)))
-          } catch (error) {
-            resolve({ ok: false, error: 'bad json: ' + String(error) })
-          }
-        })
-      } catch (error) {
-        resolve({ ok: false, error: String(error) })
-      }
+    return cliRunner.runCliProcess({
+      python: python,
+      cliPath: cli,
+      args: args,
+      userId: config.userId,
+      home: home,
+      cwd: cwd || root,
+      baseEnv: process.env,
     })
   }
 
 
 
-  const settingsPath = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'mem0', 'session-settings.json')
-  const globalSettingsPath = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'mem0', 'settings.json')
+  // Everything below reads the home the plugin was actually configured with.
+  // Using process.env.DSH_HOME here made the panel write to one directory
+  // while persona injection read from another.
+  const settingsPath = join(home, 'mem0', 'session-settings.json')
+  const globalSettingsPath = join(home, 'mem0', 'settings.json')
 
   function readSettings() {
     try { return JSON.parse(readFileSync(globalSettingsPath, 'utf8')) } catch (error) { return {} }
@@ -436,11 +533,20 @@ export function apply(ctx, config = {}) {
   }
 
   function personaFile(scope, cwd, session, kind) {
-    const home = process.env.DSH_HOME || join(homedir(), '.dsh')
     const base = kind === 'instructions' ? 'instructions' : 'persona'
     if (scope === 'global') return join(home, 'mem0', base + '.global.md')
-    if (scope === 'project' && cwd) return join(cwd, '.dsh', base + '.md')
-    if (scope === 'session' && session) return join(home, 'mem0', base, session + '.md')
+    if (scope === 'project') {
+      // A project persona lives in the workspace itself, so the workspace has
+      // to be one this plugin knows about; otherwise a caller could aim the
+      // write at any directory.
+      if (!validCwd(cwd)) return ''
+      return join(String(cwd).replace(/[\\/]+$/, ''), '.dsh', base + '.md')
+    }
+    if (scope === 'session') {
+      const id = safeSessionFileName(session)
+      if (!id) return ''
+      return join(home, 'mem0', base, id + '.md')
+    }
     return ''
   }
 
@@ -495,63 +601,145 @@ export function apply(ctx, config = {}) {
 
   function httpPort(forceFresh) { return memoryPort(forceFresh) }
 
-  function httpJson(path, timeoutMs) {
-    return new Promise(function (resolve) {
-      const port = httpPort()
-      if (!port) return resolve(null)
-      const req = http.get({ host: '127.0.0.1', port: port, path: path, agent: loopbackAgent, timeout: timeoutMs || 20000 }, function (res) {
-        let body = ''
-        res.setEncoding('utf8')
-        res.on('data', function (chunk) { body += chunk })
-        res.on('end', function () {
-          try {
-            const doc = JSON.parse(body)
-            resolve(doc && doc.ok ? doc : null)
-          } catch (error) {
-            resolve(null)
-          }
-        })
-      })
-      req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { cachedPort = 0; resolve(null) })
+  /**
+   * Make sure a loopback service is listening, restarting it if it died.
+   *
+   * Every panel path goes through the httpJson* helpers, not just the memory
+   * tools, so restarting only inside memoryRequest left the whole panel dead
+   * after a crash. This is the single place that (re)starts it, with a short
+   * cooldown so a service that cannot start does not spin.
+   */
+  /**
+   * Make sure a loopback service is listening, restarting it if it died.
+   *
+   * Every panel path goes through the httpJson* helpers, not just the memory
+   * tools, so restarting only inside memoryRequest left the whole panel dead
+   * after a crash. `stalePort` is the port a failed request had just used; it
+   * is dropped so the restart does not simply reuse it.
+   */
+  function ensureService(stalePort) {
+    if (installingDeps) return 0
+    if (stalePort) invalidatePort()
+    const port = memoryPort(!!stalePort)
+    if (port && !stalePort) return port
+    if (serviceCoolingDown()) return 0
+    try { startService() } catch (error) { void error }
+    return memoryPort(true)
+  }
+
+  /**
+   * Recovery used by the request paths after a connection failure.
+   *
+   * Unlike the synchronous ensureService() this verifies the advertised port
+   * actually accepts connections (a port file outlives the process that wrote
+   * it), then restarts through service.ensureService so the cooldown and probe
+   * rules are the ones the test exercises.
+   */
+  async function recoverService(stalePort) {
+    if (installingDeps) return 0
+    const next = await service.ensureService({
+      state: portState,
+      stalePort: stalePort || 0,
+      // Identity comes from the per-spawn token that /health echoes, not from
+      // the pid: on Windows py.exe and venv shims exec a different interpreter,
+      // so the pid Node spawned never matches.
+      //
+      // expectToken is the token of the child we are ALREADY attached to, so an
+      // existing port is reused only when it is that same instance. Anything
+      // else on the port - an orphaned earlier process, or an unrelated local
+      // service - is invalidated and replaced by a fresh child.
+      verify: { timeoutMs: 2000, expectToken: serviceToken || '' },
+      start: function (info) {
+        // force=true only when a stale port was proven dead: then the running
+        // child has to be replaced, otherwise it returns the old handle and no
+        // new port file is ever written.
+        try { return startService({ force: Boolean(info && info.force) }) } catch (error) { return null }
+      },
+    })
+    cachedPort = next
+    cachedPortAt = next ? Date.now() : 0
+    serviceBackoffAt = portState.coolingDown() ? Date.now() : 0
+    return next
+  }
+
+  /**
+   * Asynchronous first-port acquisition.
+   *
+   * The synchronous ensureService() starts a process and returns immediately,
+   * but a just-spawned Python service has not written its port file yet, so it
+   * usually returns 0. That made the first request after a crash fail and only
+   * the second one succeed. Here the same start+wait+health loop that recovery
+   * uses is applied, so a single request can wait out a cold start.
+   */
+  async function ensureReady() {
+    if (installingDeps) return 0
+    const port = await service.ensureService({
+      state: portState,
+      stalePort: 0,
+      // Same rule as recovery: only the instance we already own may be reused.
+      // With no child (cold start) the token is empty, so identityMatches
+      // rejects whatever sits on the port and a fresh child is started.
+      verify: { timeoutMs: 2000, expectToken: serviceToken || '' },
+      start: function () {
+        try { return startService() } catch (error) { return null }
+      },
+    })
+    cachedPort = port
+    cachedPortAt = port ? Date.now() : 0
+    return port
+  }
+
+  /**
+   * Shared GET helper.
+   *
+   * `raw` resolves the parsed body even when it reports ok:false; the
+   * ok-filtering variant is what most callers want.
+   *
+   * A connection failure means the service died between choosing the port and
+   * using it. That is retried exactly once, after invalidating the stale port
+   * and restarting - the same recovery memoryRequest uses - so a crash does
+   * not permanently break the panel.
+   */
+  // Both helpers delegate to request-recovery.cjs so the panel and the memory
+  // tools share one retry rule: any verified port is retried once, including
+  // the same number.
+  function httpGetJson(path, timeoutMs, raw) {
+    return recovery.requestWithRecovery({
+      path: path,
+      method: 'GET',
+      timeoutMs: timeoutMs || 20000,
+      ensure: function () { return ensureReady() },
+      recover: function (stalePort) { return recoverService(stalePort) },
+    }).then(function (result) {
+      if (!result.ok || !result.doc) return null
+      if (raw) return result.doc
+      return result.doc.ok ? result.doc : null
     })
   }
 
-  function httpJsonPost(path, data, timeoutMs) {
-    return new Promise(function (resolve) {
-      const port = httpPort()
-      if (!port) return resolve(null)
-      const payload = Buffer.from(JSON.stringify(data || {}), 'utf8')
-      const req = http.request({
-        host: '127.0.0.1',
-        port: port,
-        path: path,
-        method: 'POST',
-        agent: loopbackAgent,
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          'content-length': payload.length,
-        },
-        timeout: timeoutMs || 20000,
-      }, function (res) {
-        let body = ''
-        res.setEncoding('utf8')
-        res.on('data', function (chunk) { body += chunk })
-        res.on('end', function () {
-          try {
-            const doc = JSON.parse(body)
-            resolve(doc && doc.ok ? doc : null)
-          } catch (error) {
-            resolve(null)
-          }
-        })
-      })
-      req.on('timeout', function () { req.destroy(); resolve(null) })
-      req.on('error', function () { cachedPort = 0; resolve(null) })
-      req.write(payload)
-      req.end()
+  /** Shared POST helper with the same recovery semantics. */
+  function httpPostJson(path, data, timeoutMs, raw) {
+    return recovery.requestWithRecovery({
+      path: path,
+      method: 'POST',
+      body: data || {},
+      timeoutMs: timeoutMs || 20000,
+      ensure: function () { return ensureReady() },
+      recover: function (stalePort) { return recoverService(stalePort) },
+    }).then(function (result) {
+      if (!result.ok || !result.doc) return null
+      if (raw) return result.doc
+      return result.doc.ok ? result.doc : null
     })
   }
+
+  // The four helpers below differ only in whether they filter by ok and in
+  // the HTTP method; all of them go through ensureService so a crashed
+  // service is restarted no matter which panel action notices it first.
+  function httpJsonAll(path, timeoutMs) { return httpGetJson(path, timeoutMs, true) }
+  function httpJson(path, timeoutMs) { return httpGetJson(path, timeoutMs, false) }
+  function httpJsonPostAll(path, data, timeoutMs) { return httpPostJson(path, data, timeoutMs, true) }
+  function httpJsonPost(path, data, timeoutMs) { return httpPostJson(path, data, timeoutMs, false) }
 
   const deletedTombstones = new Map() // id -> expireTimestamp (ms)
 
@@ -883,7 +1071,8 @@ export function apply(ctx, config = {}) {
 
   function readSessionTitles() {
     try {
-      const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+      // Same home the rest of the plugin uses: reading $DSH_HOME here made
+      // titles disappear whenever the install was configured via config.home.
       const doc = JSON.parse(readFileSync(join(home, 'storages', 'session_projcache.json'), 'utf8'))
       const sessions = (doc && doc.tables && doc.tables.sessions) || {}
       const out = {}
@@ -899,29 +1088,270 @@ export function apply(ctx, config = {}) {
 
   function send(res, status, body) {
     const text = JSON.stringify(body)
-    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    })
     res.end(text)
+  }
+
+  // --- request safety ----------------------------------------------------
+  //
+  // /mem0/api is reachable from the DSH page, so every mutation has to be
+  // distinguishable from a drive-by request made by some other page or a
+  // local process. Three cheap checks cover that:
+  //   1. a Host allowlist (a rebound DNS name never matches),
+  //   2. an Origin/Referer check for state-changing methods (cross-site
+  //      forms and fetches always carry a foreign Origin),
+  //   3. a content-type and size cap on the body.
+  // The route is registered with an auth function that applies rule 1 to the
+  // whole prefix, so even reads from a foreign origin are refused.
+
+  const MAX_BODY_BYTES = 512 * 1024
+
+  function headerValue(req, name) {
+    const raw = req.headers[name]
+    return Array.isArray(raw) ? String(raw[0] || '') : String(raw || '')
+  }
+
+  function hostAllowed(req) {
+    const host = headerValue(req, 'host').toLowerCase()
+    if (!host) return false
+    // Strip the port; IPv6 literals keep their brackets.
+    const name = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]
+    return name === '127.0.0.1' || name === 'localhost' || name === '[::1]' || name === '::1'
+  }
+
+  /** Same-origin check for state-changing requests. */
+  function originAllowed(req) {
+    const origin = headerValue(req, 'origin')
+    if (origin) {
+      try {
+        const parsed = new URL(origin)
+        return parsed.host.toLowerCase() === headerValue(req, 'host').toLowerCase()
+      } catch {
+        return false
+      }
+    }
+    // No Origin: fall back to Referer, which a browser always sends for
+    // cross-site <img>/<form> style requests we care about.
+    const referer = headerValue(req, 'referer')
+    if (referer) {
+      try {
+        const parsed = new URL(referer)
+        return parsed.host.toLowerCase() === headerValue(req, 'host').toLowerCase()
+      } catch {
+        return false
+      }
+    }
+    // Neither header: a non-browser caller (CLI, test) on loopback.
+    return true
   }
 
   function readBody(req) {
     return new Promise((resolve) => {
+      const type = headerValue(req, 'content-type').toLowerCase()
+      // README documents "application/json only": a missing type is refused
+      // too, not just a wrong one. Every caller in the panel sends JSON.
+      if (!type.includes('application/json')) {
+        resolve({ error: 'unsupported content-type (application/json required)', status: 415 })
+        req.resume()
+        return
+      }
+      let size = 0
       let raw = ''
-      req.on('data', (chunk) => { raw += chunk })
+      let failed = false
+      req.on('data', (chunk) => {
+        if (failed) return
+        size += chunk.length
+        if (size > MAX_BODY_BYTES) {
+          failed = true
+          resolve({ error: 'request body too large', status: 413 })
+          req.destroy()
+          return
+        }
+        raw += chunk
+      })
       req.on('end', () => {
+        if (failed) return
         try { resolve(raw ? JSON.parse(raw) : {}) } catch { resolve({}) }
       })
+      req.on('error', () => { if (!failed) resolve({}) })
     })
+  }
+
+  // --- path and identity validation --------------------------------------
+  //
+  // personaFile() builds a filesystem path out of caller-supplied values, so
+  // each value is constrained before it can reach join(): a session must be a
+  // known id, and a cwd must be a workspace DSH itself created a session in.
+
+  const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+  /**
+   * Sessions and workspaces recorded on disk, refreshed lazily.
+   *
+   * Validating only against active agents rejects historical sessions the
+   * panel legitimately lists (an archived conversation, or a workspace no
+   * longer open). The disk index is the same source the panel's session list
+   * comes from, so both sides agree on what "known" means.
+   */
+  const diskKnown = { at: 0, sessions: new Map(), workspaces: [], pending: null }
+  const DISK_KNOWN_TTL_MS = 30000
+
+  async function refreshDiskKnown() {
+    if (diskKnown.pending) return diskKnown.pending
+    diskKnown.pending = (async function () {
+      let data = null
+      try {
+        data = await runCli(['known'])
+      } catch (error) { void error }
+      if (!data || !data.ok) {
+        // Fall back to the session titles projection so a broken CLI does not
+        // disable persona editing entirely.
+        const sessions = new Map()
+        for (const id of Object.keys(readSessionTitles())) sessions.set(id, { cwd: '', project: '' })
+        diskKnown.sessions = sessions
+        diskKnown.workspaces = []
+        diskKnown.at = Date.now()
+        return diskKnown
+      }
+      const sessions = new Map()
+      const workspaces = new Set()
+      for (const [id, info] of Object.entries(data.sessions || {})) {
+        sessions.set(String(id), {
+          cwd: String((info && info.cwd) || ''),
+          project: String((info && info.project) || ''),
+        })
+        if (info && info.cwd) workspaces.add(String(info.cwd).replace(/[\\/]+$/, ''))
+      }
+      diskKnown.sessions = sessions
+      diskKnown.workspaces = [...workspaces]
+      diskKnown.at = Date.now()
+      return diskKnown
+    })().finally(function () { diskKnown.pending = null })
+    return diskKnown.pending
+  }
+
+  /** Ensure the disk view is warm; never throws. */
+  async function warmDiskKnown() {
+    if (Date.now() - diskKnown.at < DISK_KNOWN_TTL_MS) return diskKnown
+    try { await refreshDiskKnown() } catch (error) { void error }
+    return diskKnown
+  }
+
+  function knownSessions() {
+    const ids = new Set(diskKnown.sessions.keys())
+    try {
+      for (const agent of (ctx.agents && ctx.agents.list()) || []) {
+        const id = agent && agent.session && agent.session.header && agent.session.header.id
+        if (id) ids.add(String(id))
+      }
+    } catch (error) { void error }
+    if (lastActiveSession) ids.add(String(lastActiveSession))
+    return ids
+  }
+
+  function knownCwds() {
+    const dirs = new Set(diskKnown.workspaces)
+    try {
+      for (const agent of (ctx.agents && ctx.agents.list()) || []) {
+        const header = agent && agent.session && agent.session.header
+        if (header && header.cwd) dirs.add(String(header.cwd).replace(/[\\/]+$/, ''))
+      }
+    } catch (error) { void error }
+    return dirs
+  }
+
+  /** Project names this plugin has seen, from active agents or disk sessions. */
+  function knownProjects() {
+    const names = new Set()
+    try {
+      for (const agent of (ctx.agents && ctx.agents.list()) || []) {
+        const cwd = agent && agent.session && agent.session.header && agent.session.header.cwd
+        if (cwd) names.add(String(cwd).replace(/[\\/]+$/, '').split(/[\\/]/).pop())
+      }
+    } catch (error) { void error }
+    for (const entry of diskKnown.sessions.values()) {
+      if (entry && entry.project) names.add(entry.project)
+    }
+    return names
+  }
+
+  /** The project of the session that most recently ran a step. */
+  function currentProject() {
+    try {
+      for (const agent of (ctx.agents && ctx.agents.list()) || []) {
+        const header = agent && agent.session && agent.session.header
+        if (header && String(header.id) === String(lastActiveSession) && header.cwd) {
+          return String(header.cwd).replace(/[\\/]+$/, '').split(/[\\/]/).pop()
+        }
+      }
+    } catch (error) { void error }
+    return ''
+  }
+
+  /** A session id may only be used when this plugin has seen that session. */
+  function validSessionId(value) {
+    const text = String(value || '')
+    if (!SESSION_ID_RE.test(text)) return false
+    return knownSessions().has(text)
+  }
+
+  /**
+   * Weaker rule for reading a session's persona back for display: the id must
+   * be syntactically safe (it becomes a file name), but it may belong to a
+   * session that is no longer running - the panel still lists those.
+   */
+  function safeSessionFileName(value) {
+    const text = String(value || '')
+    return SESSION_ID_RE.test(text) ? text : ''
+  }
+
+  /** Only workspace roots DSH is actually running are writable. */
+  function validCwd(value) {
+    const text = String(value || '')
+    if (!text || text.includes('\u0000')) return false
+    if (text.split(/[\\/]/).includes('..')) return false
+    const normalized = text.replace(/[\\/]+$/, '')
+    const candidates = knownCwds()
+    if (candidates.size === 0) return false
+    for (const known of candidates) {
+      if (normalized === known) return true
+      // A subdirectory of a known workspace is still inside it.
+      if (normalized.startsWith(known + '/') || normalized.startsWith(known + '\\')) {
+        if (!normalized.split(/[\\/]/).includes('..')) return true
+      }
+    }
+    return false
   }
 
   ctx.inject(['webServer'], (scope) => {
     scope.effect(() => scope.webServer.register({
       kind: 'prefix',
       path: '/mem0/api',
-      auth: 'anonymous',
+      // The webServer admits a request by asking this selector; a foreign
+      // Host header (DNS rebinding) is refused before the handler runs.
+      auth: function (request) {
+        const headers = request && request.headers
+        const host = headers && (typeof headers.get === 'function'
+          ? String(headers.get('host') || '')
+          : String(headers.host || ''))
+        const name = host.toLowerCase()
+        const bare = name.startsWith('[') ? name.slice(0, name.indexOf(']') + 1) : name.split(':')[0]
+        const local = bare === '127.0.0.1' || bare === 'localhost' || bare === '[::1]' || bare === '::1'
+        return local ? 'anonymous' : 'deny'
+      },
       handler: async (req, res) => {
         try {
           const url = new URL(req.url, 'http://127.0.0.1')
           const path = url.pathname.replace(/^\/mem0\/api/, '')
+          const method = String(req.method || 'GET').toUpperCase()
+          // State-changing calls must come from the DSH page itself.
+          if (method !== 'GET' && method !== 'HEAD' && !originAllowed(req)) {
+            return send(res, 403, { ok: false, error: 'cross-origin request refused' })
+          }
           if (path === '/stats') {
             const data = await runCli(config.userId ? ['stats', '--user', config.userId] : ['stats'])
             return send(res, data.ok ? 200 : 500, data)
@@ -945,12 +1375,14 @@ export function apply(ctx, config = {}) {
                   return send(res, 200, { ok: true, alreadyRunning: true })
                 }
               } catch (error) { void error }
+              // Backfill must run with the same home and user as the panel:
+              // a detached process gets no other chance to learn them.
               const child = spawn(python, [cli, 'backfill'], {
                 cwd: root,
                 detached: true,
                 stdio: 'ignore',
                 windowsHide: true,
-                env: Object.assign({}, process.env, { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }),
+                env: childEnv(),
               })
               child.unref()
               return send(res, 200, { ok: true, started: true })
@@ -977,12 +1409,17 @@ export function apply(ctx, config = {}) {
 
           if (path === '/add' && req.method === 'POST') {
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             if (!body.text) return send(res, 400, { ok: false, error: 'text required' })
             const args = ['add', String(body.text)]
             if (body.scope) args.push('--scope', String(body.scope))
             if (body.about) args.push('--about', String(body.about))
             if (body.project) args.push('--project', String(body.project))
-            if (body.session) args.push('--session', String(body.session))
+            // Without an explicit session the store has to guess one from the
+            // live marker, which can silently turn "this session only" into a
+            // project-wide memory. The panel always knows the session, so use it.
+            const session = body.session ? String(body.session) : (lastActiveSession || '')
+            if (session) args.push('--session', session)
             const data = await runCli(args)
             invalidatePanel()
             return send(res, data.ok ? 200 : 500, data)
@@ -1001,13 +1438,21 @@ export function apply(ctx, config = {}) {
               })
             }
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             if (!body.session) return send(res, 400, { ok: false, error: 'session required' })
+            // Writing a persona is a mutation: the session must be one this
+            // install has a record of (running now, or on disk from before).
+            await warmDiskKnown()
+            if (!validSessionId(body.session)) {
+              return send(res, 400, { ok: false, error: 'unknown session' })
+            }
             const writes = [
               [personaFile('session', '', body.session, 'persona'), String(body.persona || '')],
               [personaFile('session', '', body.session, 'instructions'), String(body.instructions || '')],
             ]
             let ok = true
             for (const [file, value] of writes) {
+              if (!file) { ok = false; continue }
               try {
                 mkdirSync(dirname(file), { recursive: true })
                 writeFileSync(file, value, 'utf8')
@@ -1029,6 +1474,17 @@ export function apply(ctx, config = {}) {
               return send(res, 200, { ok: true, scope: scope, path: file, text: body })
             }
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            // A project persona is written into a workspace directory, so the
+            // directory must be one this install has a session for - including
+            // projects that are no longer open.
+            await warmDiskKnown()
+            if (body.scope === 'project' && !validCwd(body.cwd)) {
+              return send(res, 400, { ok: false, error: 'cwd is not a known workspace' })
+            }
+            if (body.scope === 'session' && !validSessionId(body.session)) {
+              return send(res, 400, { ok: false, error: 'unknown session' })
+            }
             const file = personaFile(body.scope, body.cwd, body.session, body.kind)
             if (!file) return send(res, 400, { ok: false, error: 'bad scope' })
             let ok = true
@@ -1039,6 +1495,16 @@ export function apply(ctx, config = {}) {
               ok = false
             }
             return send(res, ok ? 200 : 500, { ok: ok, path: file })
+          }
+          if (path === '/embed/status') {
+            const data = await httpJsonAll('/embed/status', 120000)
+            return send(res, data ? 200 : 500, data || { ok: false, error: 'embedding probe failed' })
+          }
+          if (path === '/embed/config' && req.method === 'POST') {
+            const body = await readBody(req)
+            const data = await httpJsonPostAll('/embed/config', body, 60000)
+            if (data && data.ok) invalidatePanel()
+            return send(res, data && data.ok ? 200 : 500, data || { ok: false, error: 'save failed' })
           }
           if (path === '/settings') {
             if (req.method === 'GET') {
@@ -1224,6 +1690,126 @@ export function apply(ctx, config = {}) {
             refreshPanel().catch(function () {})
             return send(res, (data && data.ok) ? 200 : 500, data || { ok: false })
           }
+          // --- wiki backend surface used by the panel --------------------
+          //
+          // These are thin proxies onto the loopback service, which owns the
+          // backend switch, the vault and the transcript index. Reporting 404
+          // here left the panel guessing: it fell back to "unknown backend",
+          // hid the per-memory page/transcript buttons and could not switch.
+
+          if (path === '/storage') {
+            if (req.method === 'POST') {
+              const body = await readBody(req)
+              if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+              const target = String(body.backend || '').toLowerCase()
+              if (target !== 'wiki' && target !== 'mem0') {
+                return send(res, 400, { ok: false, error: 'backend must be wiki or mem0' })
+              }
+              // Switching to mem0 needs packages the wiki backend never
+              // installed. Check them before flipping: a switch that reported
+              // success while the store could not open would lose every write.
+              if (target === 'mem0') {
+                const plan = setup.planInstall({ root, pylibs: join(root, 'pylibs'), backend: 'mem0' })
+                if (!plan.ok) {
+                  if (plan.status === 'missing-python') {
+                    return send(res, 409, {
+                      ok: false,
+                      error: 'mem0 后端需要 Python 3.10+，当前没有可用的解释器',
+                      needed: [], status: 'missing-python',
+                    })
+                  }
+                  if (installingDeps) {
+                    return send(res, 409, {
+                      ok: false,
+                      error: '正在安装 mem0 依赖，请稍候再切换',
+                      needed: plan.needed, status: 'installing',
+                    })
+                  }
+                  // Kick off the install and tell the panel exactly what and why.
+                  beginDeps('mem0')
+                  return send(res, 409, {
+                    ok: false,
+                    error: 'mem0 后端需要额外依赖，正在后台安装：'
+                      + Object.values(plan.missing || {}).flat().join(', ')
+                      + '。安装完成后再次切换即可。',
+                    needed: plan.needed,
+                    missing: plan.missing || {},
+                    status: 'installing',
+                    deps: depStatus,
+                  })
+                }
+              }
+              const data = await httpJsonPostAll('/storage', body, 30000)
+              if (data && data.ok) invalidatePanel()
+              return send(res, data ? 200 : 502, data || { ok: false, error: 'storage switch failed' })
+            }
+            const data = await httpJsonAll('/storage', 15000)
+            const payload = data || { ok: false, error: 'storage unavailable' }
+            payload.deps = depStatus
+            payload.installing = installingDeps
+            return send(res, data ? 200 : 502, payload)
+          }
+          if (path === '/migrate' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            // Migration opens the old mem0 store; give it room to finish.
+            const data = await httpJsonPostAll('/migrate', { force: body.force === true }, 120000)
+            if (data && data.ok) invalidatePanel()
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'migration failed' })
+          }
+          if (path === '/wiki/page') {
+            const id = url.searchParams.get('id') || ''
+            if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return send(res, 400, { ok: false, error: 'bad id' })
+            const data = await httpJsonAll('/wiki/page?id=' + encodeURIComponent(id), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'page unavailable' })
+          }
+          if (path === '/wiki/graph') {
+            const id = url.searchParams.get('id') || ''
+            if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return send(res, 400, { ok: false, error: 'bad id' })
+            const data = await httpJsonAll('/wiki/graph?id=' + encodeURIComponent(id), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'graph unavailable' })
+          }
+          if (path === '/wiki/health') {
+            const data = await httpJsonAll('/wiki/health', 30000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'health unavailable' })
+          }
+          if (path === '/cache') {
+            const data = await httpJsonAll('/cache', 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'cache unavailable' })
+          }
+          if (path === '/transcript') {
+            // The panel may only widen a transcript search to its own project.
+            let project = url.searchParams.get('project') || ''
+            if (project && !knownProjects().has(project)) project = ''
+            const passthrough = new URLSearchParams()
+            for (const key of ['q', 'session', 'limit']) {
+              const value = url.searchParams.get(key)
+              if (value) passthrough.set(key, value)
+            }
+            if (project) passthrough.set('project', project)
+            if ((url.searchParams.get('all') || '') === '1' && currentProject()) {
+              passthrough.set('project', currentProject())
+            }
+            const data = await httpJsonAll('/transcript?' + passthrough.toString(), 30000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'transcript unavailable' })
+          }
+          if (path === '/provenance') {
+            const id = url.searchParams.get('id') || ''
+            if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return send(res, 400, { ok: false, error: 'bad id' })
+            const data = await httpJsonAll('/provenance?id=' + encodeURIComponent(id), 20000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'provenance unavailable' })
+          }
+          if (path === '/queries') {
+            if (req.method === 'POST') {
+              const body = await readBody(req)
+              if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+              const data = await httpJsonPostAll('/queries', body, 30000)
+              return send(res, data ? 200 : 502, data || { ok: false, error: 'save failed' })
+            }
+            const data = await httpJsonAll('/queries?limit=' + encodeURIComponent(url.searchParams.get('limit') || '50'), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'queries unavailable' })
+          }
+
           return send(res, 404, { ok: false, error: 'unknown endpoint' })
         } catch (error) {
           return send(res, 500, { ok: false, error: String(error) })

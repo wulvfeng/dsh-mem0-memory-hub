@@ -1,0 +1,1926 @@
+"""Markdown-wiki storage backend for the dsh-mem0 memory tools.
+
+One memory is one Markdown file with YAML-ish frontmatter. Retrieval uses
+SQLite FTS5 with the trigram tokenizer, which makes Chinese search work
+without any vectorizer, embedding endpoint, model download or external
+service: the store is a directory the user can read and edit directly.
+
+Layout under ``<root>/data/wiki``::
+
+    wiki/
+      session/<project>/<session>/<memory-id>.md
+      project/<project>/<memory-id>.md
+      global/<memory-id>.md
+      index.db                     # FTS5 + wikilink edges (disposable)
+      .lock                        # writer lock marker
+
+The three scopes are also three directories, so a project directory can be
+opened or deleted on its own and nothing ever leaks across projects: a read
+filter is a path prefix plus a session equality, enforced here rather than
+left to the caller.
+
+Every file carries its source of truth in the frontmatter (scope, project,
+session, about, timestamps). ``index.db`` is only a cache: delete it and the
+next query rebuilds it from the Markdown files.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import re
+import sqlite3
+import threading
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+SCOPES = ("session", "project", "global")
+ABOUTS = ("user", "agent")
+
+# Frontmatter keys written in a fixed order so a diff stays readable.
+META_ORDER = ("id", "scope", "project", "session", "about", "turn", "created_at", "updated_at", "source", "tags")
+
+
+_WRITE_LOCK = threading.RLock()
+
+
+# --------------------------------------------------------------------------
+# paths and ids
+# --------------------------------------------------------------------------
+
+def _root() -> str:
+    """Vault directory; MEM0_WIKI_DIR wins so a test can use a temp vault."""
+    value = os.environ.get("MEM0_WIKI_DIR", "")
+    if value:
+        return os.path.abspath(value)
+    return os.path.join(ROOT, "data", "wiki")
+
+
+def _safe_segment(value: str, fallback: str = "_") -> str:
+    """Turn a project/session id into one directory name.
+
+    Windows forbids \\ / : * ? " < > | in file names and DSH session ids are
+    opaque, so everything unsafe collapses to '-'. The mapping does not need to
+    be reversible: the true value is stored in each file's frontmatter.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return fallback
+    text = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", text)
+    text = text.strip(" .-")
+    if not text:
+        return fallback
+    return text[:80]
+
+
+def _memory_id() -> str:
+    return uuid.uuid4().hex[:20]
+
+
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
+def _valid_id(memory_id: str) -> bool:
+    return bool(memory_id) and bool(_ID_RE.match(str(memory_id)))
+
+
+def _dir_for(scope: str, project: str, session: str) -> str:
+    base = _root()
+    if scope == "global":
+        return os.path.join(base, "global")
+    if scope == "project":
+        return os.path.join(base, "project", _safe_segment(project, "default"))
+    return os.path.join(base, "session", _safe_segment(project, "default"), _safe_segment(session, "orphan"))
+
+
+def _find_path(memory_id: str) -> str:
+    """Locate a memory file by id without knowing its scope."""
+    if not _valid_id(memory_id):
+        return ""
+    base = _root()
+    stem = str(memory_id) + ".md"
+    for scope in SCOPES:
+        if scope == "global":
+            candidate = os.path.join(base, "global", stem)
+            if os.path.isfile(candidate):
+                return candidate
+            continue
+        top = os.path.join(base, scope)
+        if not os.path.isdir(top):
+            continue
+        if scope == "project":
+            try:
+                buckets = os.listdir(top)
+            except OSError:
+                continue
+            for bucket in buckets:
+                candidate = os.path.join(top, bucket, stem)
+                if os.path.isfile(candidate):
+                    return candidate
+            continue
+        try:
+            buckets = os.listdir(top)
+        except OSError:
+            continue
+        for bucket in buckets:
+            sub = os.path.join(top, bucket)
+            try:
+                sessions = os.listdir(sub)
+            except OSError:
+                continue
+            for sess in sessions:
+                candidate = os.path.join(sub, sess, stem)
+                if os.path.isfile(candidate):
+                    return candidate
+    return ""
+
+
+# --------------------------------------------------------------------------
+# frontmatter
+# --------------------------------------------------------------------------
+
+def _yaml_quote(value: str) -> str:
+    text = str(value)
+    if not text:
+        return '""'
+    if re.search(r'[:#\n"\'\\]', text) or text != text.strip() or text.lower() in ("true", "false", "null"):
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+    return text
+
+
+def _yaml_unquote(value: str) -> str:
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        body = text[1:-1]
+        return body.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+    if len(text) >= 2 and text[0] == text[-1] == "'":
+        return text[1:-1].replace("''", "'")
+    return text
+
+
+def parse_markdown(text: str) -> tuple[dict, str]:
+    """Split a memory file into (metadata, body). Never raises on bad input."""
+    meta: dict = {}
+    body = text
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            block = text[3:end]
+            body = text[end + 4:]
+            if body.startswith("\n"):
+                body = body[1:]
+            for line in block.splitlines():
+                line = line.rstrip()
+                if not line or line.startswith("#") or ":" not in line:
+                    continue
+                key, _, raw = line.partition(":")
+                key = key.strip()
+                if key == "tags":
+                    inner = raw.strip()
+                    if inner.startswith("[") and inner.endswith("]"):
+                        meta["tags"] = [
+                            _yaml_unquote(part) for part in inner[1:-1].split(",") if part.strip()
+                        ]
+                    elif inner:
+                        meta["tags"] = [_yaml_unquote(inner)]
+                    continue
+                meta[key] = _yaml_unquote(raw)
+    return meta, body.strip("\n")
+
+
+def render_markdown(meta: dict, body: str) -> str:
+    lines = ["---"]
+    written = set()
+    for key in META_ORDER:
+        if key not in meta:
+            continue
+        written.add(key)
+        value = meta[key]
+        if key == "tags":
+            tags = [str(t) for t in (value or []) if str(t).strip()]
+            lines.append("tags: [" + ", ".join(_yaml_quote(t) for t in tags) + "]")
+        else:
+            lines.append(key + ": " + _yaml_quote(value))
+    for key, value in meta.items():
+        if key in written or value in (None, ""):
+            continue
+        if isinstance(value, (dict, list)):
+            continue
+        lines.append(str(key) + ": " + _yaml_quote(value))
+    lines.append("---")
+    lines.append("")
+    return "\n".join(lines) + str(body).strip("\n") + "\n"
+
+
+# --------------------------------------------------------------------------
+# index
+# --------------------------------------------------------------------------
+
+_DB_NAME = "index.db"
+
+
+def _db_path() -> str:
+    return os.path.join(_root(), _DB_NAME)
+
+
+def _connect() -> sqlite3.Connection:
+    os.makedirs(_root(), exist_ok=True)
+    conn = sqlite3.connect(_db_path(), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    _ensure_schema(conn)
+    return conn
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS memories (
+            id          TEXT PRIMARY KEY,
+            path        TEXT NOT NULL,
+            scope       TEXT NOT NULL,
+            project     TEXT NOT NULL DEFAULT '',
+            session     TEXT NOT NULL DEFAULT '',
+            about       TEXT NOT NULL DEFAULT 'user',
+            body        TEXT NOT NULL DEFAULT '',
+            source      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT '',
+            updated_at  TEXT NOT NULL DEFAULT '',
+            mtime       REAL NOT NULL DEFAULT 0,
+            strength    REAL NOT NULL DEFAULT 1.0,
+            last_hit    REAL NOT NULL DEFAULT 0,
+            turn        TEXT NOT NULL DEFAULT '',
+            tags        TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    # Older vaults grew the index before these columns existed. Adding them in
+    # place keeps the index usable, but ALTER fills the new columns with '' and
+    # sync_index only re-reads files whose mtime changed - so an existing vault
+    # would keep losing turn/tags forever. The backfill below repairs that.
+    added = False
+    for column in ("turn", "tags"):
+        try:
+            conn.execute("ALTER TABLE memories ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''")
+            added = True
+        except sqlite3.OperationalError:
+            pass
+    if added:
+        # The ALTER filled every existing row with ''. Re-read the Markdown so
+        # the columns come back from frontmatter; doing it here means a plain
+        # read (not just an explicit rebuild) repairs an upgraded vault.
+        backfill_frontmatter_columns(conn)
+    # trigram keeps CJK substring search exact without any tokenizer model.
+    try:
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
+            "body, project, session, tags, tokenize='trigram')"
+        )
+    except sqlite3.OperationalError:
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
+            "body, project, session, tags, tokenize='unicode61 remove_diacritics 2')"
+        )
+    # Edges are resolved once at index time: `resolved` holds the target memory
+    # id when the link could be matched, and is NULL when it dangles. Storing
+    # the resolution (instead of guessing per query) keeps recall deterministic
+    # and makes `health` report real dead links rather than heuristics.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS links ("
+        " src TEXT NOT NULL, dst TEXT NOT NULL, target TEXT,"
+        " PRIMARY KEY (src, dst))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS links_dst ON links(dst)")
+    conn.execute("CREATE INDEX IF NOT EXISTS links_target ON links(target)")
+    # Raw conversation turns, indexed beside the memories they produced.
+    # The transcripts themselves stay in DSH's own session logs; this table is
+    # the searchable projection, so a memory can be traced back to the exact
+    # turn it came from without storing the conversation twice.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS turns (
+            session     TEXT NOT NULL,
+            project     TEXT NOT NULL DEFAULT '',
+            turn        INTEGER NOT NULL DEFAULT 0,
+            start_seq   INTEGER NOT NULL DEFAULT 0,
+            end_seq     INTEGER NOT NULL DEFAULT 0,
+            user_text   TEXT NOT NULL DEFAULT '',
+            assistant   TEXT NOT NULL DEFAULT '',
+            source      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (session, turn)
+        )
+        """
+    )
+    try:
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5("
+            "user_text, assistant, tokenize='trigram')"
+        )
+    except sqlite3.OperationalError:
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5("
+            "user_text, assistant, tokenize='unicode61 remove_diacritics 2')"
+        )
+    conn.execute("CREATE INDEX IF NOT EXISTS turns_session ON turns(session)")
+    conn.execute("CREATE INDEX IF NOT EXISTS turns_created ON turns(created_at)")
+    conn.commit()
+
+
+_LINK_RE = re.compile(r"\[\[([^\[\]|#]{1,120})(?:[|#][^\[\]]*)?\]\]")
+
+# Shortest link text allowed to resolve by prefix; anything shorter must match
+# a memory id or a whole body exactly, otherwise it stays a dead link.
+_MIN_PREFIX_LINK = 6
+
+
+def extract_links(body: str) -> list[str]:
+    return sorted({m.strip() for m in _LINK_RE.findall(body or "") if m.strip()})
+
+
+def _resolve_target(conn: sqlite3.Connection, target: str, self_id: str = "") -> str:
+    """Map a [[link]] to a memory id: exact id, exact body, then a unique prefix.
+
+    Returns "" when nothing matches. The prefix rule only applies when exactly
+    one memory starts with the link text: a shared prefix is ambiguous, and
+    guessing there would silently connect a link to an unrelated memory, which
+    is worse than showing it as a dead link.
+    """
+    target = str(target or "").strip()
+    if not target:
+        return ""
+    if _valid_id(target):
+        row = conn.execute("SELECT id FROM memories WHERE id = ?", (target,)).fetchone()
+        if row is not None:
+            return str(row["id"])
+    row = conn.execute("SELECT id FROM memories WHERE body = ? LIMIT 1", (target,)).fetchone()
+    if row is not None:
+        return str(row["id"])
+    # Prefix matching is a convenience for "link by the start of the sentence",
+    # not a search engine: a two-character link would match almost anything, so
+    # require enough text before trusting a prefix.
+    if len(target) < _MIN_PREFIX_LINK:
+        return ""
+    # Escape LIKE wildcards so a memory containing '%' cannot match everything.
+    prefix = target.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = conn.execute(
+        "SELECT id FROM memories WHERE body LIKE ? ESCAPE '\\' LIMIT 2",
+        (prefix + "%",),
+    ).fetchall()
+    if len(rows) == 1:
+        return str(rows[0]["id"])
+    return ""
+
+
+def _write_links(conn: sqlite3.Connection, memory_id: str, body: str) -> int:
+    """Replace this memory's outgoing edges, resolving each target now."""
+    conn.execute("DELETE FROM links WHERE src = ?", (memory_id,))
+    resolved = 0
+    for dst in extract_links(body):
+        target = _resolve_target(conn, dst, memory_id)
+        if target == memory_id:
+            target = ""  # self-links are useless in a graph
+        conn.execute(
+            "INSERT OR IGNORE INTO links (src, dst, target) VALUES (?, ?, ?)",
+            (memory_id, dst, target or None),
+        )
+        if target:
+            resolved += 1
+    return resolved
+
+
+def relink_all(conn: sqlite3.Connection | None = None) -> int:
+    """Re-resolve dangling links; a newly written memory can satisfy old links.
+
+    Cheap because only rows with target IS NULL are retried, and it is skipped
+    entirely when nothing dangles.
+    """
+    own = conn is None
+    conn = _connect() if own else conn
+    try:
+        rows = conn.execute("SELECT src, dst FROM links WHERE target IS NULL").fetchall()
+        fixed = 0
+        for row in rows:
+            target = _resolve_target(conn, str(row["dst"]), str(row["src"]))
+            if target and target != row["src"]:
+                conn.execute("UPDATE links SET target = ? WHERE src = ? AND dst = ?",
+                             (target, row["src"], row["dst"]))
+                fixed += 1
+        if fixed and own:
+            conn.commit()
+        return fixed
+    finally:
+        if own:
+            conn.close()
+
+
+def backfill_frontmatter_columns(conn: sqlite3.Connection) -> int:
+    """Re-read every indexed file and refresh turn/tags from its frontmatter.
+
+    Called right after a column is added: the files themselves were never
+    modified, so the mtime-based sync would skip them and the new columns would
+    stay empty forever.
+    """
+    rows = conn.execute("SELECT id, path FROM memories").fetchall()
+    updated = 0
+    for row in rows:
+        path = str(row["path"] or "")
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                meta, _body = parse_markdown(fh.read())
+        except OSError:
+            continue
+        tags = meta.get("tags") or []
+        if not isinstance(tags, list):
+            tags = [str(tags)]
+        tag_text = ",".join(str(t) for t in tags if str(t).strip())
+        turn = str(meta.get("turn") or "")
+        conn.execute("UPDATE memories SET turn = ?, tags = ? WHERE id = ?",
+                     (turn, tag_text, str(row["id"])))
+        updated += 1
+    if updated:
+        conn.commit()
+    return updated
+
+
+def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: float) -> None:
+    memory_id = str(meta.get("id") or "")
+    if not memory_id:
+        return
+    scope = str(meta.get("scope") or "project")
+    raw_tags = meta.get("tags") or []
+    if not isinstance(raw_tags, list):
+        raw_tags = [str(raw_tags)]
+    tag_text = ",".join(str(t) for t in raw_tags if str(t).strip())
+    conn.execute(
+        """
+        INSERT INTO memories (id, path, scope, project, session, about, body, source,
+                              created_at, updated_at, mtime, turn, tags)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            path=excluded.path, scope=excluded.scope, project=excluded.project,
+            session=excluded.session, about=excluded.about, body=excluded.body,
+            source=excluded.source, created_at=excluded.created_at,
+            updated_at=excluded.updated_at, mtime=excluded.mtime,
+            turn=excluded.turn, tags=excluded.tags
+        """,
+        (
+            memory_id,
+            path,
+            scope,
+            str(meta.get("project") or ""),
+            str(meta.get("session") or ""),
+            str(meta.get("about") or "user"),
+            body,
+            str(meta.get("source") or ""),
+            str(meta.get("created_at") or ""),
+            str(meta.get("updated_at") or ""),
+            mtime,
+            str(meta.get("turn") or ""),
+            tag_text,
+        ),
+    )
+    tags = raw_tags
+    conn.execute("DELETE FROM memories_fts WHERE rowid = (SELECT rowid FROM memories WHERE id = ?)", (memory_id,))
+    conn.execute(
+        "INSERT INTO memories_fts (rowid, body, project, session, tags) "
+        "SELECT rowid, ?, ?, ?, ? FROM memories WHERE id = ?",
+        (
+            body,
+            str(meta.get("project") or ""),
+            str(meta.get("session") or ""),
+            " ".join(str(t) for t in tags),
+            memory_id,
+        ),
+    )
+    conn.execute("DELETE FROM links WHERE src = ?", (memory_id,))
+    _write_links(conn, memory_id, body)
+
+
+def _all_files() -> list[tuple[str, str, float]]:
+    """(path, scope, mtime) for every memory file in the vault."""
+    base = _root()
+    out: list[tuple[str, str, float]] = []
+    if not os.path.isdir(base):
+        return out
+    for dirpath, _dirnames, filenames in os.walk(base):
+        for name in filenames:
+            if not name.endswith(".md"):
+                continue
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, base)
+            scope = rel.split(os.sep, 1)[0]
+            if scope not in SCOPES:
+                continue
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            out.append((path, scope, mtime))
+    return out
+
+
+def _index_stale(conn: sqlite3.Connection) -> bool:
+    """True when the vault changed since the last sync."""
+    try:
+        known = {row["path"]: row["mtime"] for row in conn.execute("SELECT path, mtime FROM memories")}
+    except sqlite3.OperationalError:
+        return True
+    seen = set()
+    for path, _scope, mtime in _all_files():
+        seen.add(path)
+        known_mtime = known.get(path)
+        if known_mtime is None or abs(float(known_mtime) - mtime) > 1e-6:
+            return True
+    return len(seen) != len(known)
+
+
+# Re-entry guard for sync_index. It must be per thread: the HTTP server runs
+# handlers on separate threads, and a process-wide flag made thread B get
+# "unchanged" (and therefore a stale index) whenever thread A was mid-sync.
+_SYNC_LOCAL = threading.local()
+
+
+def _sync_busy() -> bool:
+    return bool(getattr(_SYNC_LOCAL, "busy", False))
+
+
+def _set_sync_busy(value: bool) -> None:
+    _SYNC_LOCAL.busy = value
+
+
+def sync_index(force: bool = False) -> dict:
+    """Bring index.db in line with the Markdown files. Cheap when unchanged."""
+    # Guard against re-entry: several helpers called from inside a sync
+    # (write_schema, stats) would otherwise call straight back into it.
+    if _sync_busy():
+        return {"ok": True, "changed": 0, "unchanged": True, "reentrant": True}
+    _set_sync_busy(True)
+    try:
+        return _sync_index_inner(force)
+    finally:
+        _set_sync_busy(False)
+
+
+def _sync_index_inner(force: bool = False) -> dict:
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+
+            if not force and not _index_stale(conn):
+                return {"ok": True, "changed": 0, "unchanged": True}
+            current = {}
+            scopes: dict[str, str] = {}
+            for path, file_scope, mtime in _all_files():
+                current[path] = mtime
+                scopes[path] = file_scope
+            rows = {row["path"]: row for row in conn.execute("SELECT id, path, mtime FROM memories")}
+            removed = [p for p in rows if p not in current]
+            for path in removed:
+                memory_id = str(rows[path]["id"])
+                conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+                conn.execute("DELETE FROM links WHERE src = ?", (memory_id,))
+                # Edges pointing at the removed memory become dead links again,
+                # exactly as if delete_memory() had been used.
+                conn.execute("UPDATE links SET target = NULL WHERE target = ?", (memory_id,))
+            changed = 0
+            for path, mtime in current.items():
+                old = rows.get(path)
+                if old is not None and abs(float(old["mtime"]) - mtime) <= 1e-6:
+                    continue
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        text = fh.read()
+                except OSError:
+                    continue
+                meta, body = parse_markdown(text)
+                meta.setdefault("id", os.path.splitext(os.path.basename(path))[0])
+                # A file edited by hand can carry anything: normalise the scope
+                # from the directory it actually lives in, and skip empty pages
+                # so a half-written file cannot become an empty memory.
+                meta["scope"] = scopes.get(path, "project")
+                if not str(body).strip():
+                    conn.execute("DELETE FROM memories WHERE id = ?", (str(meta.get("id")),))
+                    conn.execute("DELETE FROM links WHERE src = ?", (str(meta.get("id")),))
+                    continue
+                _upsert(conn, meta, body, path, mtime)
+                changed += 1
+            # Drop FTS rows whose memory disappeared.
+            conn.execute("DELETE FROM memories_fts WHERE rowid NOT IN (SELECT rowid FROM memories)")
+            fixed = relink_all(conn)
+            conn.commit()
+
+            _invalidate_cache()
+            result = {"ok": True, "changed": changed, "total": len(current),
+                      "removed": len(removed), "relinked": fixed}
+            # stats() calls sync_index(), so it must be read through the
+            # non-reentrant path here - calling the public stats() would
+            # recurse forever.
+            try:
+                write_schema(_stats_locked(conn))
+            except Exception:
+                pass
+            return result
+        finally:
+            conn.close()
+
+
+# --------------------------------------------------------------------------
+# write path
+# --------------------------------------------------------------------------
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _check_scope(scope: str, project: str, session: str) -> str:
+    """Downgrade an unsatisfiable scope so nothing lands in the wrong bucket."""
+    if scope not in SCOPES:
+        scope = "project" if project else "session"
+    if scope == "project" and not project:
+        return "session" if session else "global"
+    if scope == "session" and not session:
+        return "project" if project else "global"
+    return scope
+
+
+def write_memory(text: str, scope: str, project: str, session: str, about: str,
+                 source: str = "", extra: dict | None = None) -> dict:
+    """Create or overwrite one memory file and index it immediately."""
+    body = str(text or "").strip()
+    if not body:
+        raise ValueError("empty memory text")
+    scope = _check_scope(scope, project, session)
+    about = about if about in ABOUTS else "user"
+    meta = {
+        "id": _memory_id(),
+        "scope": scope,
+        "project": project or "",
+        "session": session or "",
+        "about": about,
+        "created_at": _now(),
+        "updated_at": _now(),
+        "source": source or "",
+        "tags": list((extra or {}).get("tags") or []),
+    }
+    if extra:
+        for key, value in extra.items():
+            if key == "created_at":
+                # A migrated memory keeps the timestamp it was first stored at.
+                meta["created_at"] = str(value or meta["created_at"])
+                continue
+            if key in ("turn", "source", "tags", "session", "project", "about"):
+                if value not in (None, ""):
+                    meta[key] = value
+                continue
+            if key not in meta and value not in (None, ""):
+                meta[key] = value
+    # A global memory belongs to no project: keeping one would make it show up
+    # in per-project views that filter on the project field.
+    if meta.get("scope") == "global":
+        meta["project"] = ""
+    directory = _dir_for(scope, project, session)
+    with _WRITE_LOCK:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, meta["id"] + ".md")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(render_markdown(meta, body))
+        os.replace(tmp, path)
+        conn = _connect()
+        try:
+            _upsert(conn, meta, body, path, os.path.getmtime(path))
+            relink_all(conn)
+            conn.commit()
+        finally:
+            conn.close()
+    _invalidate_cache()
+    return {"id": meta["id"], "path": path, "meta": meta, "body": body}
+
+
+def read_memory(memory_id: str) -> dict | None:
+    path = _find_path(memory_id)
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    meta, body = parse_markdown(text)
+    meta.setdefault("id", memory_id)
+    return {"id": str(meta["id"]), "path": path, "meta": meta, "body": body}
+
+
+def update_memory(memory_id: str, text: str | None = None, patch: dict | None = None) -> dict | None:
+    """Edit a memory in place. Changing scope moves the file between buckets."""
+    current = read_memory(memory_id)
+    if current is None:
+        return None
+    meta = dict(current["meta"])
+    body = current["body"] if text is None else str(text).strip()
+    if patch:
+        for key, value in patch.items():
+            if value in (None, ""):
+                continue
+            if key in ("scope", "project", "session", "about", "source", "tags"):
+                meta[key] = value
+    meta["scope"] = _check_scope(str(meta.get("scope") or "project"),
+                                 str(meta.get("project") or ""),
+                                 str(meta.get("session") or ""))
+    meta["updated_at"] = _now()
+    target_dir = _dir_for(str(meta["scope"]), str(meta.get("project") or ""), str(meta.get("session") or ""))
+    with _WRITE_LOCK:
+        os.makedirs(target_dir, exist_ok=True)
+        new_path = os.path.join(target_dir, str(meta["id"]) + ".md")
+        tmp = new_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(render_markdown(meta, body))
+        os.replace(tmp, new_path)
+        if os.path.abspath(new_path) != os.path.abspath(current["path"]):
+            try:
+                os.remove(current["path"])
+            except OSError:
+                pass
+        conn = _connect()
+        try:
+            if os.path.abspath(new_path) != os.path.abspath(current["path"]):
+                conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+                conn.execute("DELETE FROM memories_fts WHERE rowid NOT IN (SELECT rowid FROM memories)")
+            _upsert(conn, meta, body, new_path, os.path.getmtime(new_path))
+            relink_all(conn)
+            conn.commit()
+        finally:
+            conn.close()
+    _invalidate_cache()
+    return {"id": str(meta["id"]), "path": new_path, "meta": meta, "body": body}
+
+
+def delete_memory(memory_id: str) -> bool:
+    path = _find_path(memory_id)
+    if not path:
+        return False
+    with _WRITE_LOCK:
+        try:
+            os.remove(path)
+        except OSError:
+            return False
+        conn = _connect()
+        try:
+            conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            conn.execute("DELETE FROM memories_fts WHERE rowid NOT IN (SELECT rowid FROM memories)")
+            conn.execute("UPDATE links SET target = NULL WHERE target = ?", (memory_id,))
+            conn.commit()
+        finally:
+            conn.close()
+    _invalidate_cache()
+    return True
+
+
+def find_by_text(text: str, session: str, project: str) -> dict | None:
+    """Exact-body match inside the caller's own buckets, for deduplication."""
+    target = str(text or "").strip()
+    if not target:
+        return None
+    sync_index()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, body FROM memories WHERE body = ? AND ("
+            " (scope = 'global') OR (scope = 'project' AND project = ?) OR"
+            " (scope = 'session' AND project = ? AND session = ?)) LIMIT 1",
+            (target, project or "", project or "", session or ""),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return None
+    return read_memory(str(rows[0]["id"]))
+
+
+# --------------------------------------------------------------------------
+# read path
+# --------------------------------------------------------------------------
+
+def _filters_for(scope: str, project: str, session: str, foreign_project: bool) -> list[tuple[str, str]]:
+    """Mirror of mem0_mcp_server._scopes_for as (kind, value) path predicates.
+
+    A session filter carries its own project so that reading another project
+    can never pick up this project's session memories through a shared id.
+    """
+    if foreign_project:
+        session = ""
+    if scope in ("all", "user"):
+        # "all" covers every session of THIS project plus global, so it must
+        # not narrow to the calling session - doing so silently made it equal
+        # to "auto" and hid memories written by sibling sessions.
+        out: list[tuple[str, str]] = [("global", "")]
+        if project:
+            out.append(("project", project))
+            # Every session of the project: the marker value is ignored for
+            # this kind, the project equality in the WHERE clause does the work.
+            out.append(("project_sessions", project))
+        return out
+    if scope == "session":
+        return [("session", session)] if session else []
+    if scope == "project":
+        return [("project", project)] if project else []
+    if scope == "global":
+        return [("global", "")]
+    out = [("global", "")]
+    if project:
+        out.append(("project", project))
+    if session:
+        out.append(("session", session))
+    return out
+
+
+def _build_where(filters: list[tuple[str, str]], about: str, project: str = "") -> tuple[str, list]:
+    clauses = []
+    params: list = []
+    if not filters:
+        return "0", []
+    parts = []
+    for kind, value in filters:
+        if kind == "global":
+            parts.append("scope = 'global'")
+        elif kind == "project":
+            parts.append("(scope = 'project' AND project = ?)")
+            params.append(value)
+        elif kind == "project_sessions":
+            # Every session memory belonging to this project, whoever wrote it.
+            parts.append("(scope = 'session' AND project = ?)")
+            params.append(value)
+        else:
+            parts.append("(scope = 'session' AND session = ? AND project = ?)")
+            params.append(value)
+            params.append(project or "")
+    clauses.append("(" + " OR ".join(parts) + ")")
+    if about in ABOUTS:
+        clauses.append("about = ?")
+        params.append(about)
+    return " AND ".join(clauses), params
+
+
+def _row_to_result(row, score: float | None = None) -> dict:
+    created = str(row["created_at"] or "")
+    keys = row.keys() if hasattr(row, "keys") else ()
+    turn = str(row["turn"] or "") if "turn" in keys else ""
+    tag_text = str(row["tags"] or "") if "tags" in keys else ""
+    metadata = {
+        "scope": row["scope"],
+        "project": row["project"],
+        "session_id": row["session"],
+        "about": row["about"],
+        "source": row["source"],
+    }
+    # turn and tags live in the frontmatter; surfacing them here is what makes
+    # an export/import round trip able to restore them.
+    if turn:
+        metadata["turn"] = turn
+    if tag_text:
+        metadata["tags"] = [t for t in tag_text.split(",") if t]
+    item = {
+        "id": row["id"],
+        "memory": row["body"],
+        "created_at": created,
+        "updated_at": str(row["updated_at"] or ""),
+        "metadata": metadata,
+        "path": row["path"],
+    }
+    if score is not None:
+        item["score"] = round(float(score), 4)
+    return item
+
+
+def _fts_query(query: str) -> str:
+    """Build a trigram-safe MATCH expression.
+
+    The trigram tokenizer indexes 3-character windows, so a quoted phrase in
+    double quotes is matched as a substring - which is exactly what Chinese
+    natural-language queries need. OR the phrases so partial hits still count.
+    """
+    tokens = [tok for tok in re.split(r"[\s,，。;；:：!！?？、\"'（）()\[\]{}]+", str(query or "")) if tok]
+    phrases = []
+    for tok in tokens:
+        clean = tok.replace('"', " ")
+        if len(clean) < 2:
+            continue
+        phrases.append('"' + clean + '"')
+    if not phrases:
+        clean = str(query or "").replace('"', " ").strip()
+        if len(clean) >= 2:
+            phrases.append('"' + clean + '"')
+    return " OR ".join(phrases)
+
+
+def _word_tokens(query: str) -> list[str]:
+    """CJK-free tokens that FTS5 can match without the trigram tokenizer."""
+    tokens = []
+    for raw in re.split(r"[\s,，。;；:：!！?？、\"'（）()\[\]{}]+", str(query or "")):
+        token = raw.strip().lower()
+        if len(token) < 2:
+            continue
+        if not re.search(r"[a-z0-9]", token):
+            continue
+        tokens.append(token)
+    return tokens
+
+
+def _pattern_for(token: str) -> str:
+    safe = token.replace('"', "").replace("%", "").replace("_", "")
+    if not safe or len(safe) < 2:
+        return ""
+    return safe + "%"
+
+
+_CJK_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def query_tokens(query: str) -> list[str]:
+    """Split a query into matchable tokens, splitting CJK runs into bigrams.
+
+    CJK has no word boundaries, so a run longer than two characters becomes
+    overlapping bigrams ("知识图谱怎么用" -> 知识/识图/图谱/谱怎/怎么/么用).
+    Those bigrams feed coverage scoring in the temporal and graph strategies;
+    the FTS index itself stays on the trigram tokenizer, which handles exact
+    substring matching for every language.
+    """
+    tokens: list[str] = []
+    for tok in re.findall(r"\w+", str(query or "").lower()):
+        if len(tok) > 2 and _CJK_RE.search(tok):
+            tokens.extend(tok[i:i + 2] for i in range(len(tok) - 1))
+        elif tok:
+            tokens.append(tok)
+    return tokens
+
+
+def rrf_fusion(ranked_lists: list[list[dict]], k: int = 60) -> list[dict]:
+    """Reciprocal Rank Fusion: score = sum(1 / (k + rank)) across lists."""
+    scores: dict[str, float] = {}
+    items: dict[str, dict] = {}
+    via: dict[str, list[str]] = {}
+    for name, results in ranked_lists:
+        for rank, item in enumerate(results, start=1):
+            key = str(item.get("id") or "")
+            if not key:
+                continue
+            items.setdefault(key, item)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
+            via.setdefault(key, []).append(name)
+    fused = []
+    for key, score in sorted(scores.items(), key=lambda kv: kv[1], reverse=True):
+        merged = dict(items[key])
+        merged["score"] = round(score, 4)
+        merged["via"] = via.get(key, [])
+        fused.append(merged)
+    return fused
+
+
+def _neighborhood(conn: sqlite3.Connection, memory_id: str, hops: int = 2) -> dict[str, float]:
+    """Weighted BFS over resolved wikilink edges: forward 1.0, backlink 0.8, hop-2 0.5."""
+    out: dict[str, float] = {}
+    forward: list[str] = []
+    for row in conn.execute(
+        "SELECT target FROM links WHERE src = ? AND target IS NOT NULL", (memory_id,)
+    ):
+        dst = str(row["target"])
+        if dst != memory_id:
+            out[dst] = max(out.get(dst, 0.0), 1.0)
+            forward.append(dst)
+    for row in conn.execute(
+        "SELECT src FROM links WHERE target = ?", (memory_id,)
+    ):
+        src = str(row["src"])
+        if src != memory_id:
+            out[src] = max(out.get(src, 0.0), 0.8)
+    if hops >= 2:
+        for hop1 in forward:
+            for row in conn.execute(
+                "SELECT target FROM links WHERE src = ? AND target IS NOT NULL", (hop1,)
+            ):
+                dst = str(row["target"])
+                if dst != memory_id and dst not in out:
+                    out[dst] = 0.5
+    return out
+
+
+def _keyword_hits(conn: sqlite3.Connection, query: str, where: str, params: list, limit: int) -> list[dict]:
+    """FTS5 first, word-prefix LIKE second, substring LIKE last."""
+    rows_by_id: dict[str, object] = {}
+    scores: dict[str, float] = {}
+    match = _fts_query(query)
+    if match:
+        try:
+            for row in conn.execute(
+                "SELECT m.*, bm25(memories_fts) AS rank FROM memories_fts "
+                "JOIN memories m ON m.rowid = memories_fts.rowid "
+                "WHERE memories_fts MATCH ? AND " + where + " LIMIT ?",
+                [match] + params + [limit],
+            ):
+                rows_by_id[row["id"]] = row
+                scores[row["id"]] = 1.0 / (1.0 + abs(float(row["rank"] or 0.0)))
+        except sqlite3.OperationalError:
+            pass
+    for token in _word_tokens(query):
+        pattern = _pattern_for(token)
+        if not pattern:
+            continue
+        for row in conn.execute(
+            "SELECT * FROM memories WHERE lower(body) LIKE ? AND " + where + " LIMIT ?",
+            [pattern] + params + [limit],
+        ):
+            rows_by_id.setdefault(row["id"], row)
+            scores[row["id"]] = max(scores.get(row["id"], 0.0), 0.55)
+    if not rows_by_id:
+        needle = str(query or "").strip().replace("%", "").replace("_", "")
+        if needle:
+            for row in conn.execute(
+                "SELECT * FROM memories WHERE body LIKE ? AND " + where + " LIMIT ?",
+                ["%" + needle + "%"] + params + [limit],
+            ):
+                rows_by_id[row["id"]] = row
+                scores[row["id"]] = 0.3
+    out = [_row_to_result(row, scores.get(row["id"], 0.0)) for row in rows_by_id.values()]
+    out.sort(key=lambda item: item["score"], reverse=True)
+    return out
+
+
+def _temporal_hits(conn: sqlite3.Connection, query: str, where: str, params: list,
+                   limit: int, days_back: int = 7) -> list[dict]:
+    """Recent memories scored by bigram coverage, then recency."""
+    tokens = query_tokens(query)
+    if not tokens:
+        return []
+    unique = set(tokens)
+    cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - days_back * 86400))
+    scored = []
+    for row in conn.execute(
+        "SELECT * FROM memories WHERE " + where + " AND created_at >= ? LIMIT 400",
+        params + [cutoff],
+    ):
+        body = str(row["body"] or "").lower()
+        matched = [t for t in unique if t in body]
+        if not matched:
+            continue
+        coverage = len(matched) / len(unique)
+        hits_count = sum(body.count(t) for t in matched)
+        age_days = 0.0
+        try:
+            age_days = max(0.0, (time.time() - time.mktime(
+                time.strptime(str(row["created_at"]), "%Y-%m-%d %H:%M:%S"))) / 86400.0)
+        except (ValueError, OverflowError):
+            pass
+        score = coverage * 10.0 + max(0.5, 5.0 - age_days * 0.5) + min(hits_count, 20) * 0.1
+        scored.append((score, row))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [_row_to_result(row, score) for score, row in scored[:limit]]
+
+
+def _apply_strength(items: list[dict]) -> None:
+    """Fill in live strength/score for a result list.
+
+    Strength is deliberately not cached: it changes on every recall, so it is
+    recomputed from the current rows on each call.
+
+    ``strength`` is the recency-weighted value in [0.05, 1] - 1.0 means "just
+    recalled (or never stored)", lower means fading. The score bonus uses the
+    accumulated raw strength when the memory was actually recalled before, so
+    a memory the agent keeps using really does outrank an equally relevant one
+    it has never touched; a never-recalled memory gets no bonus at all.
+    """
+    ids = [str(item.get("id")) for item in items if item.get("id")]
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, strength, last_hit FROM memories WHERE id IN (" + marks + ")", ids
+        ).fetchall()
+    finally:
+        conn.close()
+    table = {row["id"]: (row["strength"], row["last_hit"]) for row in rows}
+    for item in items:
+        raw, last_hit = table.get(str(item["id"]), (1.0, 0.0))
+        decayed = decay_strength(raw, last_hit)
+        item["strength"] = round(decayed, 3)
+        item["recalled"] = bool(last_hit)
+        # Bonus is 0 for never-recalled memories and up to 1.5x for ones that
+        # have been recalled repeatedly and recently.
+        if last_hit:
+            bonus = min(1.5, max(0.0, (float(raw or 1.0) - 1.0) * decayed))
+            if bonus:
+                item["score"] = round(float(item.get("score") or 0.0) * (1.0 + bonus), 4)
+
+
+def search(query: str, scope: str, project: str, session: str, limit: int = 5,
+           about: str = "", foreign_project: bool = False, remember: bool = True) -> list[dict]:
+    """Multi-strategy recall: keyword + wikilink graph + temporal, RRF-fused.
+
+    Every result carries ``via`` (which strategies surfaced it) and
+    ``strength`` (decayed recall strength, 1.0 when never recalled) so the
+    ranking stays explainable.
+    """
+    sync_index()
+    filters = _filters_for(scope, project, session, foreign_project)
+    if not filters:
+        return []
+    cache_key = ("search", str(query), scope, project or "", session or "", int(limit),
+                 about or "", bool(foreign_project), bool(remember))
+    cached = _SEARCH_CACHE.get(cache_key)
+    if cached is not None:
+        _CACHE_HITS["count"] += 1
+        items = [dict(payload) for _id, payload in cached]
+        _apply_strength(items)
+        if remember and items:
+            record_recall([item["id"] for item in items])
+        return items
+    _CACHE_MISSES["count"] += 1
+    where, params = _build_where(filters, about, project)
+    conn = _connect()
+    try:
+        pool = max(limit * 4, 20)
+        keyword = _keyword_hits(conn, query, where, params, pool)
+
+        graph: list[dict] = []
+        if keyword:
+            weights: dict[str, float] = {}
+            seeds = {item["id"] for item in keyword}
+            for seed in keyword[:5]:
+                for neighbour, weight in _neighborhood(conn, str(seed["id"]), hops=2).items():
+                    if neighbour in seeds:
+                        continue
+                    weights[neighbour] = max(weights.get(neighbour, 0.0), weight)
+            allowed = {row["id"] for row in conn.execute("SELECT id FROM memories WHERE " + where, params)}
+            for memory_id, weight in sorted(weights.items(), key=lambda kv: -kv[1]):
+                if memory_id not in allowed:
+                    continue
+                row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+                if row is not None:
+                    graph.append(_row_to_result(row, 3.0 * weight))
+
+        temporal = _temporal_hits(conn, query, where, params, pool)
+
+        if len([lst for lst in (keyword, graph, temporal) if lst]) > 1:
+            merged = rrf_fusion([("keyword", keyword), ("graph", graph), ("temporal", temporal)])
+        else:
+            merged = []
+            for name, lst in (("keyword", keyword), ("graph", graph), ("temporal", temporal)):
+                for item in lst:
+                    merged.append(dict(item, via=[name]))
+
+        ranked = merged[:limit]
+    finally:
+        conn.close()
+    # Rank by the strength-adjusted score so a repeatedly used memory wins ties.
+    _apply_strength(ranked)
+    ranked.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
+    # Only the stable part of the answer is cached: the ranked ids and their
+    # snippets. Strength changes on every recall, so it is filled in from the
+    # live row on each call - caching it would hand back a stale number.
+    _SEARCH_CACHE.put(cache_key, [(item["id"], {k: v for k, v in item.items()
+                                                if k not in ("strength", "recalled")})
+                                  for item in ranked])
+    if remember and ranked:
+        record_recall([item["id"] for item in ranked])
+    return ranked
+
+
+def list_recent(scope: str, project: str, session: str, limit: int = 50,
+                about: str = "", foreign_project: bool = False) -> list[dict]:
+    sync_index()
+    filters = _filters_for(scope, project, session, foreign_project)
+    if not filters:
+        return []
+    where, params = _build_where(filters, about, project)
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM memories WHERE " + where + " ORDER BY updated_at DESC, created_at DESC LIMIT ?",
+            params + [max(1, int(limit))],
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_row_to_result(row) for row in rows]
+
+
+def list_bucket(scope: str, project: str = "", session: str = "", limit: int = 2000,
+                about: str = "") -> list[dict]:
+    """Everything in ONE literal bucket - used by the panel, CLI and migration."""
+    where, params = _build_where([(scope, project if scope != "session" else session)], about)
+    if where == "0":
+        return []
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM memories WHERE " + where + " ORDER BY created_at DESC LIMIT ?",
+            params + [max(1, int(limit))],
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_row_to_result(row) for row in rows]
+
+
+def list_everything(limit: int = 5000, contains: str = "", scope: str = "", about: str = "",
+                    project: str = "", session: str = "") -> list[dict]:
+    """Flat listing for the panel and CLI: no scope inference, explicit filters."""
+    sync_index()
+    clauses, params = [], []
+    if scope and scope != "all":
+        clauses.append("scope = ?")
+        params.append(scope)
+    if about and about != "all":
+        clauses.append("about = ?")
+        params.append(about)
+    if project:
+        clauses.append("project = ?")
+        params.append(project)
+    if session:
+        clauses.append("session = ?")
+        params.append(session)
+    if contains:
+        clauses.append("body LIKE ?")
+        params.append("%" + str(contains) + "%")
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM memories" + where + " ORDER BY created_at DESC LIMIT ?",
+            params + [max(1, int(limit))],
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_row_to_result(row) for row in rows]
+
+
+# --------------------------------------------------------------------------
+# wiki-native capabilities: links, pages, health
+# --------------------------------------------------------------------------
+
+def backlinks(memory_id: str) -> list[dict]:
+    """Memories whose body links to this one."""
+    sync_index()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT m.* FROM links l JOIN memories m ON m.id = l.src WHERE l.target = ?",
+            (str(memory_id),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_row_to_result(r) for r in rows]
+
+
+def outlinks(memory_id: str) -> list[dict]:
+    """Memories this one links to, with the raw link text kept."""
+    sync_index()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT m.*, l.dst AS raw_link FROM links l JOIN memories m ON m.id = l.target "
+            "WHERE l.src = ? AND l.target IS NOT NULL",
+            (str(memory_id),),
+        ).fetchall()
+        dangling = [str(r["dst"]) for r in conn.execute(
+            "SELECT dst FROM links WHERE src = ? AND target IS NULL", (str(memory_id),))]
+    finally:
+        conn.close()
+    items = []
+    for row in rows:
+        item = _row_to_result(row)
+        item["raw_link"] = str(row["raw_link"])
+        items.append(item)
+    return items, dangling
+
+
+def graph(memory_id: str) -> dict:
+    sync_index()
+    current = read_memory(memory_id)
+    if current is None:
+        return {"ok": False, "error": "memory not found"}
+    linked, dangling = outlinks(memory_id)
+    return {
+        "ok": True,
+        "id": memory_id,
+        "links": extract_links(current["body"]),
+        "resolved": [{k: v for k, v in item.items() if k != "raw_link"} for item in linked],
+        "deadLinks": dangling,
+        "backlinks": backlinks(memory_id),
+    }
+
+
+def health() -> dict:
+    """Dead wikilinks and orphan pages, from the pre-resolved edge table."""
+    sync_index()
+    conn = _connect()
+    try:
+        total = conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"]
+        ids = {row["id"] for row in conn.execute("SELECT id FROM memories")}
+        dead = [{"from": row["src"], "target": row["dst"]} for row in conn.execute(
+            "SELECT src, dst FROM links WHERE target IS NULL OR target = ''")]
+        linked = {row["id"] for row in conn.execute(
+            "SELECT target AS id FROM links WHERE target IS NOT NULL")}
+        linked |= {row["src"] for row in conn.execute("SELECT src FROM links")}
+        orphans = [i for i in ids if i not in linked]
+        resolved = conn.execute(
+            "SELECT COUNT(*) AS n FROM links WHERE target IS NOT NULL").fetchone()["n"]
+    finally:
+        conn.close()
+    return {"ok": True, "total": total, "edges": resolved, "deadLinks": dead[:50],
+            "orphans": orphans[:50]}
+
+
+def _stats_locked(conn: sqlite3.Connection) -> dict:
+    """Aggregate counters on an existing connection; never triggers a sync."""
+    by_scope = {row["scope"]: row["n"] for row in conn.execute("SELECT scope, COUNT(*) AS n FROM memories GROUP BY scope")}
+    by_about = {row["about"]: row["n"] for row in conn.execute("SELECT about, COUNT(*) AS n FROM memories GROUP BY about")}
+    by_project = {row["project"] or "<none>": row["n"] for row in conn.execute(
+        "SELECT project, COUNT(*) AS n FROM memories GROUP BY project")}
+    by_session = {row["session"] or "<none>": row["n"] for row in conn.execute(
+        "SELECT session, COUNT(*) AS n FROM memories WHERE session != '' GROUP BY session")}
+    oldest = conn.execute("SELECT MIN(created_at) AS v FROM memories").fetchone()["v"]
+    newest = conn.execute("SELECT MAX(created_at) AS v FROM memories").fetchone()["v"]
+    total = conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"]
+    turns_total = conn.execute("SELECT COUNT(*) AS n FROM turns").fetchone()["n"]
+    turn_sessions = conn.execute("SELECT COUNT(DISTINCT session) AS n FROM turns").fetchone()["n"]
+    turn_newest = conn.execute("SELECT MAX(created_at) AS v FROM turns").fetchone()["v"]
+    return {
+        "ok": True,
+        "backend": "wiki",
+        "total": total,
+        "by_scope": by_scope,
+        "by_about": by_about,
+        "by_project": by_project,
+        "by_session": by_session,
+        "sessions": len([k for k in by_session if k != "<none>"]),
+        "oldest": oldest,
+        "newest": newest,
+        "vault": _root(),
+        "store_mb": round(_dir_size(_root()) / 1048576, 2),
+        "transcript": {"turns": turns_total, "sessions": turn_sessions, "newest": turn_newest},
+    }
+
+
+def stats() -> dict:
+    """Counters for the panel and CLI; syncs the index first."""
+    sync_index()
+    conn = _connect()
+    try:
+        return _stats_locked(conn)
+    finally:
+        conn.close()
+
+
+def _dir_size(path: str) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def delete_bucket(scope: str, project: str = "", session: str = "") -> int:
+    """Delete every memory in one bucket (used by gc and session policy)."""
+    removed = 0
+    for item in list_bucket(scope, project, session, limit=100000):
+        if delete_memory(str(item["id"])):
+            removed += 1
+    return removed
+
+
+# --------------------------------------------------------------------------
+# conversation transcript index
+# --------------------------------------------------------------------------
+
+def record_turn(session: str, project: str, turn: int, user_text: str, assistant: str,
+                start_seq: int = 0, end_seq: int = 0, source: str = "") -> bool:
+    """Index one finished conversation turn so it can be searched and traced.
+
+    Only the searchable text is copied - the conversation itself already lives
+    in DSH's session log, which stays the source of truth.
+    """
+    if not session:
+        return False
+    user_text = str(user_text or "")
+    assistant = str(assistant or "")
+    if not user_text and not assistant:
+        return False
+    key_turn = int(turn or 0)
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO turns (session, project, turn, start_seq, end_seq,
+                                   user_text, assistant, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session, turn) DO UPDATE SET
+                    project=excluded.project, start_seq=excluded.start_seq,
+                    end_seq=excluded.end_seq, user_text=excluded.user_text,
+                    assistant=excluded.assistant, source=excluded.source
+                """,
+                (session, project or "", key_turn, int(start_seq or 0), int(end_seq or 0),
+                 user_text, assistant, source or "", _now()),
+            )
+            conn.execute("DELETE FROM turns_fts WHERE rowid = "
+                         "(SELECT rowid FROM turns WHERE session = ? AND turn = ?)",
+                         (session, key_turn))
+            conn.execute(
+                "INSERT INTO turns_fts (rowid, user_text, assistant) "
+                "SELECT rowid, user_text, assistant FROM turns WHERE session = ? AND turn = ?",
+                (session, key_turn),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+
+def _turn_row(row) -> dict:
+    return {
+        "id": str(row["session"]) + "-" + str(row["turn"]),
+        "session": row["session"],
+        "project": row["project"],
+        "turn": row["turn"],
+        "user": row["user_text"],
+        "assistant": row["assistant"],
+        "source": row["source"],
+        "created_at": row["created_at"],
+    }
+
+
+def search_turns(query: str, session: str = "", project: str = "", limit: int = 10) -> list[dict]:
+    """Search indexed turns; an empty query lists the newest ones."""
+    conn = _connect()
+    try:
+        clauses, params = [], []
+        if session:
+            clauses.append("session = ?")
+            params.append(session)
+        if project:
+            clauses.append("project = ?")
+            params.append(project)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        needle = str(query or "").strip()
+        rows = []
+        if needle:
+            match = _fts_query(needle)
+            if match:
+                try:
+                    rows = conn.execute(
+                        "SELECT t.* FROM turns_fts f JOIN turns t ON t.rowid = f.rowid "
+                        "WHERE turns_fts MATCH ?" + where +
+                        " ORDER BY t.created_at DESC LIMIT ?",
+                        [match] + params + [max(1, int(limit))],
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+            if not rows:
+                like = "%" + needle.replace("%", "").replace("_", "") + "%"
+                base = ("(user_text LIKE ? OR assistant LIKE ?)")
+                if clauses:
+                    base = base + " AND " + " AND ".join(clauses)
+                rows = conn.execute(
+                    "SELECT * FROM turns WHERE " + base +
+                    " ORDER BY created_at DESC LIMIT ?",
+                    [like, like] + params + [max(1, int(limit))],
+                ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM turns" + where + " ORDER BY created_at DESC LIMIT ?",
+                params + [max(1, int(limit))],
+            ).fetchall()
+    finally:
+        conn.close()
+    return [_turn_row(row) for row in rows]
+
+
+def turns_for_memory(memory_id: str) -> list[dict]:
+    """The conversation turn that produced a memory (via its session + turn tag)."""
+    stored = read_memory(memory_id)
+    if stored is None:
+        return []
+    meta = stored.get("meta") or {}
+    session = str(meta.get("session") or "")
+    turn = str(meta.get("turn") or "")
+    if not session or not turn.isdigit():
+        return []
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM turns WHERE session = ? AND turn = ?",
+                           (session, int(turn))).fetchone()
+    finally:
+        conn.close()
+    return [_turn_row(row)] if row is not None else []
+
+
+def transcript_stats() -> dict:
+    conn = _connect()
+    try:
+        total = conn.execute("SELECT COUNT(*) AS n FROM turns").fetchone()["n"]
+        sessions = conn.execute("SELECT COUNT(DISTINCT session) AS n FROM turns").fetchone()["n"]
+        newest = conn.execute("SELECT MAX(created_at) AS v FROM turns").fetchone()["v"]
+    finally:
+        conn.close()
+    return {"turns": total, "sessions": sessions, "newest": newest}
+
+
+def list_turn_sessions() -> list[str]:
+    """Sessions that still have rows in the transcript index."""
+    conn = _connect()
+    try:
+        return [str(row["session"]) for row in conn.execute(
+            "SELECT DISTINCT session FROM turns WHERE session != ''")]
+    finally:
+        conn.close()
+
+
+def drop_turns_for_sessions(sessions: list[str]) -> int:
+    """Delete transcript rows for exactly these sessions.
+
+    gc calls this only with the sessions it has just collected, so a session
+    that merely looks missing (still inside the grace period) keeps its raw
+    conversation until its memories are actually handled.
+    """
+    ids = [str(s) for s in (sessions or []) if s]
+    if not ids:
+        return 0
+    marks = ",".join("?" * len(ids))
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            removed = conn.execute(
+                "SELECT COUNT(*) AS n FROM turns WHERE session IN (" + marks + ")", ids
+            ).fetchone()["n"]
+            conn.execute("DELETE FROM turns WHERE session IN (" + marks + ")", ids)
+            conn.execute("DELETE FROM turns_fts WHERE rowid NOT IN (SELECT rowid FROM turns)")
+            conn.commit()
+            return int(removed)
+        finally:
+            conn.close()
+
+
+def prune_turns(keep_sessions: set | None = None, before: str = "") -> int:
+    """Drop transcript rows for deleted sessions or older than a date."""
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            removed = 0
+            if keep_sessions is not None:
+                for row in conn.execute("SELECT DISTINCT session FROM turns").fetchall():
+                    if row["session"] not in keep_sessions:
+                        conn.execute("DELETE FROM turns WHERE session = ?", (row["session"],))
+                        removed += 1
+            if before:
+                conn.execute("DELETE FROM turns WHERE created_at < ?", (before,))
+            conn.execute("DELETE FROM turns_fts WHERE rowid NOT IN (SELECT rowid FROM turns)")
+            conn.commit()
+            return removed
+        finally:
+            conn.close()
+
+
+# --------------------------------------------------------------------------
+# memory strength (forgetting curve)
+# --------------------------------------------------------------------------
+
+DECAY_BASE_DAYS = 7.0
+
+
+# --------------------------------------------------------------------------
+# result cache
+# --------------------------------------------------------------------------
+
+class _TTLCache:
+    """Small thread-safe LRU with a TTL - repeated identical queries are free.
+
+    Invalidated on every write so a cached answer can never outlive the data
+    it was computed from; the TTL only bounds how long an untouched entry
+    stays around when the vault is edited outside this process.
+    """
+
+    def __init__(self, maxsize: int = 128, ttl: float = 120.0):
+        self.maxsize = maxsize
+        self.ttl = ttl
+        self._data: dict = {}
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        now = time.monotonic()
+        with self._lock:
+            hit = self._data.get(key)
+            if hit is None:
+                return None
+            expires, value = hit
+            if expires <= now:
+                self._data.pop(key, None)
+                return None
+            self._data[key] = (expires, value)
+            return value
+
+    def put(self, key, value) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._data[key] = (now + self.ttl, value)
+            while len(self._data) > self.maxsize:
+                oldest = min(self._data.items(), key=lambda kv: kv[1][0])[0]
+                self._data.pop(oldest, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"size": len(self._data), "maxsize": self.maxsize, "ttl": self.ttl}
+
+
+_SEARCH_CACHE = _TTLCache(maxsize=128, ttl=120.0)
+_CACHE_HITS = {"count": 0}
+_CACHE_MISSES = {"count": 0}
+
+
+def _invalidate_cache() -> None:
+    _SEARCH_CACHE.clear()
+
+
+def cache_stats() -> dict:
+    hits, misses = _CACHE_HITS["count"], _CACHE_MISSES["count"]
+    total = hits + misses
+    return dict(_SEARCH_CACHE.stats(), hits=hits, misses=misses,
+                hitRate=round(hits / total, 3) if total else 0.0)
+
+
+# --------------------------------------------------------------------------
+# vault documentation: SCHEMA.md
+# --------------------------------------------------------------------------
+
+SCHEMA_NAME = "SCHEMA.md"
+
+
+def write_schema(stats_doc: dict | None = None) -> str:
+    """Maintain a README for the vault so any agent (or person) understands it.
+
+    Written on index sync, and only rewritten when the content changes, so it
+    does not churn the mtime on every scan. Callers inside sync_index must pass
+    ``stats_doc`` - the fallback below calls stats(), which syncs.
+    """
+    doc = stats_doc
+    if doc is None:
+        sync_index()
+        conn = _connect()
+        try:
+            doc = _stats_locked(conn)
+        finally:
+            conn.close()
+    by_scope = doc.get("by_scope") or {}
+    transcript = doc.get("transcript") or {}
+    lines = [
+        "# 记忆库说明",
+        "",
+        "这个目录是 dsh-mem0 的 Markdown 记忆库。每条记忆是一个独立的 `.md` 文件，",
+        "可以直接用编辑器打开、用 git 管理；`index.db` 只是检索索引，删掉会自动重建。",
+        "",
+        "## 目录结构",
+        "",
+        "```",
+        "global/                 # 全局记忆：所有项目可见",
+        "project/<项目>/         # 项目级记忆：该项目下所有会话可见",
+        "session/<项目>/<会话>/  # 会话级记忆：仅该会话可见",
+        "queries/                # 保存下来的提问与回答",
+        "index.db                # FTS5 全文索引 + 双链边表 + 原始对话索引（可删）",
+        "SCHEMA.md               # 本文件，自动生成",
+        "```",
+        "",
+        "## 文件格式",
+        "",
+        "```markdown",
+        "---",
+        "id: 195948a63558412ba283     # 记忆 id，同时是文件名",
+        "scope: project               # session | project | global",
+        "project: my-project          # 项目名",
+        'session: ""                 # 会话 id，仅 scope=session 时有值',
+        "about: user                  # user 关于用户 | agent 助手自己的笔记",
+        "turn: 12                     # 诞生自哪一轮对话（自动提炼的记忆才有）",
+        "created_at: 2026-12-22 21:32:04",
+        "updated_at: 2026-12-22 21:32:04",
+        "source: sweep                # manual | sweep | autosave | backfill | migrated",
+        "tags: []",
+        "---",
+        "记忆正文，一条只表达一个事实。",
+        "```",
+        "",
+        "## 链接",
+        "",
+        "在正文里写 `[[目标]]` 就能连到另一条记忆。目标是记忆 id 或它的正文开头；",
+        "链接在建立索引时解析一次，解析不到的就是断链，用 `mem0.cmd health` 查看。",
+        "",
+        "## 当前统计",
+        "",
+        "| 范围 | 数量 |",
+        "|---|---|",
+        "| 全局 | " + str(by_scope.get("global", 0)) + " |",
+        "| 项目 | " + str(by_scope.get("project", 0)) + " |",
+        "| 会话 | " + str(by_scope.get("session", 0)) + " |",
+        "| **合计** | **" + str(doc.get("total", 0)) + "** |",
+        "",
+        "原始对话轮次：" + str(transcript.get("turns", 0)) + " 条，来自 "
+        + str(transcript.get("sessions", 0)) + " 个会话。",
+        "",
+        "> 本文件由 dsh-mem0 自动维护，手改会在下次索引同步时被覆盖。",
+        "",
+    ]
+    text = "\n".join(lines)
+    path = os.path.join(_root(), SCHEMA_NAME)
+    try:
+        os.makedirs(_root(), exist_ok=True)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                if fh.read() == text:
+                    return path
+        except OSError:
+            pass
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return path
+
+
+# --------------------------------------------------------------------------
+# saved questions: queries/
+# --------------------------------------------------------------------------
+
+QUERIES_DIR = "queries"
+
+
+def _safe_page_name(title: str) -> str:
+    text = re.sub(r'[\\/:*?"<>|#\[\]\x00-\x1f]+', "-", str(title or "")).strip(" .-")
+    text = re.sub(r"\s+", "-", text)
+    return (text or "query")[:60]
+
+
+def save_query(question: str, answer: str, scope: str = "project", project: str = "",
+               session: str = "", memory_ids: list[str] | None = None) -> dict:
+    """Store a question and its answer as a page under queries/.
+
+    The page keeps the sources it was derived from, so an answer stays
+    traceable even after the underlying memories change.
+    """
+    question = str(question or "").strip()
+    if not question:
+        raise ValueError("empty question")
+    answer = str(answer or "").strip()
+    source_scope = _check_scope(scope, project, session)
+    day = time.strftime("%Y-%m-%d")
+    slug = _safe_page_name(question[:40])
+    name = day + "-" + slug + "-" + uuid.uuid4().hex[:6]
+    body_lines = ["# " + question, "", "## 回答", "", answer or "（没有记录回答）"]
+    if memory_ids:
+        body_lines += ["", "## 依据的记忆", ""]
+        for memory_id in memory_ids:
+            body_lines.append("- [[" + str(memory_id) + "]]")
+    meta = {
+        "id": name,
+        "scope": "global" if source_scope == "global" else source_scope,
+        "project": project or "",
+        "session": session or "",
+        "about": "user",
+        "created_at": _now(),
+        "updated_at": _now(),
+        "source": "query",
+    }
+    directory = os.path.join(_root(), QUERIES_DIR)
+    with _WRITE_LOCK:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name + ".md")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(render_markdown(meta, "\n".join(body_lines)))
+        os.replace(tmp, path)
+    _invalidate_cache()
+    return {"id": name, "path": path, "question": question}
+
+
+def list_queries(limit: int = 50) -> list[dict]:
+    directory = os.path.join(_root(), QUERIES_DIR)
+    try:
+        names = [n for n in os.listdir(directory) if n.endswith(".md")]
+    except OSError:
+        return []
+    names.sort(reverse=True)
+    out = []
+    for name in names[:limit]:
+        path = os.path.join(directory, name)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                meta, body = parse_markdown(fh.read())
+        except OSError:
+            continue
+        out.append({
+            "id": os.path.splitext(name)[0],
+            "path": path,
+            "question": body.split("\n", 1)[0].lstrip("# ").strip(),
+            "created_at": str(meta.get("created_at") or ""),
+            "project": str(meta.get("project") or ""),
+        })
+    return out
+
+
+def record_recall(ids: list[str]) -> int:
+    """Stamp that these memories were just recalled into a context."""
+    ids = [str(i) for i in ids if i]
+    if not ids:
+        return 0
+    now = time.time()
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            for memory_id in ids:
+                conn.execute(
+                    "UPDATE memories SET strength = MIN(3.0, strength + 0.35), last_hit = ? WHERE id = ?",
+                    (now, memory_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    return len(ids)
+
+
+def decay_strength(strength: float, last_hit: float, now: float | None = None) -> float:
+    """Ebbinghaus-style decay; never-recalled memories stay neutral (1.0)."""
+    try:
+        strength = float(strength if strength is not None else 1.0)
+        last_hit = float(last_hit or 0.0)
+    except (TypeError, ValueError):
+        return 1.0
+    if last_hit <= 0:
+        return 1.0
+    now = time.time() if now is None else now
+    days = max(0.0, (now - last_hit) / 86400.0)
+    horizon = DECAY_BASE_DAYS * (1.0 + math.log(max(1.0, strength)))
+    return max(0.05, min(1.0, math.exp(-days / horizon)))
+
+
+# --------------------------------------------------------------------------
+# token-budgeted context assembly
+# --------------------------------------------------------------------------
+
+def estimate_tokens(text: str) -> int:
+    """Rough token count that stays honest for Chinese.
+
+    ``len/3`` (the usual English heuristic) under-counts CJK by about 2x,
+    which would blow a budget the caller set deliberately. Count CJK and
+    non-CJK runs separately: ~1 token per CJK char, ~1 per 4 latin chars.
+    """
+    if not text:
+        return 0
+    text = str(text)
+    cjk = len(_CJK_RE.findall(text))
+    other = len(_CJK_RE.sub("", text))
+    return max(1, cjk + (other + 3) // 4)
+
+
+def assemble(results: list[dict], token_budget: int = 800) -> str:
+    """Build one markdown block of memories that fits a token budget."""
+    if not results:
+        return ""
+    header = "## 相关记忆\n\n"
+    footer = "\n---\n*来自本地记忆库*"
+    available = max(64, int(token_budget) - estimate_tokens(header) - estimate_tokens(footer))
+    lines: list[str] = []
+    used = 0
+    for item in results:
+        scope = (item.get("metadata") or {}).get("scope") or ""
+        label = {"global": "全局", "project": "项目", "session": "本会话"}.get(scope, scope)
+        about = (item.get("metadata") or {}).get("about")
+        tag = "笔记" if about == "agent" else "事实"
+        body = str(item.get("memory") or "").strip()
+        chunk = "- [" + label + "·" + tag + "] " + body
+        cost = estimate_tokens(chunk)
+        if used + cost > available:
+            remaining = available - used
+            if remaining < 24:
+                break
+            keep = max(8, remaining - 8)
+            lines.append(chunk[:keep] + "…")
+            used = available
+            break
+        lines.append(chunk)
+        used += cost
+    if not lines:
+        return ""
+    return header + "\n".join(lines) + footer.replace("*来自本地记忆库*", "*来自本地记忆库，约 " + str(used) + " tokens*")

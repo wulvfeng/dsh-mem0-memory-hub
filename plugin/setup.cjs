@@ -74,14 +74,105 @@ function findUv() {
   return ''
 }
 
-function resolveReq(root) {
-  return existsSync(join(__dirname, 'requirements.txt'))
-    ? join(__dirname, 'requirements.txt')
-    : join(root, 'requirements.txt')
+/**
+ * Locate a requirements manifest in a way that works both in a checkout and in
+ * an installed package.
+ *
+ * `plugin/*.txt` is part of the npm `files` whitelist, so the split manifests
+ * are shipped next to this file; the repository root also holds a copy for
+ * `pip install -r` use. The combined `requirements.txt` is the last resort so
+ * an older package layout still resolves to something installable.
+ */
+function resolveReq(root, name) {
+  const candidates = [
+    join(__dirname, name),
+    join(root, name),
+    join(__dirname, 'requirements.txt'),
+    join(root, 'requirements.txt'),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  // Nothing on disk: return the most preferred path so the caller can report
+  // exactly what is missing instead of silently skipping.
+  return join(__dirname, name)
 }
 
-function buildInstallCommand(uv, python, pylibs, req) {
-  const indexUrl = process.env.MEM0_PIP_INDEX || ''
+/** Every manifest path the given backend will look for, for packaging checks. */
+function requiredManifests(backend) {
+  return requirementsFor(backend).map((name) => name)
+}
+
+/**
+ * Import-name probes for each requirement set.
+ *
+ * A file existing in pylibs/ is not proof the import works, so readiness is
+ * decided by actually importing the module. The last one of these that is
+ * missing decides whether the set is usable.
+ */
+const PROBES = {
+  'requirements-wiki.txt': ['zstandard'],
+  'requirements-mem0.txt': ['mem0', 'qdrant_client', 'openai'],
+}
+
+/**
+ * What each backend needs installed.
+ *
+ * - wiki: zstandard only. The Markdown store is standard library, but DSH
+ *   session logs are zstd-compressed, so without it the sweeper, backfill,
+ *   ingest and transcript index all fail while manual memory tools still work.
+ * - mem0: the wiki set plus mem0ai / qdrant-client / openai.
+ */
+const BACKEND_REQS = {
+  wiki: ['requirements-wiki.txt'],
+  mem0: ['requirements-wiki.txt', 'requirements-mem0.txt'],
+}
+
+function requirementsFor(backend) {
+  return BACKEND_REQS[backend === 'mem0' ? 'mem0' : 'wiki']
+}
+
+/** Probe a requirement set inside the target interpreter. */
+function missingModules(python, pylibs, reqName) {
+  const probes = PROBES[reqName] || []
+  if (!probes.length || !python) return probes.slice()
+  // Really import each module, not just locate it: a package whose files are
+  // present but whose import raises (missing native extension, ABI mismatch,
+  // broken dependency) is not usable, and find_spec would happily report it as
+  // installed. Anything that fails to import counts as missing.
+  const script = [
+    'import sys, importlib',
+    'sys.path.insert(0, ' + JSON.stringify(pylibs) + ')',
+    'missing = []',
+    'for name in ' + JSON.stringify(probes) + ':',
+    '    try:',
+    '        importlib.import_module(name)',
+    '    except Exception:',
+    '        missing.append(name)',
+    'print(",".join(missing))',
+  ].join('\n')
+  try {
+    const res = spawnSync(python, ['-c', script], { encoding: 'utf8', windowsHide: true, timeout: 120000 })
+    if (res.status !== 0) return probes.slice()
+    const text = String(res.stdout || '').trim()
+    return text ? text.split(',').filter(Boolean) : []
+  } catch (error) {
+    return probes.slice()
+  }
+}
+
+/** Modules required by a backend but not importable yet. */
+function missingForBackend(python, pylibs, backend) {
+  const missing = {}
+  for (const reqName of requirementsFor(backend)) {
+    const absent = missingModules(python, pylibs, reqName)
+    if (absent.length) missing[reqName] = absent
+  }
+  return missing
+}
+
+function buildInstallCommand(uv, python, pylibs, req, indexUrlOverride) {
+  const indexUrl = indexUrlOverride != null ? indexUrlOverride : (process.env.MEM0_PIP_INDEX || '')
   if (uv) {
     const args = ['pip', 'install', '--python', python, '--target', pylibs, '--no-compile', '-r', req]
     if (indexUrl) args.push('--index-url', indexUrl)
@@ -100,133 +191,252 @@ function buildInstallCommand(uv, python, pylibs, req) {
   return { cmd: python, args, label: 'pip' }
 }
 
+/**
+ * Which storage backend this install will actually use.
+ *
+ * The wiki backend needs only the Python standard library (sqlite3), so the
+ * mem0/qdrant dependencies must not gate it: that mismatch is what made a
+ * fresh install fail despite the README promising no extra dependencies.
+ * Resolution order mirrors the Python side: env > data/storage.json > config.
+ */
+function resolveBackend(root) {
+  const env = String(process.env.MEM0_BACKEND || '').trim().toLowerCase()
+  if (env === 'wiki' || env === 'mem0') return env
+  try {
+    const saved = JSON.parse(require('node:fs').readFileSync(join(root, 'data', 'storage.json'), 'utf8'))
+    const value = String((saved && saved.backend) || '').trim().toLowerCase()
+    if (value === 'wiki' || value === 'mem0') return value
+  } catch (error) { void error }
+  try {
+    const cfg = JSON.parse(require('node:fs').readFileSync(join(root, 'server', 'mem0_config.json'), 'utf8'))
+    const value = String(((cfg || {}).storage || {}).backend || '').trim().toLowerCase()
+    if (value === 'wiki' || value === 'mem0') return value
+  } catch (error) { void error }
+  return 'wiki'
+}
+
 function prepareContext(options = {}) {
   const log = options.logger || consoleLogger
   const root = options.root || resolveRoot()
   const pylibs = join(root, 'pylibs')
-  const req = resolveReq(root)
   const force = options.force != null ? options.force : process.env.MEM0_FORCE === '1'
   const skip = options.skip != null ? options.skip : process.env.MEM0_SKIP_SETUP === '1'
-  return { log, root, pylibs, req, force, skip }
+  const backend = options.backend || resolveBackend(root)
+  const distro = options.distro || 'auto'
+  return { log, root, pylibs, force, skip, backend, distro }
+}
+
+/**
+ * Decide what, if anything, must be installed for a backend.
+ *
+ * Returns the list of requirement files still needed; an empty list means the
+ * backend is ready. This is the single source of truth shared by the startup
+ * path (ensureDepsAsync) and the manual entry point (ensureDeps).
+ */
+function planInstall(ctx) {
+  const python = findPython(ctx.root)
+  if (!python) return { ok: false, status: 'missing-python', python: '', needed: [] }
+  const missing = missingForBackend(python, ctx.pylibs, ctx.backend)
+  const needed = Object.keys(missing)
+  return { ok: needed.length === 0, status: needed.length ? 'missing' : 'ready', python, needed, missing }
+}
+
+function installPlan(ctx, python, reqName) {
+  const req = resolveReq(ctx.root, reqName)
+  if (!existsSync(req)) return { ok: false, status: 'missing-req', req }
+  const uv = ctx.distro === 'pip' ? '' : findUv()
+  return Object.assign({ ok: true, req }, buildInstallCommand(uv, python, ctx.pylibs, req))
 }
 
 function ensureDeps(options = {}) {
-  const { log, root, pylibs, req, force, skip } = prepareContext(options)
+  const ctx = prepareContext(options)
+  const { log, pylibs, force, skip, backend } = ctx
   if (skip) {
     log.info('MEM0_SKIP_SETUP=1, skipping Python dependency setup.')
-    return existsSync(join(pylibs, 'mem0'))
+    return planInstall(ctx).ok
   }
-  if (!force && existsSync(join(pylibs, 'mem0'))) return true
-  if (!existsSync(req)) {
-    log.warn('requirements.txt not found at ' + req + '; skipping Python deps.')
-    return false
-  }
-  const python = findPython(root)
-  if (!python) {
+  const plan = planInstall(ctx)
+  if (plan.status === 'missing-python') {
     log.warn('No Python found on PATH and no bundled runtime. Install Python 3.10+ or set '
       + 'MEM0_PYTHON. Memory tools stay inactive until Python deps are installed.')
     return false
   }
-  const uv = findUv()
-  const plan = buildInstallCommand(uv, python, pylibs, req)
-  log.info('Installing Python deps into ' + pylibs + ' (using ' + plan.label + ': ' + plan.cmd + ') ...')
-  let res
-  try {
-    res = run(plan.cmd, plan.args)
-  } catch (err) {
-    log.warn(plan.label + ' launch failed: ' + (err && err.message ? err.message : String(err)))
-    return false
+  if (plan.ok && !force) return true
+  const targets = force ? requirementsFor(backend) : plan.needed
+  log.info('Storage backend is "' + backend + '"; installing ' + targets.join(', '))
+  let allOk = true
+  for (const reqName of targets) {
+    const step = installPlan(ctx, plan.python, reqName)
+    if (!step.ok) {
+      log.warn(step.status + ': ' + reqName + ' not found; skipping.')
+      allOk = false
+      continue
+    }
+    log.info('Installing ' + reqName + ' into ' + pylibs + ' (using ' + step.label + ': ' + step.cmd + ') ...')
+    let res
+    try {
+      res = run(step.cmd, step.args)
+    } catch (err) {
+      log.warn(step.label + ' launch failed: ' + (err && err.message ? err.message : String(err)))
+      allOk = false
+      continue
+    }
+    const output = ((res.stdout || '') + '\n' + (res.stderr || '')).trim()
+    if (res.error) {
+      log.warn(step.label + ' launch failed: ' + res.error.message)
+      allOk = false
+      continue
+    }
+    if (res.status !== 0) {
+      log.warn(step.label + ' exited with code ' + res.status + '. Output:\n' + output.slice(-1500))
+      allOk = false
+      continue
+    }
   }
-  const output = ((res.stdout || '') + '\n' + (res.stderr || '')).trim()
-  if (res.error) {
-    log.warn(plan.label + ' launch failed: ' + res.error.message)
-    return false
-  }
-  if (res.status !== 0) {
-    log.warn(plan.label + ' exited with code ' + res.status + '. Output:\n' + output.slice(-1500))
-    return false
-  }
-  log.info('Python dependencies ready.')
-  return existsSync(join(pylibs, 'mem0')) || true
+  const after = planInstall(ctx)
+  if (after.ok) log.info('Python dependencies ready for the "' + backend + '" backend.')
+  else log.warn('Python dependencies still incomplete for "' + backend + '": '
+    + JSON.stringify(after.missing || {}))
+  return after.ok && allOk
 }
 
 /**
  * Non-blocking setup for plugin apply(): returns immediately if ready or
  * spawns installation in the background and calls onReady(ok) when finished.
+ *
+ * Only the packages the active backend actually imports are installed, and
+ * `backend` can be passed to prepare a switch (the panel uses this before
+ * flipping to mem0).
  */
 function ensureDepsAsync(options = {}) {
-  const { log, root, pylibs, req, force, skip } = prepareContext(options)
+  const ctx = prepareContext(options)
+  const { log, pylibs, force, skip, backend } = ctx
   const onReady = typeof options.onReady === 'function' ? options.onReady : function () {}
   if (skip) {
-    const ready = existsSync(join(pylibs, 'mem0'))
+    const ready = planInstall(ctx).ok
     if (ready) onReady(true)
-    return { status: ready ? 'ready' : 'skipped', cancel: function () {} }
+    return { status: ready ? 'ready' : 'skipped', backend, cancel: function () {} }
   }
-  if (!force && existsSync(join(pylibs, 'mem0'))) {
+  const plan = planInstall(ctx)
+  if (plan.status === 'missing-python') {
+    log.warn('No Python found. Install Python 3.10+ or set MEM0_PYTHON; '
+      + 'the memory service stays inactive until then.')
+    return { status: 'missing-python', backend, needed: [], cancel: function () {} }
+  }
+  if (plan.ok && !force) {
     onReady(true)
-    return { status: 'ready', cancel: function () {} }
+    return { status: 'ready', backend, needed: [], cancel: function () {} }
   }
-  if (!existsSync(req)) {
-    log.warn('requirements.txt not found at ' + req + '; skipping Python deps.')
-    return { status: 'missing-req', cancel: function () {} }
+  const targets = force ? requirementsFor(backend) : plan.needed
+  // Missing requirement manifests are a configuration problem, not a retry.
+  for (const reqName of targets) {
+    if (!existsSync(resolveReq(ctx.root, reqName))) {
+      log.warn(reqName + ' not found; cannot install the "' + backend + '" dependencies.')
+      return { status: 'missing-req', backend, needed: targets, cancel: function () {} }
+    }
   }
-  const python = findPython(root)
-  if (!python) {
-    log.warn('No Python found on PATH and no bundled runtime. Install Python 3.10+ or set '
-      + 'MEM0_PYTHON. Memory tools stay inactive until Python deps are installed.')
-    return { status: 'missing-python', cancel: function () {} }
-  }
-  const uv = findUv()
-  const plan = buildInstallCommand(uv, python, pylibs, req)
-  log.info('Installing Python deps in background into ' + pylibs + ' (using ' + plan.label + ') ...')
-  let child = null
+  const steps = targets.map((reqName) => installPlan(ctx, plan.python, reqName))
+
+  log.info('Installing ' + targets.join(', ') + ' for the "' + backend + '" backend into ' + pylibs + ' ...')
+  let index = 0
   let cancelled = false
   let output = ''
-  try {
-    child = spawn(plan.cmd, plan.args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-  } catch (err) {
-    log.warn(plan.label + ' spawn failed: ' + (err && err.message ? err.message : String(err)))
-    return { status: 'failed', cancel: function () {} }
-  }
-  const timer = setTimeout(function () {
-    try { if (child) child.kill() } catch (error) { void error }
-  }, 10 * 60 * 1000)
-  if (typeof timer.unref === 'function') timer.unref()
-  const collect = (chunk) => {
-    output += String(chunk || '')
-    if (output.length > 4000) output = output.slice(-4000)
-  }
-  if (child.stdout) child.stdout.on('data', collect)
-  if (child.stderr) child.stderr.on('data', collect)
-  child.on('error', function (err) {
-    clearTimeout(timer)
-    if (!cancelled) {
-      log.warn(plan.label + ' failed: ' + (err && err.message ? err.message : String(err)))
-      onReady(false)
-    }
-  })
-  child.on('close', function (code) {
-    clearTimeout(timer)
-    if (cancelled) return
-    if (code === 0) {
-      log.info('Python dependencies ready.')
-      onReady(existsSync(join(pylibs, 'mem0')) || true)
-    } else {
-      log.warn(plan.label + ' exited with code ' + code + '. Output:\n' + output.trim().slice(-1500))
-      onReady(false)
-    }
-  })
-  return {
+  let timedOut = false
+  let timer = null
+  const started = []
+  const state = {
     status: 'installing',
-    cancel: function () {
-      cancelled = true
-      clearTimeout(timer)
-      try { if (child) child.kill() } catch (error) { void error }
-    },
+    backend,
+    needed: targets,
+    pid: 0,
+    cancel: function () {},
+    onExit: null,
   }
+
+  const finish = function (ok) {
+    if (cancelled) return
+    onReady(ok)
+  }
+
+  const startStep = function () {
+    if (cancelled) return
+    if (index >= steps.length) {
+      // Verify by import rather than trusting the installer's exit code.
+      const after = planInstall(ctx)
+      if (after.ok) log.info('Python dependencies ready for the "' + backend + '" backend.')
+      else log.warn('Dependencies for "' + backend + '" are still missing: ' + JSON.stringify(after.missing || {}))
+      state.status = after.ok ? 'ready' : 'failed'
+      finish(after.ok)
+      return
+    }
+    const step = steps[index++]
+    let child = null
+    try {
+      child = spawn(step.cmd, step.args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      log.warn(step.label + ' spawn failed: ' + (err && err.message ? err.message : String(err)))
+      return finish(false)
+    }
+    started.push(child)
+    state.pid = child.pid || 0
+    timedOut = false
+    timer = setTimeout(function () {
+      timedOut = true
+      try { child.kill() } catch (error) { void error }
+    }, 10 * 60 * 1000)
+    if (typeof timer.unref === 'function') timer.unref()
+    const collect = (chunk) => {
+      output += String(chunk || '')
+      if (output.length > 4000) output = output.slice(-4000)
+    }
+    child.stdout.on('data', collect)
+    child.stderr.on('data', collect)
+    child.on('error', function (err) {
+      clearTimeout(timer)
+      if (cancelled) return
+      log.warn(step.label + ' failed: ' + (err && err.message ? err.message : String(err)))
+      finish(false)
+    })
+    child.on('close', function (code) {
+      clearTimeout(timer)
+      if (cancelled) return
+      if (code !== 0) {
+        const why = timedOut ? 'timed out' : 'exited with code ' + code
+        log.warn(step.label + ' ' + why + ' while installing ' + step.req + '. Output:\n' + output.trim().slice(-1500))
+        state.status = timedOut ? 'timeout' : 'failed'
+        return finish(false)
+      }
+      startStep()
+    })
+  }
+
+  state.pidTimer = null
+  state.cancel = function () {
+    cancelled = true
+    state.status = 'cancelled'
+    if (timer) clearTimeout(timer)
+    for (const child of started) {
+      try { child.kill() } catch (error) { void error }
+    }
+  }
+  // Start on the next tick so the caller can attach to the returned handle.
+  setImmediate(startStep)
+  return state
 }
 
-module.exports = { ensureDeps, ensureDepsAsync, resolveRoot, findPython, findUv }
+module.exports = {
+  ensureDeps,
+  ensureDepsAsync,
+  resolveRoot,
+  resolveReq,
+  findPython,
+  findUv,
+  resolveBackend,
+  requirementsFor,
+  missingForBackend,
+  missingModules,
+  planInstall,
+}
 
 if (require.main === module) {
   try {
