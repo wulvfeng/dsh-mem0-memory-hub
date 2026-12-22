@@ -159,31 +159,33 @@ async function readServiceToken(port, timeoutMs) {
 /**
  * Does this /health answer belong to the instance we are waiting for?
  *
- * When a token is expected, only that exact token is accepted: a legacy
- * service without one is refused rather than trusted, because "no token" also
- * describes any unrelated local process that learned the health shape.
- * When no token is expected (connect-only launches), any answer counts.
+ * Only an exact token match counts. Without an expected token there is nothing
+ * to compare against, so no /health answer can be attributed to us: a legacy
+ * service (no token) and an unrelated local process that learned the health
+ * shape are both refused. Callers that genuinely cannot supply an identity must
+ * opt into `allowConnectOnly` explicitly, which is a documented weaker check.
  */
 function identityMatches(identity, expectedToken) {
   if (!identity) return false
-  if (expectedToken) return identity.token === expectedToken
-  return !identity.legacy
+  const expected = String(expectedToken || '')
+  if (!expected) return false
+  if (identity.legacy) return false
+  return identity.token === expected
 }
 
 /**
  * Verify a port before trusting it.
  *
- * Prefers the identifying /health response and falls back to a TCP connect
- * only when the caller explicitly accepts a weaker check (used for servers in
- * tests that do not implement /health).
+ * Requires the identifying /health answer with a matching instance token. A TCP
+ * connect is used only when the caller explicitly accepts that weaker check,
+ * and it never substitutes for identity when a token is expected.
  */
 async function verifyPort(port, options) {
   const opts = options || {}
   const timeout = opts.timeoutMs || PROBE_TIMEOUT_MS
-  if (identityMatches(await probeHealth(port, timeout), opts.expectToken)) return true
-  if (opts.allowConnectOnly === false) return false
+  if (opts.expectToken) return identityMatches(await probeHealth(port, timeout), opts.expectToken)
   if (opts.allowConnectOnly) return probePort(port, timeout)
-  // Default: a listening service that does not answer /health is not ours.
+  // Nothing to compare against and no opt-in: refuse rather than trust.
   return false
 }
 
@@ -200,6 +202,10 @@ async function ensureService(options) {
   const start = options.start || function () {}
   const stalePort = options.stalePort || 0
   const verify = options.verify || {}
+  // The instance the caller is currently attached to. When set, an existing
+  // port is only reusable if it answers with EXACTLY this token; anything else
+  // on that port is a stranger and must not be adopted.
+  const expectToken = typeof verify.expectToken === 'string' ? verify.expectToken : ''
 
   // Verify BEFORE touching the port file. Deleting it first meant a healthy
   // service lost its advertised port: start() then returned the still-running
@@ -207,16 +213,19 @@ async function ensureService(options) {
   // every later request saw "no service" even though it was healthy.
   const existing = state.read(!!stalePort)
   if (existing) {
-    // A live service on the advertised port is healthy: reuse it untouched.
-    // In strict mode that means a /health answer carrying an instance token;
-    // a legacy answer without one is not trusted, and in connect-only mode a
-    // listening socket has to do.
-    const health = verify.allowConnectOnly ? null : await probeHealth(existing, verify.timeoutMs)
-    const healthy = verify.allowConnectOnly
-      ? await probePort(existing, verify.timeoutMs)
-      : Boolean(health && !health.legacy)
-    if (healthy) return existing
-    // Only now, with the port proven unusable, is it safe to drop it.
+    // A live service on the advertised port is reusable only when it is the
+    // service we are already talking to. Checking merely "some token is
+    // present" adopted orphaned instances and any local process that learned
+    // the health shape, and then no new process was ever started.
+    let reusable
+    if (verify.allowConnectOnly) {
+      reusable = await probePort(existing, verify.timeoutMs)
+    } else {
+      const health = await probeHealth(existing, verify.timeoutMs)
+      reusable = identityMatches(health, expectToken)
+    }
+    if (reusable) return existing
+    // Only now, with the port proven not ours, is it safe to drop it.
     state.invalidate()
   }
 

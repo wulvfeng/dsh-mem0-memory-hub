@@ -204,7 +204,7 @@ try {
   check('the port file still names the service',
     Number(readFileSync(portFile, 'utf8').trim()) === buggy.port, readFileSync(portFile, 'utf8').trim())
   check('the service is still healthy after a 500',
-    (await service.verifyPort(buggy.port, { timeoutMs: 2000 })) === true)
+    (await service.verifyPort(buggy.port, { timeoutMs: 2000, expectToken: HEALTH_TOKEN })) === true)
   check('state still reports the live port', fivestate.read() === buggy.port, fivestate.read())
   // And a later request still reaches the same live process: the 500 above did
   // not tear anything down, so the next call is answered (with its own 500,
@@ -232,7 +232,7 @@ try {
       slowStarts += 1
       // The health probe still passes, so a correct recovery returns the same
       // port without deleting anything.
-      return (await service.verifyPort(stalePort, { timeoutMs: 2000 })) ? stalePort : 0
+      return (await service.verifyPort(stalePort, { timeoutMs: 2000, expectToken: HEALTH_TOKEN })) ? stalePort : 0
     },
   })
   check('a timeout enters recovery', slowStarts >= 1, slowStarts)
@@ -240,7 +240,7 @@ try {
     { wanted: slow.port, got: timedOut.port })
   check('the port file survives a timeout', existsSync(portFile))
   check('the healthy service is not restarted for a timeout',
-    (await service.verifyPort(slow.port, { timeoutMs: 2000 })) === true)
+    (await service.verifyPort(slow.port, { timeoutMs: 2000, expectToken: HEALTH_TOKEN })) === true)
 
   // --- 9. cold start: no port file yet, first request must still work ----
   // After a real crash died() removes the file. The first request used to give
@@ -293,7 +293,7 @@ try {
   const genuine = await startService(0)
   live.push(genuine.server)
   check('a genuine mem0 health response passes verification',
-    (await service.verifyPort(genuine.port, { timeoutMs: 2000 })) === true)
+    (await service.verifyPort(genuine.port, { timeoutMs: 2000, expectToken: HEALTH_TOKEN })) === true)
 } finally {
   for (const server of live) await stop(server)
   rmSync(work, { recursive: true, force: true })

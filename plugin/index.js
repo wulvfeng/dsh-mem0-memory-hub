@@ -642,9 +642,13 @@ export function apply(ctx, config = {}) {
       stalePort: stalePort || 0,
       // Identity comes from the per-spawn token that /health echoes, not from
       // the pid: on Windows py.exe and venv shims exec a different interpreter,
-      // so the pid Node spawned never matches. The token is carried by start()'s
-      // return value, so nothing needs to be passed in here.
-      verify: { timeoutMs: 2000 },
+      // so the pid Node spawned never matches.
+      //
+      // expectToken is the token of the child we are ALREADY attached to, so an
+      // existing port is reused only when it is that same instance. Anything
+      // else on the port - an orphaned earlier process, or an unrelated local
+      // service - is invalidated and replaced by a fresh child.
+      verify: { timeoutMs: 2000, expectToken: serviceToken || '' },
       start: function (info) {
         // force=true only when a stale port was proven dead: then the running
         // child has to be replaced, otherwise it returns the old handle and no
@@ -672,7 +676,10 @@ export function apply(ctx, config = {}) {
     const port = await service.ensureService({
       state: portState,
       stalePort: 0,
-      verify: { timeoutMs: 2000 },
+      // Same rule as recovery: only the instance we already own may be reused.
+      // With no child (cold start) the token is empty, so identityMatches
+      // rejects whatever sits on the port and a fresh child is started.
+      verify: { timeoutMs: 2000, expectToken: serviceToken || '' },
       start: function () {
         try { return startService() } catch (error) { return null }
       },

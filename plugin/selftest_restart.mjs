@@ -103,7 +103,7 @@ try {
   check('the port file names the restarted service',
     Number(readFileSync(portFile, 'utf8').trim()) === samePort, readFileSync(portFile, 'utf8').trim())
   check('the restarted service answers /health',
-    (await service.verifyPort(samePort, { timeoutMs: 2000 })) === true)
+    (await service.verifyPort(samePort, { timeoutMs: 2000, expectToken: token1 })) === true)
   check('the restarted service reports the expected token',
     (await service.readServiceToken(samePort, 2000)) === token1)
 
@@ -138,7 +138,7 @@ try {
   check('the port file names the new port',
     Number(readFileSync(diffFile, 'utf8').trim()) === newPort, readFileSync(diffFile, 'utf8').trim())
   check('the restarted service on a new port is healthy',
-    (await service.verifyPort(newPort, { timeoutMs: 2000 })) === true)
+    (await service.verifyPort(newPort, { timeoutMs: 2000, expectToken: token2 })) === true)
 
   // =====================================================================
   // 3. Launcher case: the pid Node spawned differs from the serving pid
@@ -247,11 +247,90 @@ try {
   let startCalls4 = 0
   const reused = await service.ensureService({
     state: state4,
-    verify: { timeoutMs: 2000 },
+    // The caller is already attached to this instance, so it names its token;
+    // only a matching answer counts as reusable.
+    verify: { timeoutMs: 2000, expectToken: healthyToken },
     start: async () => { startCalls4 += 1; return { token: 'tok-unused' } },
   })
   check('a healthy service is reused without starting', startCalls4 === 0, startCalls4)
   check('the healthy port is returned', reused === healthy.port, { wanted: healthy.port, got: reused })
+
+  // =====================================================================
+  // 8. Existing port holds token A, caller expects B -> not reused
+  // =====================================================================
+  // An orphaned earlier instance (or another install) still answers /health
+  // with a perfectly valid token of its own. It must NOT be adopted: the
+  // caller names the instance it owns, and only that one may be reused.
+  const tokenA = 'tok-instance-a'
+  const tokenB = 'tok-instance-b'
+  const orphan = await startRealService(0, tokenA, 200005)
+  live.push(orphan.server)
+  const orphanFile = join(work, 'orphan-port.txt')
+  writeFileSync(orphanFile, String(orphan.port))
+  const orphanState = service.createPortState({ portFile: orphanFile, cooldownMs: 5000 })
+
+  let orphanStarts = 0
+  let replacementPort = 0
+  const notAdopted = await service.ensureService({
+    state: orphanState,
+    verify: { timeoutMs: 2000, expectToken: tokenB },
+    start: async () => {
+      orphanStarts += 1
+      // The caller's own instance starts on a fresh port.
+      const svc = await startRealService(0, tokenB, 200006)
+      live.push(svc.server)
+      replacementPort = svc.port
+      writeFileSync(orphanFile, String(svc.port))
+      return { token: tokenB }
+    },
+  })
+  check('a service answering with a different token is not adopted',
+    notAdopted !== orphan.port, { orphan: orphan.port, got: notAdopted })
+  check('a fresh instance was started instead', orphanStarts === 1, orphanStarts)
+  check('the caller gets its own instance', notAdopted === replacementPort,
+    { wanted: replacementPort, got: notAdopted })
+  check('the orphan keeps running but is no longer advertised',
+    Number(readFileSync(orphanFile, 'utf8').trim()) !== orphan.port,
+    readFileSync(orphanFile, 'utf8').trim())
+
+  // =====================================================================
+  // 9. No expected token, foreign service on the port -> not reused
+  // =====================================================================
+  // Cold start with no attached child: there is no identity to compare
+  // against, so an unknown service must not be trusted just because it looks
+  // healthy.
+  const stranger = await startRealService(0, 'tok-stranger', 200007)
+  live.push(stranger.server)
+  const strangerFile = join(work, 'stranger-port.txt')
+  writeFileSync(strangerFile, String(stranger.port))
+  const strangerState = service.createPortState({ portFile: strangerFile, cooldownMs: 5000 })
+  let strangerStarts = 0
+  const strangerResult = await service.ensureService({
+    state: strangerState,
+    verify: { timeoutMs: 500 }, // no expectToken
+    start: async () => {
+      strangerStarts += 1
+      return { token: 'tok-ours-2' } // never binds, so the wait must fail
+    },
+  })
+  check('an unknown service is not reused without an expected token', strangerResult === 0, strangerResult)
+  check('a start was attempted for the unknown service', strangerStarts === 1, strangerStarts)
+
+  // =====================================================================
+  // 10. verifyPort refuses an unidentified service on the production path
+  // =====================================================================
+  check('verifyPort refuses without an expected token',
+    (await service.verifyPort(healthy.port, { timeoutMs: 1000 })) === false)
+  check('verifyPort accepts with the matching token',
+    (await service.verifyPort(healthy.port, { timeoutMs: 1000, expectToken: healthyToken })) === true)
+  check('verifyPort refuses a mismatched token',
+    (await service.verifyPort(healthy.port, { timeoutMs: 1000, expectToken: 'tok-wrong' })) === false)
+  check('identityMatches refuses an empty expectation',
+    service.identityMatches({ pid: 1, token: 'x', legacy: false }, '') === false)
+  check('identityMatches refuses a legacy answer even with an expectation',
+    service.identityMatches({ pid: 1, token: '', legacy: true }, 'x') === false)
+  check('identityMatches accepts an exact match',
+    service.identityMatches({ pid: 1, token: 'x', legacy: false }, 'x') === true)
 } finally {
   for (const server of live) await closeServer(server)
   rmSync(work, { recursive: true, force: true })

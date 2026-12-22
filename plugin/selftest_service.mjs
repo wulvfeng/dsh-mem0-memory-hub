@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Service recovery test: a stale port file must not make the plugin believe a
  * dead service is alive.
  *
@@ -115,7 +115,7 @@ try {
     let starts4 = 0
     const port4 = await service.ensureService({
       state: state4,
-      verify: { timeoutMs: 2000 },
+      verify: { timeoutMs: 2000, expectToken: HEALTH_TOKEN },
       start: () => { starts4 += 1; return null },
     })
     check('a healthy service is reused', port4 === livePort, port4)
