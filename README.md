@@ -6,6 +6,8 @@
 
 ![记忆面板：助理卡片与记忆列表](plugin/docs/preview.svg)
 
+完整变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
 ---
 
 ## 特性
