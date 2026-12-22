@@ -98,16 +98,19 @@ function probePort(port, timeoutMs) {
 }
 
 /**
- * Confirm a port is served by OUR service, not just by something listening.
+ * Ask a port who it is.
  *
  * A bare TCP connect is not enough: if the old port number was reused by an
  * unrelated local process, the plugin would send memory reads and writes to
  * it. The Python service answers GET /health with JSON that identifies itself,
- * so require that shape before trusting the port.
+ * so require that shape - and return the pid, which is what distinguishes a
+ * freshly started process from the one that just died on the same port number.
+ *
+ * @returns the service pid, or 0 when the port is not our service.
  */
 function probeHealth(port, timeoutMs) {
   return new Promise((resolve) => {
-    if (!port) return resolve(false)
+    if (!port) return resolve(0)
     const target = {
       host: '127.0.0.1',
       port: port,
@@ -124,16 +127,21 @@ function probeHealth(port, timeoutMs) {
       res.on('end', () => {
         try {
           const doc = JSON.parse(body)
-          // pid is what the mem0 service reports; its presence is the identity.
-          resolve(Boolean(doc && doc.ok === true && typeof doc.pid === 'number'))
+          if (doc && doc.ok === true && typeof doc.pid === 'number') return resolve(doc.pid)
+          resolve(0)
         } catch (error) {
-          resolve(false)
+          resolve(0)
         }
       })
     })
-    req.on('timeout', () => { req.destroy(); resolve(false) })
-    req.on('error', () => resolve(false))
+    req.on('timeout', () => { req.destroy(); resolve(0) })
+    req.on('error', () => resolve(0))
   })
+}
+
+/** The pid a live service reports on a port, or 0 when it is not ours. */
+async function readServicePid(port, timeoutMs) {
+  return probeHealth(port, timeoutMs)
 }
 
 /**
@@ -169,17 +177,28 @@ async function ensureService(options) {
 
   // Verify BEFORE touching the port file. Deleting it first meant a healthy
   // service lost its advertised port: start() then returned the still-running
-  // child (no new process was spawned to rewrite the file), the wait loop timed
-  // out and every later request saw "no service" even though it was healthy.
+  // child (no new process rewrote the file), the wait loop timed out and
+  // every later request saw "no service" even though it was healthy.
   const existing = state.read(!!stalePort)
-  if (existing && await verifyPort(existing, verify)) return existing
-  // Only now, with the port proven unusable, is it safe to drop it.
-  if (existing) state.invalidate()
+  if (existing) {
+    // A live service on the advertised port is healthy: reuse it untouched.
+    // With full identity checking that means a /health answer; in the weaker
+    // connect-only mode a listening socket has to do.
+    const healthy = verify.allowConnectOnly
+      ? await probePort(existing, verify.timeoutMs)
+      : await readServicePid(existing, verify.timeoutMs)
+    if (healthy) return existing
+    // Only now, with the port proven unusable, is it safe to drop it.
+    state.invalidate()
+  }
 
   if (state.coolingDown()) return 0
   let started = null
   try {
-    started = start({ stalePort: stalePort, force: Boolean(stalePort) })
+    // start() may be synchronous (the plugin's startService returns a child)
+    // or asynchronous (tests, and any future async launcher). Awaiting both is
+    // what makes the pid available for the identity check below.
+    started = await start({ stalePort: stalePort, force: Boolean(stalePort) })
   } catch (error) {
     started = null
   }
@@ -187,11 +206,31 @@ async function ensureService(options) {
     state.markFailed()
     return 0
   }
+
+  // Identify the new process. A restart very often binds the SAME port number
+  // the dead service used, so the port number says nothing about whether this
+  // is a new service; rejecting `port === existing` made every in-place restart
+  // time out and report "service unavailable".
+  const expectedPid = typeof started.pid === 'number' ? started.pid : 0
+
   // Give the new process a moment to write its port file and answer.
   for (let attempt = 0; attempt < 40; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 100))
     const port = state.read(true)
-    if (port && port !== existing && await verifyPort(port, verify)) return port
+    if (!port) continue
+    if (verify.allowConnectOnly) {
+      // Weaker mode: no identity is available, so trust a listening port.
+      if (await probePort(port, verify.timeoutMs)) return port
+      continue
+    }
+    const pid = await readServicePid(port, verify.timeoutMs)
+    if (!pid) continue
+    // Same port number is fine - a restart usually rebinds it. What must be
+    // right is the PROCESS: when start() told us which pid it spawned, only
+    // that pid may be accepted as the new service. Anything else owns the port
+    // now, and is not ours.
+    if (expectedPid && pid !== expectedPid) continue
+    return port
   }
   state.markFailed()
   return 0
@@ -201,6 +240,7 @@ module.exports = {
   createPortState,
   probePort,
   probeHealth,
+  readServicePid,
   verifyPort,
   ensureService,
   DEFAULT_COOLDOWN_MS,
