@@ -27,6 +27,7 @@ next query rebuilds it from the Markdown files.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -41,7 +42,7 @@ SCOPES = ("session", "project", "global")
 ABOUTS = ("user", "agent")
 
 # Frontmatter keys written in a fixed order so a diff stays readable.
-META_ORDER = ("id", "scope", "project", "session", "about", "created_at", "updated_at", "source", "tags")
+META_ORDER = ("id", "scope", "project", "session", "about", "turn", "created_at", "updated_at", "source", "tags")
 
 _WRITE_LOCK = threading.RLock()
 
@@ -270,6 +271,38 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         "CREATE TABLE IF NOT EXISTS links (src TEXT NOT NULL, dst TEXT NOT NULL, PRIMARY KEY (src, dst))"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS links_dst ON links(dst)")
+    # Raw conversation turns, indexed beside the memories they produced.
+    # The transcripts themselves stay in DSH's own session logs; this table is
+    # the searchable projection, so a memory can be traced back to the exact
+    # turn it came from without storing the conversation twice.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS turns (
+            session     TEXT NOT NULL,
+            project     TEXT NOT NULL DEFAULT '',
+            turn        INTEGER NOT NULL DEFAULT 0,
+            start_seq   INTEGER NOT NULL DEFAULT 0,
+            end_seq     INTEGER NOT NULL DEFAULT 0,
+            user_text   TEXT NOT NULL DEFAULT '',
+            assistant   TEXT NOT NULL DEFAULT '',
+            source      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (session, turn)
+        )
+        """
+    )
+    try:
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5("
+            "user_text, assistant, tokenize='trigram')"
+        )
+    except sqlite3.OperationalError:
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5("
+            "user_text, assistant, tokenize='unicode61 remove_diacritics 2')"
+        )
+    conn.execute("CREATE INDEX IF NOT EXISTS turns_session ON turns(session)")
+    conn.execute("CREATE INDEX IF NOT EXISTS turns_created ON turns(created_at)")
     conn.commit()
 
 
@@ -449,6 +482,10 @@ def write_memory(text: str, scope: str, project: str, session: str, about: str,
             if key == "created_at":
                 # A migrated memory keeps the timestamp it was first stored at.
                 meta["created_at"] = str(value or meta["created_at"])
+                continue
+            if key in ("turn", "source", "tags", "session", "project", "about"):
+                if value not in (None, ""):
+                    meta[key] = value
                 continue
             if key not in meta and value not in (None, ""):
                 meta[key] = value
@@ -683,8 +720,189 @@ def _pattern_for(token: str) -> str:
     return safe + "%"
 
 
+_CJK_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def query_tokens(query: str) -> list[str]:
+    """Split a query into matchable tokens, splitting CJK runs into bigrams.
+
+    CJK has no word boundaries, so a run longer than two characters becomes
+    overlapping bigrams ("知识图谱怎么用" -> 知识/识图/图谱/谱怎/怎么/么用).
+    Those bigrams feed coverage scoring in the temporal and graph strategies;
+    the FTS index itself stays on the trigram tokenizer, which handles exact
+    substring matching for every language.
+    """
+    tokens: list[str] = []
+    for tok in re.findall(r"\w+", str(query or "").lower()):
+        if len(tok) > 2 and _CJK_RE.search(tok):
+            tokens.extend(tok[i:i + 2] for i in range(len(tok) - 1))
+        elif tok:
+            tokens.append(tok)
+    return tokens
+
+
+def rrf_fusion(ranked_lists: list[list[dict]], k: int = 60) -> list[dict]:
+    """Reciprocal Rank Fusion: score = sum(1 / (k + rank)) across lists."""
+    scores: dict[str, float] = {}
+    items: dict[str, dict] = {}
+    via: dict[str, list[str]] = {}
+    for name, results in ranked_lists:
+        for rank, item in enumerate(results, start=1):
+            key = str(item.get("id") or "")
+            if not key:
+                continue
+            items.setdefault(key, item)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
+            via.setdefault(key, []).append(name)
+    fused = []
+    for key, score in sorted(scores.items(), key=lambda kv: kv[1], reverse=True):
+        merged = dict(items[key])
+        merged["score"] = round(score, 4)
+        merged["via"] = via.get(key, [])
+        fused.append(merged)
+    return fused
+
+
+def _resolve_link(conn: sqlite3.Connection, target: str) -> str:
+    """Resolve a [[link]] to a memory id: exact id, then body prefix, then title line."""
+    target = str(target or "").strip()
+    if not target:
+        return ""
+    if _valid_id(target):
+        row = conn.execute("SELECT id FROM memories WHERE id = ?", (target,)).fetchone()
+        if row is not None:
+            return str(row["id"])
+    row = conn.execute("SELECT id FROM memories WHERE body = ? LIMIT 1", (target,)).fetchone()
+    if row is not None:
+        return str(row["id"])
+    row = conn.execute("SELECT id FROM memories WHERE body LIKE ? ORDER BY LENGTH(body) LIMIT 1",
+                       (target + "%",)).fetchone()
+    if row is not None:
+        return str(row["id"])
+    return ""
+
+
+def _neighborhood(conn: sqlite3.Connection, memory_id: str, hops: int = 2) -> dict[str, float]:
+    """Weighted BFS over the wikilink edges: forward 1.0, backlink 0.8, hop-2 0.5.
+
+    Edges are stored with the raw link text; resolve each one to a memory so
+    a link written as a full sentence still connects when it names a memory.
+    """
+    out: dict[str, float] = {}
+    forward: list[str] = []
+    resolved_cache: dict[str, str] = {}
+
+    def resolve(target: str) -> str:
+        if target not in resolved_cache:
+            resolved_cache[target] = _resolve_link(conn, target)
+        return resolved_cache[target]
+
+    for row in conn.execute("SELECT dst FROM links WHERE src = ?", (memory_id,)):
+        dst = resolve(str(row["dst"]))
+        if dst and dst != memory_id:
+            out[dst] = max(out.get(dst, 0.0), 1.0)
+            forward.append(dst)
+    for row in conn.execute("SELECT src FROM links WHERE dst IN (?, ?)",
+                            (memory_id, _first_line(conn, memory_id))):
+        src = str(row["src"])
+        if src != memory_id:
+            out[src] = max(out.get(src, 0.0), 0.8)
+    if hops >= 2:
+        for hop1 in forward:
+            for row in conn.execute("SELECT dst FROM links WHERE src = ?", (hop1,)):
+                dst = resolve(str(row["dst"]))
+                if dst and dst != memory_id and dst not in out:
+                    out[dst] = 0.5
+    return out
+
+
+def _first_line(conn: sqlite3.Connection, memory_id: str) -> str:
+    row = conn.execute("SELECT body FROM memories WHERE id = ?", (memory_id,)).fetchone()
+    if row is None:
+        return ""
+    return str(row["body"] or "").split("\n", 1)[0].strip("# ").strip()
+
+
+def _keyword_hits(conn: sqlite3.Connection, query: str, where: str, params: list, limit: int) -> list[dict]:
+    """FTS5 first, word-prefix LIKE second, substring LIKE last."""
+    rows_by_id: dict[str, object] = {}
+    scores: dict[str, float] = {}
+    match = _fts_query(query)
+    if match:
+        try:
+            for row in conn.execute(
+                "SELECT m.*, bm25(memories_fts) AS rank FROM memories_fts "
+                "JOIN memories m ON m.rowid = memories_fts.rowid "
+                "WHERE memories_fts MATCH ? AND " + where + " LIMIT ?",
+                [match] + params + [limit],
+            ):
+                rows_by_id[row["id"]] = row
+                scores[row["id"]] = 1.0 / (1.0 + abs(float(row["rank"] or 0.0)))
+        except sqlite3.OperationalError:
+            pass
+    for token in _word_tokens(query):
+        pattern = _pattern_for(token)
+        if not pattern:
+            continue
+        for row in conn.execute(
+            "SELECT * FROM memories WHERE lower(body) LIKE ? AND " + where + " LIMIT ?",
+            [pattern] + params + [limit],
+        ):
+            rows_by_id.setdefault(row["id"], row)
+            scores[row["id"]] = max(scores.get(row["id"], 0.0), 0.55)
+    if not rows_by_id:
+        needle = str(query or "").strip().replace("%", "").replace("_", "")
+        if needle:
+            for row in conn.execute(
+                "SELECT * FROM memories WHERE body LIKE ? AND " + where + " LIMIT ?",
+                ["%" + needle + "%"] + params + [limit],
+            ):
+                rows_by_id[row["id"]] = row
+                scores[row["id"]] = 0.3
+    out = [_row_to_result(row, scores.get(row["id"], 0.0)) for row in rows_by_id.values()]
+    out.sort(key=lambda item: item["score"], reverse=True)
+    return out
+
+
+def _temporal_hits(conn: sqlite3.Connection, query: str, where: str, params: list,
+                   limit: int, days_back: int = 7) -> list[dict]:
+    """Recent memories scored by bigram coverage, then recency."""
+    tokens = query_tokens(query)
+    if not tokens:
+        return []
+    unique = set(tokens)
+    cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - days_back * 86400))
+    scored = []
+    for row in conn.execute(
+        "SELECT * FROM memories WHERE " + where + " AND created_at >= ? LIMIT 400",
+        params + [cutoff],
+    ):
+        body = str(row["body"] or "").lower()
+        matched = [t for t in unique if t in body]
+        if not matched:
+            continue
+        coverage = len(matched) / len(unique)
+        hits_count = sum(body.count(t) for t in matched)
+        age_days = 0.0
+        try:
+            age_days = max(0.0, (time.time() - time.mktime(
+                time.strptime(str(row["created_at"]), "%Y-%m-%d %H:%M:%S"))) / 86400.0)
+        except (ValueError, OverflowError):
+            pass
+        score = coverage * 10.0 + max(0.5, 5.0 - age_days * 0.5) + min(hits_count, 20) * 0.1
+        scored.append((score, row))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [_row_to_result(row, score) for score, row in scored[:limit]]
+
+
 def search(query: str, scope: str, project: str, session: str, limit: int = 5,
-           about: str = "", foreign_project: bool = False) -> list[dict]:
+           about: str = "", foreign_project: bool = False, remember: bool = True) -> list[dict]:
+    """Multi-strategy recall: keyword + wikilink graph + temporal, RRF-fused.
+
+    Every result carries ``via`` (which strategies surfaced it) and
+    ``strength`` (decayed recall strength, 1.0 when never recalled) so the
+    ranking stays explainable.
+    """
     sync_index()
     filters = _filters_for(scope, project, session, foreign_project)
     if not filters:
@@ -692,58 +910,51 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
     where, params = _build_where(filters, about, project)
     conn = _connect()
     try:
-        scores: dict[str, float] = {}
-        rows_by_id: dict[str, object] = {}
+        pool = max(limit * 4, 20)
+        keyword = _keyword_hits(conn, query, where, params, pool)
 
-        # 1. FTS5: exact substring matching for any language, trigram-indexed.
-        match = _fts_query(query)
-        if match:
-            try:
-                for row in conn.execute(
-                    "SELECT m.*, bm25(memories_fts) AS rank FROM memories_fts "
-                    "JOIN memories m ON m.rowid = memories_fts.rowid "
-                    "WHERE memories_fts MATCH ? AND " + where + " LIMIT ?",
-                    [match] + params + [max(limit * 8, 60)],
-                ):
-                    rows_by_id[row["id"]] = row
-                    # bm25 is negative-better; map into a 0..1-ish score.
-                    rank = float(row["rank"] or 0.0)
-                    scores[row["id"]] = 1.0 / (1.0 + abs(rank))
-            except sqlite3.OperationalError:
-                pass
+        graph: list[dict] = []
+        if keyword:
+            weights: dict[str, float] = {}
+            seeds = {item["id"] for item in keyword}
+            for seed in keyword[:5]:
+                for neighbour, weight in _neighborhood(conn, str(seed["id"]), hops=2).items():
+                    if neighbour in seeds:
+                        continue
+                    weights[neighbour] = max(weights.get(neighbour, 0.0), weight)
+            allowed = {row["id"] for row in conn.execute("SELECT id FROM memories WHERE " + where, params)}
+            for memory_id, weight in sorted(weights.items(), key=lambda kv: -kv[1]):
+                if memory_id not in allowed:
+                    continue
+                row = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+                if row is not None:
+                    graph.append(_row_to_result(row, 3.0 * weight))
 
-        # 2. Word tokens (pnpm, bge-m3, D:\\path). The trigram tokenizer splits
-        #    on whitespace and punctuation, so a query token that ends up
-        #    shorter than 3 characters contributes nothing to a phrase match;
-        #    a prefix LIKE recovers exactly those cases.
-        for token in _word_tokens(query):
-            pattern = _pattern_for(token)
-            if not pattern:
-                continue
-            for row in conn.execute(
-                "SELECT * FROM memories WHERE lower(body) LIKE ? AND " + where + " LIMIT ?",
-                [pattern] + params + [max(limit * 8, 60)],
-            ):
-                rows_by_id.setdefault(row["id"], row)
-                scores[row["id"]] = max(scores.get(row["id"], 0.0), 0.55)
+        temporal = _temporal_hits(conn, query, where, params, pool)
 
-        # 3. Last resort: a one-character CJK query has no trigram at all.
-        if not rows_by_id:
-            needle = str(query or "").strip().replace("%", "").replace("_", "")
-            if needle:
-                for row in conn.execute(
-                    "SELECT * FROM memories WHERE body LIKE ? AND " + where +
-                    " ORDER BY updated_at DESC LIMIT ?",
-                    ["%" + needle + "%"] + params + [max(limit * 4, 20)],
-                ):
-                    rows_by_id[row["id"]] = row
-                    scores[row["id"]] = 0.3
+        if len([lst for lst in (keyword, graph, temporal) if lst]) > 1:
+            merged = rrf_fusion([("keyword", keyword), ("graph", graph), ("temporal", temporal)])
+        else:
+            merged = []
+            for name, lst in (("keyword", keyword), ("graph", graph), ("temporal", temporal)):
+                for item in lst:
+                    merged.append(dict(item, via=[name]))
+
+        strengths = {}
+        for row in conn.execute("SELECT id, strength, last_hit FROM memories"):
+            strengths[row["id"]] = decay_strength(row["strength"], row["last_hit"])
+        for item in merged:
+            item["strength"] = round(strengths.get(str(item["id"]), 1.0), 3)
+            if item["strength"] != 1.0:
+                item["score"] = round(float(item.get("score") or 0.0) * (1.0 + 0.5 * item["strength"]), 4)
+        merged.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
+        ranked = merged[:limit]
     finally:
         conn.close()
 
-    out = [_row_to_result(row, scores.get(row["id"], 0.0)) for row in rows_by_id.values()]
-    out.sort(key=lambda item: (item["score"], str(item["updated_at"] or "")), reverse=True)
-    return out[:limit]
+    if remember and ranked:
+        record_recall([item["id"] for item in ranked])
+    return ranked
 
 
 def list_recent(scope: str, project: str, session: str, limit: int = 50,
@@ -909,6 +1120,7 @@ def stats() -> dict:
         "newest": newest,
         "vault": _root(),
         "store_mb": round(_dir_size(_root()) / 1048576, 2),
+        "transcript": transcript_stats(),
     }
 
 
@@ -930,3 +1142,253 @@ def delete_bucket(scope: str, project: str = "", session: str = "") -> int:
         if delete_memory(str(item["id"])):
             removed += 1
     return removed
+
+
+# --------------------------------------------------------------------------
+# conversation transcript index
+# --------------------------------------------------------------------------
+
+def record_turn(session: str, project: str, turn: int, user_text: str, assistant: str,
+                start_seq: int = 0, end_seq: int = 0, source: str = "") -> bool:
+    """Index one finished conversation turn so it can be searched and traced.
+
+    Only the searchable text is copied - the conversation itself already lives
+    in DSH's session log, which stays the source of truth.
+    """
+    if not session:
+        return False
+    user_text = str(user_text or "")
+    assistant = str(assistant or "")
+    if not user_text and not assistant:
+        return False
+    key_turn = int(turn or 0)
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO turns (session, project, turn, start_seq, end_seq,
+                                   user_text, assistant, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session, turn) DO UPDATE SET
+                    project=excluded.project, start_seq=excluded.start_seq,
+                    end_seq=excluded.end_seq, user_text=excluded.user_text,
+                    assistant=excluded.assistant, source=excluded.source
+                """,
+                (session, project or "", key_turn, int(start_seq or 0), int(end_seq or 0),
+                 user_text, assistant, source or "", _now()),
+            )
+            conn.execute("DELETE FROM turns_fts WHERE rowid = "
+                         "(SELECT rowid FROM turns WHERE session = ? AND turn = ?)",
+                         (session, key_turn))
+            conn.execute(
+                "INSERT INTO turns_fts (rowid, user_text, assistant) "
+                "SELECT rowid, user_text, assistant FROM turns WHERE session = ? AND turn = ?",
+                (session, key_turn),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+
+def _turn_row(row) -> dict:
+    return {
+        "id": str(row["session"]) + "-" + str(row["turn"]),
+        "session": row["session"],
+        "project": row["project"],
+        "turn": row["turn"],
+        "user": row["user_text"],
+        "assistant": row["assistant"],
+        "source": row["source"],
+        "created_at": row["created_at"],
+    }
+
+
+def search_turns(query: str, session: str = "", project: str = "", limit: int = 10) -> list[dict]:
+    """Search indexed turns; an empty query lists the newest ones."""
+    conn = _connect()
+    try:
+        clauses, params = [], []
+        if session:
+            clauses.append("session = ?")
+            params.append(session)
+        if project:
+            clauses.append("project = ?")
+            params.append(project)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        needle = str(query or "").strip()
+        rows = []
+        if needle:
+            match = _fts_query(needle)
+            if match:
+                try:
+                    rows = conn.execute(
+                        "SELECT t.* FROM turns_fts f JOIN turns t ON t.rowid = f.rowid "
+                        "WHERE turns_fts MATCH ?" + where +
+                        " ORDER BY t.created_at DESC LIMIT ?",
+                        [match] + params + [max(1, int(limit))],
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+            if not rows:
+                like = "%" + needle.replace("%", "").replace("_", "") + "%"
+                base = ("(user_text LIKE ? OR assistant LIKE ?)")
+                if clauses:
+                    base = base + " AND " + " AND ".join(clauses)
+                rows = conn.execute(
+                    "SELECT * FROM turns WHERE " + base +
+                    " ORDER BY created_at DESC LIMIT ?",
+                    [like, like] + params + [max(1, int(limit))],
+                ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM turns" + where + " ORDER BY created_at DESC LIMIT ?",
+                params + [max(1, int(limit))],
+            ).fetchall()
+    finally:
+        conn.close()
+    return [_turn_row(row) for row in rows]
+
+
+def turns_for_memory(memory_id: str) -> list[dict]:
+    """The conversation turn that produced a memory (via its session + turn tag)."""
+    stored = read_memory(memory_id)
+    if stored is None:
+        return []
+    meta = stored.get("meta") or {}
+    session = str(meta.get("session") or "")
+    turn = str(meta.get("turn") or "")
+    if not session or not turn.isdigit():
+        return []
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM turns WHERE session = ? AND turn = ?",
+                           (session, int(turn))).fetchone()
+    finally:
+        conn.close()
+    return [_turn_row(row)] if row is not None else []
+
+
+def transcript_stats() -> dict:
+    conn = _connect()
+    try:
+        total = conn.execute("SELECT COUNT(*) AS n FROM turns").fetchone()["n"]
+        sessions = conn.execute("SELECT COUNT(DISTINCT session) AS n FROM turns").fetchone()["n"]
+        newest = conn.execute("SELECT MAX(created_at) AS v FROM turns").fetchone()["v"]
+    finally:
+        conn.close()
+    return {"turns": total, "sessions": sessions, "newest": newest}
+
+
+def prune_turns(keep_sessions: set | None = None, before: str = "") -> int:
+    """Drop transcript rows for deleted sessions or older than a date."""
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            removed = 0
+            if keep_sessions is not None:
+                for row in conn.execute("SELECT DISTINCT session FROM turns").fetchall():
+                    if row["session"] not in keep_sessions:
+                        conn.execute("DELETE FROM turns WHERE session = ?", (row["session"],))
+                        removed += 1
+            if before:
+                conn.execute("DELETE FROM turns WHERE created_at < ?", (before,))
+            conn.execute("DELETE FROM turns_fts WHERE rowid NOT IN (SELECT rowid FROM turns)")
+            conn.commit()
+            return removed
+        finally:
+            conn.close()
+
+
+# --------------------------------------------------------------------------
+# memory strength (forgetting curve)
+# --------------------------------------------------------------------------
+
+DECAY_BASE_DAYS = 7.0
+
+
+def record_recall(ids: list[str]) -> int:
+    """Stamp that these memories were just recalled into a context."""
+    ids = [str(i) for i in ids if i]
+    if not ids:
+        return 0
+    now = time.time()
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            for memory_id in ids:
+                conn.execute(
+                    "UPDATE memories SET strength = MIN(3.0, strength + 0.35), last_hit = ? WHERE id = ?",
+                    (now, memory_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    return len(ids)
+
+
+def decay_strength(strength: float, last_hit: float, now: float | None = None) -> float:
+    """Ebbinghaus-style decay; never-recalled memories stay neutral (1.0)."""
+    try:
+        strength = float(strength if strength is not None else 1.0)
+        last_hit = float(last_hit or 0.0)
+    except (TypeError, ValueError):
+        return 1.0
+    if last_hit <= 0:
+        return 1.0
+    now = time.time() if now is None else now
+    days = max(0.0, (now - last_hit) / 86400.0)
+    horizon = DECAY_BASE_DAYS * (1.0 + math.log(max(1.0, strength)))
+    return max(0.05, min(1.0, math.exp(-days / horizon)))
+
+
+# --------------------------------------------------------------------------
+# token-budgeted context assembly
+# --------------------------------------------------------------------------
+
+def estimate_tokens(text: str) -> int:
+    """Rough token count that stays honest for Chinese.
+
+    ``len/3`` (the usual English heuristic) under-counts CJK by about 2x,
+    which would blow a budget the caller set deliberately. Count CJK and
+    non-CJK runs separately: ~1 token per CJK char, ~1 per 4 latin chars.
+    """
+    if not text:
+        return 0
+    text = str(text)
+    cjk = len(_CJK_RE.findall(text))
+    other = len(_CJK_RE.sub("", text))
+    return max(1, cjk + (other + 3) // 4)
+
+
+def assemble(results: list[dict], token_budget: int = 800) -> str:
+    """Build one markdown block of memories that fits a token budget."""
+    if not results:
+        return ""
+    header = "## 相关记忆\n\n"
+    footer = "\n---\n*来自本地记忆库*"
+    available = max(64, int(token_budget) - estimate_tokens(header) - estimate_tokens(footer))
+    lines: list[str] = []
+    used = 0
+    for item in results:
+        scope = (item.get("metadata") or {}).get("scope") or ""
+        label = {"global": "全局", "project": "项目", "session": "本会话"}.get(scope, scope)
+        about = (item.get("metadata") or {}).get("about")
+        tag = "笔记" if about == "agent" else "事实"
+        body = str(item.get("memory") or "").strip()
+        chunk = "- [" + label + "·" + tag + "] " + body
+        cost = estimate_tokens(chunk)
+        if used + cost > available:
+            remaining = available - used
+            if remaining < 24:
+                break
+            keep = max(8, remaining - 8)
+            lines.append(chunk[:keep] + "…")
+            used = available
+            break
+        lines.append(chunk)
+        used += cost
+    if not lines:
+        return ""
+    return header + "\n".join(lines) + footer.replace("*来自本地记忆库*", "*来自本地记忆库，约 " + str(used) + " tokens*")

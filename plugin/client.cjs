@@ -268,6 +268,7 @@ function Row(props) {
     ),
     editing ? null : h('div', { style: S.actions },
       props.onPage ? h('button', { style: S.tiny, onClick: function () { props.onPage(row.id) } }, '页面') : null,
+      props.onTranscript ? h('button', { style: S.tiny, onClick: function () { props.onTranscript(row.id) } }, '原文') : null,
       h('button', { style: S.tiny, onClick: function () { props.onEdit(row) } }, '编辑'),
       h('button', {
         style: S.tiny,
@@ -1107,6 +1108,98 @@ function Settings(props) {
 }
 
 /**
+ * Raw conversation viewer. Two modes: provenance for one memory (the turn it
+ * was distilled from) and a free search over the transcript index. The
+ * transcripts themselves live in DSH's session logs; this reads the index.
+ */
+function TranscriptView(props) {
+  const [turns, setTurns] = useState([])
+  const [query, setQuery] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [memory, setMemory] = useState(null)
+
+  const load = useCallback(function (q) {
+    setLoading(true)
+    setError('')
+    if (props.memoryId) {
+      get('/provenance?id=' + encodeURIComponent(props.memoryId)).then(function (res) {
+        setLoading(false)
+        if (!res || !res.ok) { setError((res && res.error) || '读取失败'); return }
+        setMemory(res.memory || null)
+        setTurns(res.turns || [])
+      })
+      return
+    }
+    get('/transcript?limit=40' + (q ? '&q=' + encodeURIComponent(q) : '')).then(function (res) {
+      setLoading(false)
+      if (!res || !res.ok) { setError((res && res.error) || '读取失败'); return }
+      setTurns(res.results || [])
+    })
+  }, [props.memoryId])
+
+  useEffect(function () { load('') }, [load])
+
+  const turnCard = function (turn) {
+    return h('div', { key: turn.id || turn.turn, style: Object.assign({}, S.gcard, { marginBottom: '10px' }) },
+      h('div', { style: S.meta },
+        h('span', { style: S.pill }, '第 ' + turn.turn + ' 轮'),
+        turn.project ? h('span', { style: S.pill }, turn.project) : null,
+        h('span', null, String(turn.created_at || '').slice(0, 19)),
+        h('span', { style: S.spacer }),
+        h('span', { style: S.muted }, '来自 ' + (turn.source || '对话'))
+      ),
+      h('div', { style: Object.assign({}, S.text, { fontSize: '12.5px' }) },
+        h('strong', null, '👤 用户：'), ' ' + String(turn.user || '（空）')),
+      h('div', { style: Object.assign({}, S.text, { fontSize: '12.5px', opacity: 0.85 }) },
+        h('strong', null, '🤖 助手：'), ' ' + String(turn.assistant || '（空）'))
+    )
+  }
+
+  return h('div', { style: S.overlay, onClick: function (e) { if (e.target === e.currentTarget) props.onClose() } },
+    h('div', { style: S.modal },
+      h('div', { style: S.modalHead },
+        h('h3', { style: S.modalTitle }, props.memoryId ? '这条记忆的原始对话' : '原始对话'),
+        h('span', { style: S.spacer }),
+        h('button', { style: S.btn, onClick: props.onClose }, '关闭')
+      ),
+      h('div', { style: S.modalBody },
+        memory
+          ? h('div', { style: S.section },
+              h('div', { style: S.sectionTitle }, memory.memory),
+              h('div', { style: S.meta },
+                h('span', { style: S.pill }, memory.metadata.scope),
+                memory.metadata.project ? h('span', { style: S.pill }, memory.metadata.project) : null,
+                h('span', null, '来源 ' + (memory.metadata.source || '手动')),
+                String(memory.created_at || '') ? h('span', null, String(memory.created_at).slice(0, 19)) : null
+              )
+            )
+          : null,
+        props.memoryId
+          ? null
+          : h('div', { style: S.sectionRow },
+              h('input', {
+                style: S.input, value: query, placeholder: '🔍 搜索原始对话…',
+                onChange: function (e) { setQuery(e.target.value) },
+                onKeyDown: function (e) { if (e.key === 'Enter') load(query) },
+              }),
+              h('button', { style: S.btn, onClick: function () { load(query) } }, '搜索')
+            ),
+        error ? h('div', { style: { fontSize: '12px', color: C.red } }, error) : null,
+        loading ? h('div', { style: S.empty }, '加载中…') : null,
+        (!loading && !error && turns.length === 0)
+          ? h('div', { style: S.empty },
+              props.memoryId
+                ? '这条记忆没有关联的原始对话（手动写入或不是从对话提炼的）'
+                : '还没有索引到对话。开启自动提炼后，每轮结束会记录一条。')
+          : null,
+        turns.map(turnCard)
+      )
+    )
+  )
+}
+
+/**
  * Wiki page inspector: the raw Markdown of one memory plus its outgoing
  * [[links]] and backlinks. This is the part a vector store cannot offer -
  * memories are files, and the links between them are browsable.
@@ -1230,6 +1323,7 @@ function MemoryPanel() {
   const [about, setAbout] = useState('all')
   const [storage, setStorage] = useState(null)
   const [pageFor, setPageFor] = useState('')
+  const [transcriptFor, setTranscriptFor] = useState(null)
   const initialized = useRef(false)
   const deletedSet = useRef(new Set())
   const pendingPatches = useRef(new Map())
@@ -1673,6 +1767,7 @@ function MemoryPanel() {
     onRemove: remove, onPromote: promote, onEdit: startEdit,
     onDraft: setDraft, onCancel: function () { setEditingId(''); setDraft('') }, onSave: saveEdit,
     onPage: wikiActive ? function (id) { setPageFor(id) } : null,
+    onTranscript: wikiActive ? function (id) { setTranscriptFor(id) } : null,
   }
 
   const tab = function (id, label, count) {
@@ -1814,6 +1909,9 @@ function MemoryPanel() {
               title: wikiActive ? 'Markdown 记忆库（全文检索，无需向量化）' : 'mem0 向量库（语义检索）',
             }, wikiActive ? 'wiki · 全文' : 'mem0 · 向量')
           : null,
+        wikiActive
+          ? h('button', { style: S.btn, title: '查看原始对话记录', onClick: function () { setTranscriptFor('') } }, '原始对话')
+          : null,
         scope === 'all' ? h('button', { style: S.btn, onClick: function () { expandAll(allKeys) } }, '全部展开') : null,
         scope === 'all' ? h('button', { style: S.btn, onClick: function () { collapseAll(allKeys) } }, '全部折叠') : null,
         h('button', { style: S.btn, onClick: load, disabled: loading }, loading ? '加载中…' : '刷新'),
@@ -1884,7 +1982,13 @@ function MemoryPanel() {
       onSaved: load,
       onClose: function () { setShowSettings(false) },
     }) : null,
-    pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') } }) : null
+    pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') } }) : null,
+    transcriptFor !== null
+      ? h(TranscriptView, {
+          memoryId: transcriptFor || '',
+          onClose: function () { setTranscriptFor(null) },
+        })
+      : null
   )
 }
 

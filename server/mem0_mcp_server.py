@@ -1085,6 +1085,49 @@ def wiki_update(memory_id: str, text: str | None = None, patch: dict | None = No
     return {"ok": True, "result": {"results": [_wiki_item(stored)]}}
 
 
+def recall_context(query: str, token_budget: int = 800, scope: str = "auto",
+                   about: str = "", session: str = "", project: str = "") -> str:
+    """Retrieve and assemble a context block that fits the given budget."""
+    wiki = _wiki()
+    sid = current_session(session)
+    proj = current_project(project)
+    foreign = bool(project) and project != current_project()
+    rows = wiki.search(query, scope, proj, sid, limit=12, about=about, foreign_project=foreign)
+    block = wiki.assemble(rows, token_budget=token_budget)
+    return block or "（没有找到相关记忆）"
+
+
+def search_transcript(query: str = "", session: str = "", project: str = "",
+                      limit: int = 10, include_all: bool = False) -> dict:
+    """Search raw conversation turns.
+
+    Without `include_all` the search stays inside the caller's own session or
+    project, so a transcript lookup cannot cross project boundaries.
+    """
+    wiki = _wiki()
+    sid = current_session(session)
+    proj = current_project(project)
+    if include_all:
+        rows = wiki.search_turns(query, session=session, project=project, limit=limit)
+    elif sid:
+        rows = wiki.search_turns(query, session=sid, limit=limit)
+    elif proj:
+        rows = wiki.search_turns(query, project=proj, limit=limit)
+    else:
+        rows = wiki.search_turns(query, limit=limit)
+    return {"ok": True, "count": len(rows), "results": rows}
+
+
+def memory_provenance(memory_id: str) -> dict:
+    """The conversation turn a memory was distilled from, if recorded."""
+    wiki = _wiki()
+    page = wiki.read_memory(str(memory_id))
+    if page is None:
+        return {"ok": False, "error": "memory not found"}
+    turns = wiki.turns_for_memory(str(memory_id))
+    return {"ok": True, "memory": _wiki_item(page), "turns": turns}
+
+
 def build_server():
     from mcp.server.mcpserver import MCPServer
 
@@ -1172,6 +1215,39 @@ def build_server():
         """Report dead wikilinks and orphan pages in the memory wiki."""
         return _json(wiki_health())
 
+    @server.tool()
+    def memory_recall(query: str, token_budget: int = 800, scope: str = "auto", about: str = "") -> str:
+        """Recall memories as a ready-to-read context block within a token budget.
+
+        Args:
+            query: What the caller wants to remember, in natural language.
+            token_budget: Maximum size of the returned block, in tokens.
+            scope: "auto" (session + project + global), or a single bucket.
+            about: "user", "agent", or empty for both.
+        """
+        return recall_context(query, token_budget=token_budget, scope=scope, about=about)
+
+    @server.tool()
+    def memory_transcript(query: str = "", limit: int = 10, include_all: bool = False) -> str:
+        """Search the raw conversation turns behind the memories.
+
+        Args:
+            query: Keywords to look for; empty lists the newest turns.
+            limit: Maximum turns to return.
+            include_all: Search beyond this session (still limited to a project
+                only when one is given explicitly).
+        """
+        return _json(search_transcript(query, limit=limit, include_all=include_all))
+
+    @server.tool()
+    def memory_provenance(memory_id: str) -> str:
+        """Show the conversation turn a memory was distilled from.
+
+        Args:
+            memory_id: The id of the memory to trace.
+        """
+        return _json(memory_provenance(memory_id))
+
     return server
 
 
@@ -1226,6 +1302,16 @@ def _start_http_api() -> int:
                     return self._send(200, wiki_page((params.get("id") or [""])[0]))
                 if parsed.path == "/wiki/graph":
                     return self._send(200, wiki_graph((params.get("id") or [""])[0]))
+                if parsed.path == "/transcript":
+                    return self._send(200, search_transcript(
+                        (params.get("q") or [""])[0],
+                        session=(params.get("session") or [""])[0],
+                        project=(params.get("project") or [""])[0],
+                        limit=int((params.get("limit") or ["20"])[0]),
+                        include_all=(params.get("all") or ["0"])[0] in ("1", "true"),
+                    ))
+                if parsed.path == "/provenance":
+                    return self._send(200, memory_provenance((params.get("id") or [""])[0]))
                 if parsed.path == "/embed/status":
                     return self._send(200, embed_status())
                 if parsed.path == "/panel":

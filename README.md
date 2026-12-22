@@ -66,6 +66,17 @@ tags: []
 
 在正文里写 `[[另一条记忆]]` 就能建立双链，`memory_graph` 工具、面板「页面」按钮和 `mem0.cmd health` 会用到它。
 
+### 原始对话可回看
+
+记忆是从对话里提炼的，反过来也能查回原文：
+
+- 每轮对话结束，sweeper 在提炼记忆的同时，把这一轮的原文投影进 `index.db` 的 `turns` 表（按 trigram 建索引）。**对话本身仍留在 DSH 自己的会话日志里**，这里只是可检索的索引，不复制全文。
+- 记忆文件头部会记下 `session` 和 `turn`，所以任何一条自动提炼的记忆都能溯源到具体某一轮。
+- 面板里每条记忆有「原文」按钮，直接看它出自哪一轮；标题栏「原始对话」按钮可按关键词搜历史轮次。
+- 命令行：`mem0.cmd transcript pnpm --all`。
+
+> 这一步刻意没有采用 llmwiki 的 `chronicle → curate` 两层：那套流程是「用 LLM 摘要替换原文」，短条目还会被 `len(content) < 20` 过滤掉，恰好做不到「原文可回看」。这里保住原文，也省掉一份冗余存储和一套归档逻辑。
+
 ### 切换后端
 
 ```powershell
@@ -279,10 +290,30 @@ powershell -ExecutionPolicy Bypass -File .\install-to-dsh.ps1 -ProfilePath "$env
 | `memory_list(scope?, about?, limit?)` | 按时间列出记忆 |
 | `memory_add(text, scope?, about?)` | 新增一条记忆 |
 | `memory_delete(memory_id)` | 按 id 删除一条记忆 |
+| `memory_recall(query, token_budget?, scope?, about?)` | 检索后装配成**一段控制在 token 预算内**的上下文，可直接读 |
 | `memory_graph(memory_id)` | 看一条记忆的出链与反向链接（wiki 后端） |
 | `memory_health()` | 报告断链与孤立页面（wiki 后端） |
+| `memory_transcript(query?, limit?, include_all?)` | 搜索**原始对话轮次**（默认只读本会话） |
+| `memory_provenance(memory_id)` | 查一条记忆是**哪一轮对话**提炼出来的 |
 
 会话上下文（session / project）由宿主自动注入，**无需手动传 session 参数**。
+
+### 检索是怎么排序的
+
+`memory_search` 走三路召回再融合，不是单一关键词排序：
+
+| 路 | 做什么 |
+|---|---|
+| `keyword` | FTS5 trigram 子串匹配（中文天然可用）→ 词元前缀 LIKE → 单字 LIKE |
+| `graph` | 从关键词命中出发，沿 `[[双链]]` 加权遍历：正向 1.0 / 反向 0.8 / 二跳 0.5 |
+| `temporal` | 近 7 天的记忆，按 **CJK bigram 覆盖率** + 时间新鲜度打分 |
+
+三路结果用 **RRF（Reciprocal Rank Fusion，k=60）** 合并。每条结果都带：
+
+- `via`：被哪几路命中（`["keyword","graph"]`），排序可解释；
+- `strength`：**遗忘曲线**强度。记忆被检索一次就提升，久不使用按 `exp(-天后数 / (7 × ln(1+强度)))` 衰减；从未被检索过的记忆保持中性值 1.0，不会被惩罚。
+
+> bigram 只用在 temporal 那一路做覆盖率打分；主索引仍是 trigram 子串匹配，两者互补而不是替代。
 
 ### 侧边栏「记忆」面板
 
@@ -321,6 +352,7 @@ mem0.cmd export data\backup.json | import data\backup.json
 mem0.cmd storage [--backend wiki|mem0] [--migrate]   # 查看 / 切换存储后端
 mem0.cmd migrate [--force]                           # 把 mem0 记忆导入 wiki
 mem0.cmd health                                      # wiki 断链 / 孤立页面
+mem0.cmd transcript [关键词] [--session ID] [--all]   # 搜索原始对话轮次
 ```
 
 ### HTTP API
@@ -329,6 +361,7 @@ mem0.cmd health                                      # wiki 断链 / 孤立页�
 
 - 内置只读：`GET /health`、`GET /panel`、`GET /list?...`
 - 后端与 wiki：`GET /storage`、`GET /wiki/page?id=`、`GET /wiki/graph?id=`、`GET /wiki/health`；`POST /storage`、`POST /migrate`、`POST /wiki/update`、`POST /wiki/sync`
+- 原始对话：`GET /transcript?q=&session=&project=&all=`、`GET /provenance?id=`
 - 管理接口挂在 DSH web 服务的 `/mem0/api/*`：`panel` / `list` / `sessions` / `current` / `backfill/status`，以及 `POST add` / `delete` / `set` / `batch` / `persona` / `session-config` / `settings` / `gc` / `ingest` / `backfill`。
 
 ---

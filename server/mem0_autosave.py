@@ -212,6 +212,9 @@ def run_worker(session: str, cwd: str, limit: int = 3) -> int:
                 scope="session",
                 metadata={"source": "autosave", "turn": turn.get("turn")},
             )
+            _record_turn_index(session, project, turn.get("turn"), user, assistant,
+                               start_seq=int(turn.get("start") or 0),
+                               end_seq=int(turn.get("end") or 0), source="autosave")
             try:
                 parsed = json.loads(result)
                 items = ((parsed.get("result") or {}).get("results") or []) if isinstance(parsed, dict) else []
@@ -230,6 +233,22 @@ def run_worker(session: str, cwd: str, limit: int = 3) -> int:
             os.remove(lock)
         except OSError:
             pass
+
+
+def _record_turn_index(session: str, project: str, turn, user: str, assistant: str,
+                      start_seq: int = 0, end_seq: int = 0, source: str = "") -> None:
+    """Project a finished turn into the transcript index (wiki backend only).
+
+    The conversation stays in DSH's session log; this only makes it searchable
+    and lets a memory point back at the turn it came from.
+    """
+    try:
+        if mem.storage_backend() != "wiki":
+            return
+        mem._wiki().record_turn(session, project, turn, user, assistant,
+                                start_seq=start_seq, end_seq=end_seq, source=source)
+    except Exception as exc:  # never let bookkeeping break distillation
+        _log("transcript index failed: " + type(exc).__name__ + ": " + str(exc))
 
 
 def maybe_collect_garbage(interval: int = 120) -> None:
@@ -464,6 +483,9 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                     scope="session",
                     metadata={"source": "sweep", "turn": turn.get("turn")},
                 )
+                _record_turn_index(session, project, turn.get("turn"), user, assistant,
+                                   start_seq=int(turn.get("start") or 0),
+                                   end_seq=int(turn.get("end") or 0), source="sweep")
                 try:
                     parsed = json.loads(result)
                     items = ((parsed.get("result") or {}).get("results") or []) if isinstance(parsed, dict) else []

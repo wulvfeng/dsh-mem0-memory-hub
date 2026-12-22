@@ -1208,6 +1208,19 @@ def cmd_wiki_health(args) -> int:
     return 0
 
 
+def cmd_transcript(args) -> int:
+    query = " ".join(getattr(args, "query", []) or [])
+    payload = mem.search_transcript(
+        query,
+        session=getattr(args, "session", "") or "",
+        project=getattr(args, "project", "") or "",
+        limit=int(getattr(args, "limit", 20) or 20),
+        include_all=bool(getattr(args, "all", False) or getattr(args, "project", "")),
+    )
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
 def legacy(argv) -> int:
     parser = argparse.ArgumentParser(prog="mem0", description="mem0 long-term memory for DeepSeek Harness")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1264,6 +1277,7 @@ def legacy(argv) -> int:
         ("migrate", cmd_migrate, {}),
         ("storage", cmd_storage, {}),
         ("health", cmd_wiki_health, {}),
+        ("transcript", cmd_transcript, {}),
     ):
         sp = sub.add_parser(name, help=kwargs.get("help", name))
         sp.set_defaults(func=fn)
@@ -1273,7 +1287,8 @@ def legacy(argv) -> int:
                sub.choices["titles"], sub.choices["sessions"], sub.choices["ingest"],
                sub.choices["backfill"], sub.choices["promote"], sub.choices["expire"],
                sub.choices["dedupe"], sub.choices["panel"], sub.choices["gc"],
-               sub.choices["migrate"], sub.choices["storage"], sub.choices["health"]):
+               sub.choices["migrate"], sub.choices["storage"], sub.choices["health"],
+               sub.choices["transcript"]):
         sp.add_argument("--user", default="")
     sub.choices["ls"].add_argument("--project", default="")
     sub.choices["ls"].add_argument("--source", default="")
@@ -1327,10 +1342,16 @@ def legacy(argv) -> int:
                                         help="switch the storage backend")
     sub.choices["storage"].add_argument("--migrate", action="store_true",
                                         help="with --backend wiki, copy mem0 memories first")
+    sub.choices["transcript"].add_argument("query", nargs="*", default=[])
+    sub.choices["transcript"].add_argument("--session", default="")
+    sub.choices["transcript"].add_argument("--project", default="")
+    sub.choices["transcript"].add_argument("--limit", type=int, default=20)
+    sub.choices["transcript"].add_argument("--all", action="store_true",
+                                           help="search outside the current session")
 
     args = parser.parse_args(argv)
 
-    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health"):
+    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health", "transcript"):
         if not args.user:
             args.user = mem.DEFAULT_USER
         return args.func(args)
