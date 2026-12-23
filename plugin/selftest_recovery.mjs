@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Request-level recovery test.
  *
  * Covers the retry branch that the unit tests of service.cjs do not reach:
@@ -11,6 +11,7 @@
 import { createRequire } from 'node:module'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -294,6 +295,29 @@ try {
   live.push(genuine.server)
   check('a genuine mem0 health response passes verification',
     (await service.verifyPort(genuine.port, { timeoutMs: 2000, expectToken: HEALTH_TOKEN })) === true)
+
+  // --- 10. a response cut off mid-body resolves as a failure -------------
+  // An IncomingMessage 'error'/'aborted' used to be unhandled: the host could
+  // crash on an uncaught stream error, or the request promise never settled.
+  const truncated = await new Promise((resolve) => {
+    const server = createNetServer((socket) => {
+      socket.once('data', () => {
+        socket.write('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 80\r\nConnection: close\r\n\r\n{"ok":true,')
+        setTimeout(() => socket.destroy(), 20)
+      })
+    })
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }))
+  })
+  try {
+    const result = await Promise.race([
+      recovery.requestOnce({ port: truncated.port, path: '/tools/search', method: 'GET', timeoutMs: 3000 }),
+      new Promise((resolve) => setTimeout(() => resolve({ ok: true, hung: true }), 4000)),
+    ])
+    check('an aborted response resolves as a transport failure',
+      result.ok === false && !result.hung && typeof result.error === 'string', result)
+  } finally {
+    await new Promise((resolve) => { truncated.server.close(() => resolve()); truncated.server.closeAllConnections?.() })
+  }
 } finally {
   for (const server of live) await stop(server)
   rmSync(work, { recursive: true, force: true })

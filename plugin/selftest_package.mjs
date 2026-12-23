@@ -40,7 +40,7 @@ function npmCliPath() {
   return ''
 }
 
-const work = mkdtempSync(join(tmpdir(), 'mem0-pack-'))
+const work = mkdtempSync(join(ROOT, '.selftest-pack-'))
 try {
   const npmCli = npmCliPath()
   check('npm CLI is available', Boolean(npmCli), npmCli)
@@ -51,10 +51,15 @@ try {
   }
 
   // --- dry run: which files npm intends to ship ---------------------------
-  const dry = JSON.parse(execFileSync(process.execPath, [npmCli, 'pack', '--dry-run', '--json'], {
+  const dryRaw = JSON.parse(execFileSync(process.execPath, [npmCli, 'pack', '--dry-run', '--json'], {
     cwd: ROOT, encoding: 'utf8', timeout: 180000,
   }))
-  const planned = dry[0].files.map((f) => f.path.replace(/\\/g, '/'))
+  // npm <= 11 returns an array of packuments; npm 12+ returns an object keyed
+  // by package name. Accept both shapes instead of crashing on dry[0].files.
+  const dryEntries = Array.isArray(dryRaw) ? dryRaw : Object.values(dryRaw || {})
+  const dry = dryEntries[0] || {}
+  const planned = Array.isArray(dry.files) ? dry.files.map((f) => String(f.path).replace(/\\/g, '/')) : []
+  check('npm pack --dry-run reports a file list', planned.length > 0, Object.keys(dry))
   check('npm pack lists files', planned.length > 10, planned.length)
 
   for (const required of [

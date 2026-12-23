@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
+const ROOT = dirname(HERE)
 const require = createRequire(import.meta.url)
 const service = require(join(HERE, 'service.cjs'))
 
@@ -26,7 +27,21 @@ function check(name, cond, detail) {
   if (!cond) failures.push(name)
 }
 
-const PY = process.env.MEM0_PYTHON || 'python'
+// Prefer the interpreter bundled with this checkout: bare `python` on Windows
+// is frequently the Microsoft Store alias, which made this test silently skip.
+function resolveTestPython() {
+  if (process.env.MEM0_PYTHON) return process.env.MEM0_PYTHON
+  const bundled = join(ROOT, 'runtime', 'python', process.platform === 'win32' ? 'python.exe' : 'python')
+  if (existsSync(bundled)) return bundled
+  for (const name of (process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'])) {
+    try {
+      const probe = spawnSync(name, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true })
+      if (probe && probe.status === 0) return name
+    } catch (error) { void error }
+  }
+  return 'python'
+}
+const PY = resolveTestPython()
 const probe = spawnSync(PY, ['--version'], { encoding: 'utf8', timeout: 15000 })
 if (probe.status !== 0) {
   console.log('skip: no python interpreter available')
@@ -63,7 +78,9 @@ print(os.getpid(), flush=True)
 subprocess.run([sys.executable, "-c", child_src, port, token, pidfile])
 `
 
-const work = mkdtempSync(join(tmpdir(), 'mem0-launcher-'))
+// The launcher child writes its pid file, so the scratch directory must be
+// writable by that process (inside the workspace, not the sandboxed tmpdir).
+const work = mkdtempSync(join(ROOT, '.selftest-launcher-'))
 const pidFile = join(work, 'serving.pid')
 const portFile = join(work, 'http-port.txt')
 const children = []

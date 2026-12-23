@@ -253,19 +253,40 @@ async function ensureService(options) {
   //     pid Node spawned differs from the pid that answers /health. Requiring
   //     pid equality rejected every legitimate restart in those setups.
   const expectedToken = typeof started.token === 'string' ? started.token : ''
+  // A launcher may hand back the port of an instance that is already serving
+  // (for example when the plugin still owns a live child but data/http-port.txt
+  // was removed or overwritten by another instance). Remember it so a lost
+  // advertisement file cannot leave a healthy child unreachable forever.
+  const fallbackPort = Number.isFinite(Number(started.port)) && Number(started.port) > 0
+    ? Number(started.port)
+    : 0
 
   // Give the new process a moment to write its port file and answer.
   for (let attempt = 0; attempt < 40; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 100))
     const port = state.read(true)
-    if (!port) continue
-    if (verify.allowConnectOnly) {
-      // Weaker mode: no identity is available, so trust a listening port.
-      if (await probePort(port, verify.timeoutMs)) return port
-      continue
+    if (port) {
+      if (verify.allowConnectOnly) {
+        // Weaker mode: no identity is available, so trust a listening port.
+        if (await probePort(port, verify.timeoutMs)) return port
+      } else {
+        const identity = await probeHealth(port, verify.timeoutMs)
+        if (identityMatches(identity, expectedToken)) return port
+      }
     }
-    const identity = await probeHealth(port, verify.timeoutMs)
-    if (identityMatches(identity, expectedToken)) return port
+    if (!fallbackPort || fallbackPort === port) continue
+    let fallbackOk = false
+    if (verify.allowConnectOnly) {
+      fallbackOk = await probePort(fallbackPort, verify.timeoutMs)
+    } else {
+      fallbackOk = identityMatches(await probeHealth(fallbackPort, verify.timeoutMs), expectedToken)
+    }
+    if (fallbackOk) {
+      // Re-publish the port of our verified instance for the other callers
+      // that only know the service through the port file.
+      try { writeFileSync(state.portFile, String(fallbackPort)) } catch (error) { void error }
+      return fallbackPort
+    }
   }
   state.markFailed()
   return 0

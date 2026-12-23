@@ -140,22 +140,55 @@ function missingModules(python, pylibs, reqName) {
   // present but whose import raises (missing native extension, ABI mismatch,
   // broken dependency) is not usable, and find_spec would happily report it as
   // installed. Anything that fails to import counts as missing.
+  // The probe must run under the same conditions as the long-lived service,
+  // otherwise a healthy install is reported as missing (and reinstalled on
+  // every switch attempt):
+  //   - mem0 writes/reads <root>/data/home/config.json at import time via
+  //     MEM0_DIR. Without it, import touches ~/.mem0 (which may be read-only or
+  //     sandboxed) and fails / hangs while the service would have succeeded;
+  //   - telemetry must stay off, exactly like the service environment;
+  //   - pywin32 modules live in pylibs/win32 and pylibs/win32/lib and their
+  //     DLLs in pylibs/pywin32_system32, which the service adds explicitly.
+  const win32 = pylibs + '/win32'
+  const win32lib = pylibs + '/win32/lib'
+  const root = dirname(pylibs)
+  const mem0Dir = join(root, 'data', 'home')
   const script = [
-    'import sys, importlib',
-    'sys.path.insert(0, ' + JSON.stringify(pylibs) + ')',
+    'import os, sys, json, importlib',
+    'os.environ["MEM0_DIR"] = ' + JSON.stringify(mem0Dir.replace(/\\/g, '/')),
+    'os.environ["MEM0_TELEMETRY"] = "False"',
+    'for entry in (' + JSON.stringify(win32lib.replace(/\\/g, '/')) + ', ' + JSON.stringify(win32.replace(/\\/g, '/')) + ', ' + JSON.stringify(pylibs.replace(/\\/g, '/')) + '):',
+    '    if entry not in sys.path:',
+    '        sys.path.insert(0, entry)',
+    '_dll = []',
+    'if hasattr(os, "add_dll_directory"):',
+    '    try:',
+    '        _dll.append(os.add_dll_directory(' + JSON.stringify(pylibs.replace(/\\/g, '/') + '/pywin32_system32') + '))',
+    '    except OSError:',
+    '        pass',
     'missing = []',
     'for name in ' + JSON.stringify(probes) + ':',
     '    try:',
     '        importlib.import_module(name)',
     '    except Exception:',
     '        missing.append(name)',
-    'print(",".join(missing))',
+    'print("__MEM0_PROBE__" + json.dumps(missing))',
   ].join('\n')
   try {
     const res = spawnSync(python, ['-c', script], { encoding: 'utf8', windowsHide: true, timeout: 120000 })
     if (res.status !== 0) return probes.slice()
-    const text = String(res.stdout || '').trim()
-    return text ? text.split(',').filter(Boolean) : []
+    const lines = String(res.stdout || '').split(/\r?\n/)
+    let marker = null
+    for (const line of lines) {
+      if (line.startsWith('__MEM0_PROBE__')) marker = line.slice('__MEM0_PROBE__'.length)
+    }
+    if (marker === null) return probes.slice()
+    try {
+      const reported = JSON.parse(marker)
+      return Array.isArray(reported) ? reported.filter((name) => probes.includes(name)) : probes.slice()
+    } catch (error) {
+      return probes.slice()
+    }
   } catch (error) {
     return probes.slice()
   }
@@ -223,7 +256,12 @@ function prepareContext(options = {}) {
   const skip = options.skip != null ? options.skip : process.env.MEM0_SKIP_SETUP === '1'
   const backend = options.backend || resolveBackend(root)
   const distro = options.distro || 'auto'
-  return { log, root, pylibs, force, skip, backend, distro }
+  // An explicit interpreter (plugin config.pythonPath / resolved pythonPath)
+  // must be the one probed and installed into: probing PATH instead made the
+  // setup check and the running service disagree about which Python owns
+  // pylibs.
+  const python = options.python || ''
+  return { log, root, pylibs, force, skip, backend, distro, python }
 }
 
 /**
@@ -234,7 +272,8 @@ function prepareContext(options = {}) {
  * path (ensureDepsAsync) and the manual entry point (ensureDeps).
  */
 function planInstall(ctx) {
-  const python = findPython(ctx.root)
+  let python = ctx.python || findPython(ctx.root)
+  if (ctx.python && /[\\/]/.test(ctx.python) && !existsSync(ctx.python)) python = ''
   if (!python) return { ok: false, status: 'missing-python', python: '', needed: [] }
   const missing = missingForBackend(python, ctx.pylibs, ctx.backend)
   const needed = Object.keys(missing)
@@ -353,8 +392,10 @@ function ensureDepsAsync(options = {}) {
     onExit: null,
   }
 
+  let settled = false
   const finish = function (ok) {
-    if (cancelled) return
+    if (cancelled || settled) return
+    settled = true
     onReady(ok)
   }
 
@@ -375,6 +416,7 @@ function ensureDepsAsync(options = {}) {
       child = spawn(step.cmd, step.args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     } catch (err) {
       log.warn(step.label + ' spawn failed: ' + (err && err.message ? err.message : String(err)))
+      state.status = 'failed'
       return finish(false)
     }
     started.push(child)
@@ -393,13 +435,16 @@ function ensureDepsAsync(options = {}) {
     child.stderr.on('data', collect)
     child.on('error', function (err) {
       clearTimeout(timer)
-      if (cancelled) return
+      if (cancelled || settled) return
+      // A failed spawn also emits 'close'; mark the state here so callers do
+      // not observe 'installing' forever and never restart the step.
+      state.status = 'failed'
       log.warn(step.label + ' failed: ' + (err && err.message ? err.message : String(err)))
       finish(false)
     })
     child.on('close', function (code) {
       clearTimeout(timer)
-      if (cancelled) return
+      if (cancelled || settled) return
       if (code !== 0) {
         const why = timedOut ? 'timed out' : 'exited with code ' + code
         log.warn(step.label + ' ' + why + ' while installing ' + step.req + '. Output:\n' + output.trim().slice(-1500))

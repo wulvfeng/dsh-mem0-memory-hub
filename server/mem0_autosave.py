@@ -9,6 +9,7 @@ process inline for testing.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -58,7 +59,11 @@ def session_dir_stem(cwd: str) -> str:
 def find_log(session_id: str, cwd: str):
     home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
     base = os.path.join(home, "sessions", session_dir_stem(cwd))
-    if session_id:
+    # A session id comes from a hook payload; refuse path separators so it can
+    # only ever name a child of the project's session directory.
+    safe_session = bool(session_id) and ".." not in session_id and not any(
+        ch in session_id for ch in "/\\\x00:")
+    if safe_session:
         direct = os.path.join(base, session_id, "session.v4.jsonl.zstd")
         if os.path.isfile(direct):
             return direct
@@ -154,7 +159,8 @@ def save_state(state) -> None:
 
 
 def _lock(session: str):
-    path = os.path.join(STATE_DIR, "lock-" + (session or "unknown") + ".txt")
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(session or "unknown"))[:80] or "unknown"
+    path = os.path.join(STATE_DIR, "lock-" + safe + ".txt")
     os.makedirs(STATE_DIR, exist_ok=True)
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -193,10 +199,12 @@ def run_worker(session: str, cwd: str, limit: int = 3) -> int:
         if not turns:
             return 0
         project = os.path.basename(cwd.rstrip("\\/")) or "default"
-        for turn in turns[-limit:]:
+        # Oldest pending turns first: processing only the newest ones advanced
+        # the cursor past earlier turns that were never stored.
+        for turn in turns[:max(1, int(limit or 3))]:
             user = "\n".join(turn["user"])[:USER_MAX]
             assistant = "\n".join(turn["assistant"])[:ASSISTANT_MAX]
-            if len(user) < 8:
+            if not worth_remembering(user, assistant):
                 state.setdefault(session, {})["last_end"] = turn["end"]
                 save_state(state)
                 continue
@@ -212,9 +220,6 @@ def run_worker(session: str, cwd: str, limit: int = 3) -> int:
                 scope="session",
                 metadata={"source": "autosave", "turn": turn.get("turn")},
             )
-            _record_turn_index(session, project, turn.get("turn"), user, assistant,
-                               start_seq=int(turn.get("start") or 0),
-                               end_seq=int(turn.get("end") or 0), source="autosave")
             try:
                 parsed = json.loads(result)
                 items = ((parsed.get("result") or {}).get("results") or []) if isinstance(parsed, dict) else []
@@ -223,6 +228,12 @@ def run_worker(session: str, cwd: str, limit: int = 3) -> int:
                 summary = result[:120]
             _log("turn " + str(turn.get("turn")) + " -> " + summary)
             if '"ok": true' in result:
+                # Index the transcript only once the memory write succeeded: a
+                # failed turn stays pending and must not leave a transcript row
+                # that looks like it was already distilled.
+                _record_turn_index(session, project, turn.get("turn"), user, assistant,
+                                   start_seq=int(turn.get("start") or 0),
+                                   end_seq=int(turn.get("end") or 0), source="autosave")
                 state.setdefault(session, {})["last_end"] = turn["end"]
                 save_state(state)
             else:
@@ -253,7 +264,8 @@ def _record_turn_index(session: str, project: str, turn, user: str, assistant: s
 
 def maybe_collect_garbage(interval: int = 120) -> None:
     """Drop memories of sessions the user deleted or archived."""
-    path = os.path.join(STATE_DIR, "..", "gc.json")
+    gc_dir = os.environ.get("MEM0_STATE_DIR") or os.path.join(mem.ROOT, "data")
+    path = os.path.join(gc_dir, "gc.json")
     try:
         with open(path, "r", encoding="utf-8") as fh:
             state = json.load(fh) or {}
@@ -266,7 +278,10 @@ def maybe_collect_garbage(interval: int = 120) -> None:
         try:
             import argparse as _ap
             import mem0_cli as _cli
-            _cli.cmd_gc(_ap.Namespace(user=mem.DEFAULT_USER, yes=True, grace=None, policy="", force=False, all_scopes=False))
+            # cmd_gc prints its JSON result; inside the long-lived MCP/HTTP
+            # process that would leak into the protocol stream, so swallow it.
+            with contextlib.redirect_stdout(io.StringIO()):
+                _cli.cmd_gc(_ap.Namespace(user=mem.DEFAULT_USER, yes=True, grace=None, policy="", force=False, all_scopes=False))
             return
         except Exception as exc:
             _log("gc failed: " + type(exc).__name__ + ": " + str(exc))
@@ -463,11 +478,14 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                 fail_key = (session, int(turn.get("end") or 0))
                 retry_after = _FAILED_TURN_BACKOFF.get(fail_key, 0.0)
                 if retry_after > time.monotonic():
-                    continue
-                done += 1
+                    # Still cooling down after a failure. Stop this session
+                    # here: letting a later successful turn advance the cursor
+                    # would skip the failed turn forever.
+                    break
                 user = "\n".join(turn["user"])[:USER_MAX]
                 assistant = "\n".join(turn["assistant"])[:ASSISTANT_MAX]
                 if not worth_remembering(user, assistant):
+                    done += 1
                     state.setdefault(session, {})["last_end"] = turn["end"]
                     save_state(state)
                     continue
@@ -483,9 +501,6 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                     scope="session",
                     metadata={"source": "sweep", "turn": turn.get("turn")},
                 )
-                _record_turn_index(session, project, turn.get("turn"), user, assistant,
-                                   start_seq=int(turn.get("start") or 0),
-                                   end_seq=int(turn.get("end") or 0), source="sweep")
                 try:
                     parsed = json.loads(result)
                     items = ((parsed.get("result") or {}).get("results") or []) if isinstance(parsed, dict) else []
@@ -495,6 +510,12 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                 _log("sweep " + project + " turn " + str(turn.get("turn")) + " -> " + summary)
                 if '"ok": true' in result:
                     _FAILED_TURN_BACKOFF.pop(fail_key, None)
+                    done += 1
+                    # Only index the turn after the write succeeded, so a failed
+                    # turn that is retried later cannot leave a ghost transcript.
+                    _record_turn_index(session, project, turn.get("turn"), user, assistant,
+                                       start_seq=int(turn.get("start") or 0),
+                                       end_seq=int(turn.get("end") or 0), source="sweep")
                     state.setdefault(session, {})["last_end"] = turn["end"]
                     save_state(state)
                     if global_settings.get("autoAgentNote") and user:

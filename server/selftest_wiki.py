@@ -9,6 +9,7 @@ touches real memories. Start it with:
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -20,15 +21,25 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "pylibs"))
 sys.path.insert(0, HERE)
 
-VAULT = tempfile.mkdtemp(prefix="mem0-wiki-e2e-")
+TMP_ROOT = tempfile.mkdtemp(prefix="mem0-wiki-e2e-")
+VAULT = os.path.join(TMP_ROOT, "vault")
+SCRATCH_ROOT = os.path.join(TMP_ROOT, "root")
 os.environ["MEM0_WIKI_DIR"] = VAULT
 os.environ["MEM0_BACKEND"] = "wiki"
+os.environ["DSH_HOME"] = os.path.join(TMP_ROOT, "dsh-home")
+os.environ["MEM0_DIR"] = os.path.join(TMP_ROOT, "mem0-home")
+os.environ["MEM0_STATE_DIR"] = os.path.join(TMP_ROOT, "state")
+os.makedirs(os.path.join(os.environ["DSH_HOME"], "sessions"), exist_ok=True)
+os.makedirs(os.environ["MEM0_STATE_DIR"], exist_ok=True)
+os.makedirs(os.path.join(SCRATCH_ROOT, "data"), exist_ok=True)
 
 import mem0_mcp_server as srv  # noqa: E402
 import mem0_wiki as wiki  # noqa: E402
 
-# Keep the storage settings file out of the real data directory.
-srv._SETTINGS_PATH = os.path.join(VAULT, "storage.json")
+# Keep the storage settings file and the HTTP port file out of the real data
+# directory, and never talk to the live service's port.
+srv._SETTINGS_PATH = os.path.join(TMP_ROOT, "storage.json")
+srv.ROOT = SCRATCH_ROOT
 
 FAILURES = []
 
@@ -122,8 +133,31 @@ def main() -> int:
     check("migration is idempotent", again.get("skipped") is True, again.get("reason"))
 
     # HTTP layer.
-    port = srv._start_http_api()
+    # Pick an ephemeral port outside the live service's 8799..8818 window so
+    # this throwaway in-process server can never bind/overwrite the live port.
+    chosen = 0
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            candidate = probe_sock.getsockname()[1]
+        if candidate > 0 and not (8750 <= candidate <= 8860):
+            chosen = candidate
+            break
+    check("found an independent test port", chosen > 0, chosen)
+    old_port_env = os.environ.get("MEM0_HTTP_PORT")
+    os.environ["MEM0_HTTP_PORT"] = str(chosen)
+    try:
+        port = srv._start_http_api()
+    finally:
+        if old_port_env is None:
+            os.environ.pop("MEM0_HTTP_PORT", None)
+        else:
+            os.environ["MEM0_HTTP_PORT"] = old_port_env
     check("http server started", port > 0, port)
+    check("http server is on an isolated port", port > 0 and not (8750 <= port <= 8860),
+          (chosen, port))
+    check("http port file stays in the scratch root",
+          os.path.isfile(os.path.join(SCRATCH_ROOT, "data", "http-port.txt")))
 
     def get(path):
         try:
@@ -170,4 +204,4 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     finally:
-        shutil.rmtree(VAULT, ignore_errors=True)
+        shutil.rmtree(TMP_ROOT, ignore_errors=True)

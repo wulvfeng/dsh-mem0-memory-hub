@@ -454,15 +454,27 @@ function useModalFocus(active, node) {
     if (first && typeof first.focus === 'function') first.focus()
     // Keep Tab inside the dialog.
     const onKey = function (event) {
-      if (event.key !== 'Tab') return
+      if (event.key !== 'Tab' || event.defaultPrevented) return
+      // Nested dialogs (the memory drawer opens inside the settings modal)
+      // each register a window listener. Only the topmost one may own Tab:
+      // otherwise the outer trap sees the drawer's last control as its own
+      // tail and moves focus behind the drawer.
+      const dialogs = document.querySelectorAll('.mem0-modal')
+      if (dialogs.length && dialogs[dialogs.length - 1] !== node) return
       const list = items()
       if (!list.length) return
+      const activeNow = document.activeElement
+      if (!node.contains(activeNow)) {
+        event.preventDefault()
+        list[0].focus()
+        return
+      }
       const head = list[0]
       const tail = list[list.length - 1]
-      if (!event.shiftKey && document.activeElement === tail) {
+      if (!event.shiftKey && activeNow === tail) {
         event.preventDefault()
         head.focus()
-      } else if (event.shiftKey && document.activeElement === head) {
+      } else if (event.shiftKey && activeNow === head) {
         event.preventDefault()
         tail.focus()
       }
@@ -687,13 +699,103 @@ function ErrorBox(props) {
     h('span', { style: { flex: 1 } }, props.children))
 }
 
+/**
+ * Decode one API response without losing the reason a request failed.
+ *
+ * The old helpers called r.json() directly. An HTML/text error page (a proxy
+ * 502, an auth redirect, an empty body) then surfaced as "SyntaxError:
+ * Unexpected token <" and every HTTP error without a JSON body looked like a
+ * crash instead of a readable status. Non-2xx responses are also forced to
+ * ok:false so a malformed/proxy response can never be mistaken for success.
+ */
+function decodeResponse(r) {
+  return r.text().then(function (text) {
+    let data = null
+    if (text) {
+      try { data = JSON.parse(text) } catch (error) { data = null }
+    }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      const snippet = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 160)
+      return {
+        ok: false,
+        status: r.status,
+        error: r.ok ? (snippet ? '响应格式异常：' + snippet : '响应为空') : ('HTTP ' + r.status + (snippet ? '：' + snippet : '')),
+      }
+    }
+    if (!r.ok) {
+      data.ok = false
+      if (data.status === undefined) data.status = r.status
+      if (!data.error) data.error = 'HTTP ' + r.status
+    }
+    return data
+  })
+}
+
 function get(path) {
-  return fetch('/mem0/api' + path).then(function (r) { return r.json() })
-    .catch(function (e) { return { ok: false, error: String(e) } })
+  return fetch('/mem0/api' + path).then(decodeResponse)
+    .catch(function (e) { return { ok: false, error: String((e && e.message) || e) } })
 }
 function post(path, body) {
   return fetch('/mem0/api' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-    .then(function (r) { return r.json() }).catch(function (e) { return { ok: false, error: String(e) } })
+    .then(decodeResponse).catch(function (e) { return { ok: false, error: String((e && e.message) || e) } })
+}
+
+/** Readable reason for a failed response, never just "undefined". */
+function errorText(res, fallback) {
+  if (res && res.error) return String(res.error)
+  if (res && res.status) return 'HTTP ' + res.status
+  return fallback || '未知错误'
+}
+
+/** Clipboard write that reports failure asynchronously instead of silently. */
+function copyText(text) {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(String(text))
+    }
+  } catch (error) { return Promise.reject(error) }
+  return Promise.reject(new Error('当前环境不支持剪贴板'))
+}
+
+/**
+ * What the embedding card should say for a given backend and probe result.
+ *
+ * The wiki backend answers /embed/status with { ok:false, skipped:true,
+ * backend:'wiki' } on purpose: it never embeds anything. Treating that as a
+ * failed probe showed a red "不可用" badge and an Ollama setup form on a
+ * perfectly healthy Markdown vault, so the skipped state is explicit here and
+ * exported for the payload self-test.
+ */
+function embedInfo(embed, wikiActive, backendKnown) {
+  // backendKnown=true means /storage answered authoritatively: a stale wiki
+  // probe result left over from before a switch to mem0 must not pin the card
+  // to "wiki needs no embedding" once the backend really is mem0 again.
+  const wiki = backendKnown
+    ? Boolean(wikiActive)
+    : Boolean(wikiActive) || Boolean(embed && (embed.skipped === true || embed.backend === 'wiki'))
+  if (wiki) {
+    return {
+      wiki: true, state: 'skipped', label: '当前后端无需', tone: 'neutral', formVisible: false,
+      hint: '当前使用 Markdown wiki 后端，检索走 SQLite FTS5 全文索引，不需要 embedding；只有切到 mem0 向量库时才需要配置。',
+    }
+  }
+  if (embed === null || embed === undefined) {
+    return { wiki: wiki, state: 'checking', label: '检测中…', tone: 'neutral', formVisible: false, hint: '' }
+  }
+  const failed = Boolean(embed.error && !embed.model && !embed.backend && !embed.saved && !Array.isArray(embed.candidates))
+  if (failed) {
+    return {
+      wiki: wiki, state: 'error', label: '检测失败', tone: 'danger', formVisible: !wiki,
+      hint: '检测向量化配置失败：' + String(embed.error),
+    }
+  }
+  if (embed.ok) {
+    return { wiki: false, state: 'ready', label: '已就绪', tone: 'success', formVisible: false, hint: '' }
+  }
+  return {
+    wiki: false, state: 'unavailable', label: '不可用', tone: 'danger', formVisible: true,
+    hint: '当前对话网关不提供 /v1/embeddings。可指向一个支持它的地址，例如本地 Ollama：http://127.0.0.1:11434/v1，模型 bge-m3；维度必须与记忆库一致。',
+  }
 }
 
 function loadOpen() {
@@ -788,7 +890,12 @@ function MemoryRow(props) {
       const button = moreNode
       if (!button || typeof button.getBoundingClientRect !== 'function') return
       const rect = button.getBoundingClientRect()
-      const height = (row.scope === 'global' ? 4 : 5) * 30 + 10
+      // Count what the menu will actually render. A global row also shows
+      // "页面 / 原文" on the wiki backend (5 entries, not 4), so the old
+      // underestimate let the bottom entry fall off-screen near the edge.
+      const count = (props.onPage ? 1 : 0) + (props.onTranscript ? 1 : 0)
+        + (row.scope !== 'project' ? 1 : 0) + (row.scope !== 'global' ? 1 : 0) + 2
+      const height = count * 27 + 20
       const below = rect.bottom + 4
       const openUp = below + height > window.innerHeight
       setMenuPos({
@@ -859,7 +966,7 @@ function MemoryRow(props) {
         h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', title: '编辑这条记忆', onClick: function () { props.onEdit(row) } }),
         h(Button, {
           kind: 'ghost', size: 'xs', icon: 'copy', title: '复制内容',
-          onClick: function () { try { navigator.clipboard.writeText(String(row.memory)) } catch (error) { void error } },
+          onClick: function () { copyText(String(row.memory)).catch(function () {}) },
         }),
         h(Button, {
           kind: 'ghost', size: 'xs', title: '更多操作', icon: 'sliders',
@@ -1087,10 +1194,17 @@ function AddDialog(props) {
     if (!session && props.currentSession) setSession(props.currentSession)
   }, [props.currentSession, session])
 
+  // The project list may arrive after the dialog opened (cold panel load):
+  // pick its first entry then, otherwise the select shows no value and Save
+  // reports "请选择项目" even though options are visible.
+  useEffect(function () {
+    if (!project && props.projects && props.projects.length) setProject(props.projects[0])
+  }, [props.projects, project])
+
   useEscape(props.onClose)
 
   const save = useCallback(function () {
-    if (!text.trim()) return
+    if (busy) return
     setError('')
     // Scope decides what the request may carry:
     //   session -> only the session; the store derives the project from it
@@ -1110,11 +1224,11 @@ function AddDialog(props) {
         props.onClose()
         return
       }
-      const reason = (res && (res.error || (res.status ? 'HTTP ' + res.status : ''))) || '保存失败'
+      const reason = errorText(res, '保存失败')
       setError(String(reason))
       if (props.onError) props.onError(String(reason))
     })
-  }, [text, scope, about, project, session, props])
+  }, [busy, text, scope, about, project, session, props])
 
   // Scope explains itself: "where will this be visible" is the only thing a
   // person actually has to decide here, so it is a labelled control group
@@ -1220,9 +1334,22 @@ function Textarea(props) {
  */
 function MemoryDrawer(props) {
   const row = props.row
-  const [text, setText] = useState(String((row && row.memory) || ''))
-  const [scope, setScope] = useState((row && row.scope) || 'project')
-  const [about, setAbout] = useState((row && row.about) || 'user')
+  const initialOf = function (item) {
+    return {
+      text: String((item && item.memory) || ''),
+      scope: (item && item.scope) || 'project',
+      about: (item && item.about) || 'user',
+    }
+  }
+  const initial = initialOf(row)
+  const [text, setText] = useState(initial.text)
+  const [scope, setScope] = useState(initial.scope)
+  const [about, setAbout] = useState(initial.about)
+  // What the server is known to hold. Comparing against the original row prop
+  // kept the form dirty after a successful save (the prop is a snapshot), so a
+  // second Save re-sent the same patch. It also let clearing the text hit the
+  // old falsy "no change" branch.
+  const [saved, setSaved] = useState(initial)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -1230,30 +1357,58 @@ function MemoryDrawer(props) {
 
   useEscape(props.onClose)
 
-  const dirty = row && (text !== String(row.memory || '') || scope !== row.scope || about !== (row.about || 'user'))
+  const rowId = row && row.id
+  useEffect(function () {
+    const next = initialOf(props.row)
+    setText(next.text)
+    setScope(next.scope)
+    setAbout(next.about)
+    setSaved(next)
+    setBusy(false)
+    setMessage('')
+    setError('')
+    setConfirming(false)
+  }, [rowId])
+
+  const dirty = Boolean(row) && (text !== saved.text || scope !== saved.scope || about !== saved.about)
+
+  const editText = function (value) { setText(value); setMessage(''); setError('') }
+  const editScope = function (value) { setScope(value); setMessage(''); setError('') }
+  const editAbout = function (value) { setAbout(value); setMessage(''); setError('') }
 
   const saveAll = useCallback(function () {
     if (!row) return
+    if (!text.trim()) { setError('记忆内容不能为空'); setMessage(''); return }
     setBusy(true)
     setError('')
+    setMessage('')
     const body = { id: row.id }
-    if (text !== String(row.memory || '')) body.text = text
-    if (scope !== row.scope) body.scope = scope
-    if (about !== (row.about || 'user')) body.about = about
-    if (!body.text && !body.scope && !body.about) { setBusy(false); setMessage('没有改动'); return }
+    if (text !== saved.text) body.text = text
+    if (scope !== saved.scope) body.scope = scope
+    if (about !== saved.about) body.about = about
+    if (Object.keys(body).length === 1) { setBusy(false); setMessage('没有改动'); return }
     post('/set', body).then(function (res) {
       setBusy(false)
-      if (!res || !res.ok) { setError((res && res.error) || '保存失败'); return }
+      if (!res || !res.ok) { setError('保存失败：' + errorText(res, '请稍后重试')); return }
+      setSaved({ text: text, scope: scope, about: about })
       setMessage('已保存')
       if (props.onChanged) props.onChanged()
     })
-  }, [row, text, scope, about, props])
+  }, [row, text, scope, about, saved, props])
 
   const removeIt = useCallback(function () {
+    if (!row) return
     if (!confirming) { setConfirming(true); return }
     setBusy(true)
-    post('/delete', { ids: [row.id] }).then(function () {
+    setError('')
+    setMessage('')
+    post('/delete', { ids: [row.id] }).then(function (res) {
       setBusy(false)
+      if (!res || !res.ok) {
+        setConfirming(false)
+        setError('删除失败：' + errorText(res, '请稍后重试'))
+        return
+      }
       if (props.onChanged) props.onChanged()
       props.onClose()
     })
@@ -1268,12 +1423,12 @@ function MemoryDrawer(props) {
           h('div', { style: S.sectionTitle }, '内容'),
           h(Textarea, {
             value: text, autoFocus: true, style: { minHeight: '118px' },
-            onChange: function (e) { setText(e.target.value) },
+            onChange: function (e) { editText(e.target.value) },
           })),
         h('div', { style: S.section },
           h('div', { style: S.sectionTitle }, '可见范围'),
           h(Segmented, {
-            value: scope, onChange: setScope, style: { width: '100%' },
+            value: scope, onChange: editScope, style: { width: '100%' },
             options: [
               { value: 'session', label: '仅本会话', icon: 'message' },
               { value: 'project', label: '本项目', icon: 'folder' },
@@ -1283,7 +1438,7 @@ function MemoryDrawer(props) {
         h('div', { style: S.section },
           h('div', { style: S.sectionTitle }, '关于谁'),
           h(Segmented, {
-            value: about, onChange: setAbout, style: { width: '100%' },
+            value: about, onChange: editAbout, style: { width: '100%' },
             options: [
               { value: 'user', label: '关于我', icon: 'user' },
               { value: 'agent', label: '助手笔记', icon: 'bot' },
@@ -1305,7 +1460,10 @@ function MemoryDrawer(props) {
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
           h(Button, {
             kind: 'ghost', size: 'sm', icon: 'copy',
-            onClick: function () { try { navigator.clipboard.writeText(text); setMessage('已复制') } catch (e) { void e } },
+            onClick: function () {
+              copyText(text).then(function () { setMessage('已复制'); setError('') },
+                function () { setMessage(''); setError('复制失败，请手动选择文本复制') })
+            },
           }, '复制'),
           h(Button, {
             kind: 'danger', size: 'sm', icon: 'trash', confirming: confirming, disabled: busy,
@@ -1348,10 +1506,11 @@ function MemoryGroup(props) {
         style: Object.assign({}, S.input, { height: '30px' }),
         placeholder: props.placeholder,
         value: props.draft,
+        disabled: Boolean(props.disabled),
         onChange: function (e) { props.onDraft(e.target.value) },
-        onKeyDown: function (e) { if (e.key === 'Enter') props.onAdd() },
+        onKeyDown: function (e) { if (e.key === 'Enter' && !props.busy && !props.disabled) props.onAdd() },
       }),
-      h(Button, { icon: 'plus', disabled: !String(props.draft || '').trim(), onClick: props.onAdd }, '添加')))
+      h(Button, { icon: 'plus', disabled: Boolean(props.busy) || Boolean(props.disabled) || !String(props.draft || '').trim(), onClick: props.onAdd }, props.busy ? '添加中…' : '添加')))
 }
 
 /* --- settings workbench: small presentational blocks ---------------------- */
@@ -1430,8 +1589,10 @@ function Settings(props) {
     return props.sessions.filter(function (item) { return item.id === props.initialSession })[0] || null
   }, [props.initialSession, props.sessions])
 
-  const [tab, setTab] = useState(initialPreset ? 'assistant' : 'overview')
-  const [project, setProject] = useState((initialPreset && initialPreset.project) || (props.sessions[0] || {}).project || '')
+  // 'overview' was a leftover pane name: no nav item matched it, so opening
+  // Settings from the gear showed the assistant pane with nothing selected.
+  const [tab, setTab] = useState('assistant')
+  const [project, setProject] = useState((initialPreset && (initialPreset.project || '未命名项目')) || ((props.sessions[0] || {}).project || '未命名项目'))
   const [session, setSession] = useState(props.initialSession || (props.sessions[0] || {}).id || '')
   const [currentSession, setCurrentSession] = useState('')
   const [persona, setPersona] = useState('')
@@ -1457,7 +1618,24 @@ function Settings(props) {
   const [storageMsg, setStorageMsg] = useState('')
   const [migrating, setMigrating] = useState(false)
   const [drawerRow, setDrawerRow] = useState(null)
+  const [actionError, setActionError] = useState('')
+  const [globalNotice, setGlobalNotice] = useState('')
+  const [configSession, setConfigSession] = useState('')
+  const [adding, setAdding] = useState('')
+  const [switching, setSwitching] = useState(false)
   const deletedMemories = useRef(new Set())
+  // Request generations: only the newest response may update the form. Without
+  // these, switching sessions quickly let a slow response for the previous
+  // session overwrite the new one's persona - and the next Save wrote it back
+  // to the wrong session.
+  const embedSeq = useRef(0)
+  const storageSeq = useRef(0)
+  const sessionSeq = useRef(0)
+  const memorySeq = useRef(0)
+  const visibleSeq = useRef(0)
+  const sessionRef = useRef('')
+  const pickerTouched = useRef(false)
+  sessionRef.current = session
 
   useEscape(props.onClose, drawerRow ? false : true)
 
@@ -1477,92 +1655,153 @@ function Settings(props) {
   const projectSessions = activeGroup ? activeGroup.items : []
 
   const loadEmbed = useCallback(function () {
+    const seq = ++embedSeq.current
     setEmbedMsg('检测中…')
     get('/embed/status').then(function (res) {
-      if (!res) { setEmbedMsg('检测失败'); return }
-      setEmbed(res)
+      if (seq !== embedSeq.current) return
+      setEmbed(res || { ok: false, error: '检测失败' })
+      if (res && res.saved && res.saved.baseUrl) setEmbedBase(res.saved.baseUrl)
+      if (res && res.saved && res.saved.model) setEmbedModel(res.saved.model)
       setEmbedMsg('')
-      if (res.saved && res.saved.baseUrl) setEmbedBase(res.saved.baseUrl)
-      if (res.saved && res.saved.model) setEmbedModel(res.saved.model)
     })
   }, [])
 
   const loadStorage = useCallback(function () {
+    const seq = ++storageSeq.current
     get('/storage').then(function (res) {
-      if (res && res.ok) setStorage(res)
+      if (seq !== storageSeq.current) return
+      if (res && res.ok) { setStorage(res); return }
+      setActionError('读取存储状态失败：' + errorText(res, '请稍后重试'))
     })
   }, [])
 
-  const wikiActive = !!(storage && storage.backend === 'wiki')
+  // Trust the explicit backend once /storage answered; before it arrives (or
+  // if it failed) fall back to what /embed/status says about the backend, so
+  // the wiki "skipped" probe can never be rendered as a broken mem0 setup.
+  const wikiActive = storage && storage.backend
+    ? storage.backend === 'wiki'
+    : !!(embed && (embed.skipped === true || embed.backend === 'wiki'))
 
   useEffect(function () { loadEmbed() }, [loadEmbed])
   useEffect(function () { loadStorage() }, [loadStorage])
 
   const switchStorage = useCallback(function (backend) {
-    if (backend === (storage && storage.backend)) return
+    if (switching || !storage || !storage.backend) return
+    if (backend === storage.backend) return
+    setSwitching(true)
     setStorageMsg('切换中…')
+    setActionError('')
     post('/storage', { backend: backend }).then(function (res) {
-      if (!res || !res.ok) { setStorageMsg((res && res.error) || '切换失败'); return }
-      setStorage(res)
+      setSwitching(false)
+      if (!res || !res.ok) {
+        setStorageMsg('')
+        setActionError('切换存储后端失败：' + errorText(res, '请稍后重试'))
+        loadStorage()
+        return
+      }
+      // POST /storage only echoes {ok, backend, migration, stats}; the vault
+      // path and dependency status come from GET /storage. Merging instead of
+      // replacing kept the old fields visible until the refresh lands.
+      setStorage(function (prev) { return Object.assign({}, prev || {}, res) })
       setStorageMsg(backend === 'wiki' ? '已切换到 Markdown 记忆库' : '已切换到 mem0 向量库')
+      loadStorage()
+      loadEmbed()
     })
-  }, [storage])
+  }, [switching, storage, loadStorage, loadEmbed])
 
   const runMigrate = useCallback(function () {
     setMigrating(true)
     setStorageMsg('迁移中…')
+    setActionError('')
     post('/migrate', { force: true }).then(function (res) {
       setMigrating(false)
-      if (!res || !res.ok) { setStorageMsg((res && res.error) || '迁移失败'); return }
-      setStorageMsg('迁移完成：' + (res.migrated || 0) + ' 条已导入，跳过 ' + (res.skipped || 0) + ' 条')
+      if (!res || !res.ok) {
+        const counts = res && (res.migrated || res.skipped)
+          ? '（已导入 ' + (res.migrated || 0) + ' 条，跳过 ' + (res.skipped || 0) + ' 条）' : ''
+        setStorageMsg('')
+        setActionError('迁移失败：' + errorText(res, '请稍后重试') + counts)
+        loadStorage()
+        return
+      }
+      setStorageMsg(res.skipped && res.reason
+        ? '没有需要迁移的记忆（状态：' + res.reason + '）'
+        : '迁移完成：' + (res.migrated || 0) + ' 条已导入，跳过 ' + (res.skipped || 0) + ' 条')
       loadStorage()
     })
   }, [loadStorage])
 
   const saveEmbed = useCallback(function () {
-    if (!embedBase) { setEmbedMsg('请填写接口地址'); return }
+    if (!embedBase.trim()) { setEmbedMsg('请填写接口地址'); return }
+    const seq = ++embedSeq.current
     setEmbedMsg('保存中…')
-    post('/embed/config', { baseUrl: embedBase, model: embedModel, apiKey: embedKey }).then(function (res) {
-      if (!res || !res.ok) { setEmbedMsg((res && res.error) || '保存失败'); return }
+    post('/embed/config', { baseUrl: embedBase.trim(), model: embedModel, apiKey: embedKey }).then(function (res) {
+      if (seq !== embedSeq.current) return
+      if (!res || !res.ok) { setEmbedMsg('保存失败：' + errorText(res, '请稍后重试')); return }
       setEmbedKey('')
-      // Refresh the status without letting the transient "检测中" hide the outcome.
+      // Refresh the status and report what the probe actually found instead of
+      // always claiming success.
       get('/embed/status').then(function (next) {
-        if (next) setEmbed(next)
-        setEmbedMsg('已保存并生效')
+        if (seq !== embedSeq.current) return
+        if (!next) { setEmbedMsg('已保存，但重新检测失败'); return }
+        setEmbed(next)
+        if (next.error && !next.model && !next.backend) { setEmbedMsg('已保存，但重新检测失败：' + next.error); return }
+        if (next.ok) { setEmbedMsg('已保存并生效'); return }
+        setEmbedMsg('已保存，但当前检测仍不可用：' + errorText(next, '请检查接口地址与模型'))
       })
     })
   }, [embedBase, embedModel, embedKey])
 
   const loadSession = useCallback(function (id) {
-    if (!id) return
+    const seq = ++sessionSeq.current
+    setConfigSession('')
     setNotice('')
+    setPersona('')
+    setInstructions('')
+    setAutoCapture(true)
+    if (!id) return
     get('/session-config?session=' + encodeURIComponent(id)).then(function (res) {
-      if (!res || !res.ok) return
+      if (seq !== sessionSeq.current) return
+      if (!res || !res.ok) {
+        setActionError('读取会话配置失败：' + errorText(res, '请稍后重试'))
+        return
+      }
       setPersona(res.persona || '')
       setInstructions(res.instructions || '')
       setAutoCapture(res.autoCapture !== false)
+      setConfigSession(id)
     })
   }, [])
 
   const loadMemories = useCallback(function (id) {
+    const seq = ++memorySeq.current
     if (!id) { setMemories([]); return }
     get('/list?session=' + encodeURIComponent(id) + '&limit=200').then(function (res) {
+      if (seq !== memorySeq.current) return
       if (res && res.ok) {
         setMemories((res.results || []).filter(function (m) { return !deletedMemories.current.has(m.id) }))
+      } else {
+        setActionError('读取会话记忆失败：' + errorText(res, '请稍后重试'))
       }
     })
   }, [])
 
   const loadVisible = useCallback(function (projectName, sessionId) {
+    const seq = ++visibleSeq.current
     if (!projectName) { setVisible({ project: [], global: [] }); return }
     Promise.all([
       get('/list?project=' + encodeURIComponent(projectName) + '&scope=project&limit=100'),
       get('/list?scope=global&limit=100'),
     ]).then(function (res) {
+      if (seq !== visibleSeq.current || sessionRef.current !== sessionId) return
+      if (!res[0] || !res[0].ok || !res[1] || !res[1].ok) {
+        setVisible({ project: [], global: [] })
+        setActionError('读取可见记忆失败：' + errorText((res[0] && !res[0].ok && res[0]) || res[1], '请稍后重试'))
+        return
+      }
       const own = sessionId || ''
       setVisible({
-        project: ((res[0] && res[0].ok && res[0].results) || []).filter(function (item) { return !own || item.session !== own }),
-        global: (res[1] && res[1].ok && res[1].results) || [],
+        project: ((res[0] && res[0].results) || []).filter(function (item) { return !own || item.session !== own }),
+        global: (res[1] && res[1].results) || [],
       })
     })
   }, [])
@@ -1571,7 +1810,7 @@ function Settings(props) {
     if (props.initialSession) {
       const preset = props.sessions.filter(function (item) { return item.id === props.initialSession })[0]
       if (preset) {
-        setProject(preset.project || '')
+        setProject(preset.project || '未命名项目')
         setSession(preset.id)
       } else {
         setSession(props.initialSession)
@@ -1580,106 +1819,192 @@ function Settings(props) {
     }
     get('/current').then(function (res) {
       if (!res || !res.ok || !res.session) return
+      setCurrentSession(res.session)
+      if (pickerTouched.current) return
       const target = props.sessions.filter(function (item) { return item.id === res.session })[0]
       if (!target) return
-      setCurrentSession(target.id)
-      setProject(target.project || '')
+      setProject(target.project || '未命名项目')
       setSession(target.id)
     })
   }, [])
 
+  // Sessions arrive with the panel load; if Settings was opened before they
+  // did, pick a sensible initial project/session once instead of leaving both
+  // pickers blank forever.
+  useEffect(function () {
+    if (props.initialSession || pickerTouched.current || !props.sessions.length) return
+    const current = props.sessions.filter(function (item) { return item.id === session })[0]
+    if (current) {
+      if (!project) setProject(current.project || '未命名项目')
+      return
+    }
+    const target = (currentSession && props.sessions.filter(function (item) { return item.id === currentSession })[0]) || props.sessions[0]
+    if (!target) return
+    setProject(target.project || '未命名项目')
+    setSession(target.id)
+  }, [props.sessions, props.initialSession, session, project, currentSession])
+
   useEffect(function () {
     get('/settings').then(function (res) {
-      if (!res || !res.ok) return
+      if (!res || !res.ok) { setActionError('读取全局设置失败：' + errorText(res, '请稍后重试')); return }
       setPolicy(res.policy || 'delete')
       setAutoAgentNote(res.autoAgentNote === true)
     })
     get('/persona?scope=global').then(function (res) {
       if (res && res.ok) setGlobalPersona(res.text || '')
+      else setActionError('读取全局人设失败：' + errorText(res, '请稍后重试'))
     })
   }, [])
 
   useEffect(function () {
-    if (!projectSessions.length) return
+    if (!projectSessions.length) {
+      if (session) setSession('')
+      return
+    }
     const exists = projectSessions.some(function (item) { return item.id === session })
     if (!exists) setSession(projectSessions[0].id)
-  }, [project, props.sessions])
+  }, [project, props.sessions, session])
 
   useEffect(function () {
+    setNotice('')
+    setDraftUser('')
+    setDraftAgent('')
+    setAdding('')
+    setDrawerRow(null)
+    setMemories([])
+    setVisible({ project: [], global: [] })
     loadSession(session)
     loadMemories(session)
   }, [session, loadSession, loadMemories])
 
   useEffect(function () {
-    if (!showScope || !session) return
+    if (!showScope || !session) { setVisible({ project: [], global: [] }); return }
     const picked = props.sessions.filter(function (item) { return item.id === session })[0]
-    loadVisible(picked ? (picked.project || '') : '', session)
+    const projectName = picked ? (picked.project || '') : ''
+    if (!projectName) { setVisible({ project: [], global: [] }); return }
+    loadVisible(projectName, session)
   }, [session, showScope, loadVisible, props.sessions])
 
   const save = useCallback(function () {
-    if (!session) { setNotice('先选一个会话'); return }
+    if (!session) { setNotice(''); setActionError('先选一个会话'); return }
+    if (configSession !== session) { setActionError('会话配置尚未加载完成，请稍候再保存'); return }
+    setNotice('')
+    setActionError('')
+    const target = session
     post('/session-config', {
       session: session, persona: persona, instructions: instructions, autoCapture: autoCapture,
     }).then(function (res) {
-      setNotice(res && res.ok ? '已保存 · 下一步生效' : '保存失败')
-      if (res && res.ok && props.onSaved) props.onSaved()
+      if (!res || !res.ok) {
+        if (sessionRef.current === target) setNotice('')
+        setActionError('保存人设与指令失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      if (sessionRef.current === target) setNotice('已保存 · 下一步生效')
+      if (props.onSaved) props.onSaved()
     })
-  }, [session, persona, instructions, autoCapture, props])
+  }, [session, configSession, persona, instructions, autoCapture, props])
 
   const changePolicy = useCallback(function (value) {
+    const previous = policy
+    setActionError('')
     setPolicy(value)
-    post('/settings', { policy: value })
-  }, [])
+    post('/settings', { policy: value }).then(function (res) {
+      if (!res || !res.ok) {
+        setPolicy(previous)
+        setActionError('保存会话删除策略失败：' + errorText(res, '请稍后重试'))
+      }
+    })
+  }, [policy])
 
   const toggleAutoNote = useCallback(function (value) {
+    const previous = autoAgentNote
+    setActionError('')
     setAutoAgentNote(value)
-    post('/settings', { autoAgentNote: value })
-  }, [])
+    post('/settings', { autoAgentNote: value }).then(function (res) {
+      if (!res || !res.ok) {
+        setAutoAgentNote(previous)
+        setActionError('保存自动笔记设置失败：' + errorText(res, '请稍后重试'))
+      }
+    })
+  }, [autoAgentNote])
 
   const runGc = useCallback(function () {
     setGcNotice('清理中…')
+    setActionError('')
     post('/gc', {}).then(function (res) {
-      setGcNotice(res && res.ok ? '已清理 ' + (res.deleted || 0) + ' 条' : '清理失败')
-      if (res && res.ok && props.onSaved) props.onSaved()
+      if (!res || !res.ok) {
+        setGcNotice('')
+        setActionError('清理失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      const deleted = Number(res.deleted || 0)
+      const promoted = Number(res.promoted || 0)
+      if (deleted || promoted) setGcNotice('已清理：删除 ' + deleted + ' 条，提升 ' + promoted + ' 条')
+      else if (res.memories) setGcNotice('有 ' + res.memories + ' 条待清理（会话需超过宽限期）')
+      else setGcNotice('没有需要清理的记忆')
+      if (props.onSaved) props.onSaved()
     })
   }, [props])
 
   const saveGlobal = useCallback(function () {
+    setActionError('')
+    setGlobalNotice('')
     post('/persona', { scope: 'global', kind: 'persona', text: globalPersona }).then(function (res) {
-      setNotice(res && res.ok ? '全局人设已保存' : '保存失败')
-      if (res && res.ok && props.onSaved) props.onSaved()
+      if (!res || !res.ok) { setActionError('保存全局人设失败：' + errorText(res, '请稍后重试')); return }
+      setGlobalNotice('全局人设已保存')
+      if (props.onSaved) props.onSaved()
     })
   }, [globalPersona, props])
 
   const addMemory = useCallback(function (about) {
     const text = (about === 'agent' ? draftAgent : draftUser).trim()
-    if (!text || !session) return
-    const target = props.sessions.filter(function (item) { return item.id === session })[0]
+    if (!text || !session || adding) return
+    const target = session
+    setAdding(about)
+    setActionError('')
     post('/add', {
-      text: text, scope: 'session', about: about, session: session,
-      project: target ? (target.project || '') : '',
-    }).then(function () {
-      if (about === 'agent') setDraftAgent(''); else setDraftUser('')
-      loadMemories(session)
+      text: text, scope: 'session', about: about, session: target,
+    }).then(function (res) {
+      setAdding('')
+      if (!res || !res.ok) {
+        setActionError('添加记忆失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      if (sessionRef.current === target) {
+        if (about === 'agent') {
+          setDraftAgent(function (prev) { return prev.trim() === text ? '' : prev })
+        } else {
+          setDraftUser(function (prev) { return prev.trim() === text ? '' : prev })
+        }
+        loadMemories(target)
+      }
       if (props.onSaved) props.onSaved()
     })
-  }, [draftUser, draftAgent, session, loadMemories, props])
+  }, [draftUser, draftAgent, session, adding, loadMemories, props])
 
   const removeMemory = useCallback(function (id) {
+    const target = session
+    setActionError('')
     deletedMemories.current.add(id)
     setMemories(function (prev) { return prev.filter(function (m) { return m.id !== id }) })
-    try {
-      const raw = window.localStorage.getItem(CACHE_KEY)
-      if (raw) {
-        const doc = JSON.parse(raw)
-        if (Array.isArray(doc.rows)) {
-          doc.rows = doc.rows.filter(function (r) { return r.id !== id })
-          window.localStorage.setItem(CACHE_KEY, JSON.stringify(doc))
-        }
+    post('/delete', { ids: [id] }).then(function (res) {
+      if (!res || !res.ok) {
+        deletedMemories.current.delete(id)
+        setActionError('删除记忆失败：' + errorText(res, '请稍后重试'))
+        if (sessionRef.current === target) loadMemories(target)
+        return
       }
-    } catch (e) { void e }
-    post('/delete', { ids: [id] }).then(function () {
-      loadMemories(session)
+      try {
+        const raw = window.localStorage.getItem(CACHE_KEY)
+        if (raw) {
+          const doc = JSON.parse(raw)
+          if (Array.isArray(doc.rows)) {
+            doc.rows = doc.rows.filter(function (r) { return r.id !== id })
+            window.localStorage.setItem(CACHE_KEY, JSON.stringify(doc))
+          }
+        }
+      } catch (e) { void e }
+      if (sessionRef.current === target) loadMemories(target)
       if (props.onSaved) props.onSaved()
     })
   }, [session, loadMemories, props])
@@ -1690,6 +2015,12 @@ function Settings(props) {
 
   const pickedSession = props.sessions.filter(function (item) { return item.id === session })[0]
   const hasSession = Boolean(pickedSession)
+  // True only while the form shows the selected session's own saved config.
+  // Between selecting another session and its response, the fields are blank
+  // and Save is disabled so one session's persona can never be written to
+  // another session.
+  const sessionConfigLoaded = Boolean(session) && configSession === session
+  const embedView = embedInfo(embed, wikiActive, Boolean(storage && storage.backend))
   const userMemories = memories.filter(function (item) { return (item.about || 'user') === 'user' })
   const agentMemories = memories.filter(function (item) { return item.about === 'agent' })
 
@@ -1698,7 +2029,7 @@ function Settings(props) {
     h('select', {
       style: Object.assign({}, S.selectWide, { flex: '1 1 150px', width: 'auto' }),
       value: project,
-      onChange: function (e) { setProject(e.target.value) },
+      onChange: function (e) { pickerTouched.current = true; setProject(e.target.value) },
     },
       h('option', { value: '' }, '选择项目…'),
       grouped.map(function (group) {
@@ -1708,7 +2039,7 @@ function Settings(props) {
     h('select', {
       style: Object.assign({}, S.selectWide, { flex: '1 1 220px', width: 'auto' }),
       value: session,
-      onChange: function (e) { setSession(e.target.value) },
+      onChange: function (e) { pickerTouched.current = true; setSession(e.target.value) },
     },
       h('option', { value: '' }, '选择会话…'),
       projectSessions.map(function (item) {
@@ -1744,21 +2075,22 @@ function Settings(props) {
       actions: h(Chip, { tone: persona.trim() ? 'accent' : 'neutral' }, persona.trim() ? '已设置' : '未设置'),
     },
       h(Textarea, {
-        value: persona, style: { minHeight: '92px' },
+        value: sessionConfigLoaded ? persona : '', style: { minHeight: '92px' },
         placeholder: '例如：你是我的后端搭子，回答先给结论，代码只给关键片段，不写客套话。',
         onChange: function (e) { setPersona(e.target.value) },
       })),
     h(Card, { title: '指令', hint: '必须遵守的规则，会随人设一起注入每一轮对话。' },
       h(Textarea, {
-        value: instructions, style: { minHeight: '80px' },
+        value: sessionConfigLoaded ? instructions : '', style: { minHeight: '80px' },
         placeholder: '例如：先给结论；只改我点名的文件；改完跑一遍测试再汇报。',
         onChange: function (e) { setInstructions(e.target.value) },
       })),
     h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-      h('span', { style: S.hint }, hasSession ? '保存后约 10 秒内对当前会话生效。' : '请先选择一个会话。'),
+      h('span', { style: S.hint }, !hasSession ? '请先选择一个会话。' : (!sessionConfigLoaded ? '正在读取这个会话的配置…' : '保存后约 10 秒内对当前会话生效。')),
       h('span', { style: S.spacer }),
+      (hasSession && !sessionConfigLoaded) ? h(Button, { kind: 'ghost', size: 'xs', icon: 'refresh', onClick: function () { loadSession(session) } }, '重新读取') : null,
       notice ? h('span', { style: Object.assign({}, S.notice, { marginRight: '4px' }) }, h(Icon, { name: 'check', size: 11 }), notice) : null,
-      h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession, onClick: save }, '保存人设与指令')))
+      h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession || !sessionConfigLoaded, onClick: save }, '保存人设与指令')))
 
   const paneMemories = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, { title: '会话记忆', hint: '这个会话专属的记忆，不会出现在别的会话里。' },
@@ -1770,6 +2102,7 @@ function Settings(props) {
     },
       h(MemoryGroup, {
         title: '关于我', icon: 'user', items: userMemories,
+        busy: adding === 'user', disabled: !hasSession,
         draft: draftUser, onDraft: setDraftUser, onAdd: function () { addMemory('user') },
         onRemove: removeMemory, onEdit: setDrawerRow,
         placeholder: '例如：我在做多模态检索，偏好 pnpm',
@@ -1782,6 +2115,7 @@ function Settings(props) {
     },
       h(MemoryGroup, {
         title: '助手笔记', icon: 'bot', items: agentMemories,
+        busy: adding === 'agent', disabled: !hasSession,
         draft: draftAgent, onDraft: setDraftAgent, onAdd: function () { addMemory('agent') },
         onRemove: removeMemory, onEdit: setDrawerRow,
         placeholder: '例如：先看参考文献再动笔',
@@ -1807,13 +2141,13 @@ function Settings(props) {
       h(SettingRow, {
         title: '自动提炼这个会话', icon: 'sparkles',
         hint: '关闭后 sweeper 与回填都会跳过它；已有记忆保留。',
-      }, h(Toggle, { checked: autoCapture, onChange: setAutoCapture })),
+      }, h(Toggle, { checked: sessionConfigLoaded ? autoCapture : false, disabled: !sessionConfigLoaded, onChange: setAutoCapture })),
       h(SettingRow, {
         title: '每轮自动记一条工作笔记', icon: 'bot',
         hint: '不额外调用模型，笔记内容是每轮提问的前 80 字，写进「助手笔记」。',
       }, h(Toggle, { checked: autoAgentNote, onChange: toggleAutoNote })),
       h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
-        h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession, onClick: save }, '保存'))),
+        h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession || !sessionConfigLoaded, onClick: save }, '保存'))),
     h(Card, { title: '会话删除后', hint: '检测到会话被删除或归档时，如何处理它的会话级记忆。' },
       h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
         [
@@ -1865,12 +2199,12 @@ function Settings(props) {
   const paneStorage = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, { title: '存储后端', hint: '两种后端提供同一套记忆工具与面板，可以随时切换，无需重启。' },
       h(Segmented, {
-        value: wikiActive ? 'wiki' : 'mem0',
+        value: storage && storage.backend ? (wikiActive ? 'wiki' : 'mem0') : '',
         onChange: switchStorage,
         style: { width: '100%' },
         options: [
-          { value: 'wiki', label: 'Markdown 记忆库', icon: 'file' },
-          { value: 'mem0', label: 'mem0 向量库', icon: 'database' },
+          { value: 'wiki', label: 'Markdown 记忆库', icon: 'file', disabled: switching || !(storage && storage.backend) },
+          { value: 'mem0', label: 'mem0 向量库', icon: 'database', disabled: switching || !(storage && storage.backend) },
         ],
       }),
       h('div', {
@@ -1902,27 +2236,27 @@ function Settings(props) {
         : null),
     h(Card, {
       title: '向量化（Embedding）',
-      hint: '仅 mem0 后端需要：写入与检索前都要先调用一次 embedding 接口。',
+      hint: wikiActive
+        ? '当前是 Markdown wiki 后端，不需要 embedding 接口；切换到 mem0 向量库时才会用到下面的配置。'
+        : '仅 mem0 后端需要：写入与检索前都要先调用一次 embedding 接口。',
       actions: h('div', { style: { display: 'flex', gap: '5px', alignItems: 'center' } },
-        embed === null
-          ? h(Chip, { tone: 'neutral' }, '检测中…')
-          : (embed.ok
-            ? h(Chip, { tone: 'success' }, '已就绪')
-            : h(Chip, { tone: wikiActive ? 'neutral' : 'danger' }, wikiActive ? '本后端不需要' : '不可用')),
+        h(Chip, { tone: embedView.tone }, embedView.label),
         h(Button, { kind: 'ghost', size: 'xs', icon: 'refresh', onClick: loadEmbed }, '重新检测'),
-        h(Button, { kind: 'ghost', size: 'xs', icon: 'sliders', onClick: function () { setShowEmbedForm(!showEmbedForm) } },
-          showEmbedForm ? '收起' : '手动配置')),
+        embedView.wiki
+          ? null
+          : h(Button, { kind: 'ghost', size: 'xs', icon: 'sliders', onClick: function () { setShowEmbedForm(!showEmbedForm) } },
+              showEmbedForm ? '收起' : '手动配置')),
     },
-      embed && embed.ok
+      embedView.hint
+        ? h('div', { style: S.hint }, embedView.hint)
+        : null,
+      embedView.state === 'ready'
         ? (function () {
             const working = (embed.candidates || []).filter(function (c) { return c.ok })[0] || {}
             return h('div', { style: S.hint }, '当前使用 ' + (working.provider || '未知来源') + ' · ' + embed.model + ' · ' + (working.dims || '?') + ' 维')
           })()
         : null,
-      embed && !embed.ok
-        ? h('div', { style: S.hint }, '当前对话网关不提供 /v1/embeddings。可指向一个支持它的地址，例如本地 Ollama：http://127.0.0.1:11434/v1，模型 bge-m3；维度必须与记忆库一致。')
-        : null,
-      (showEmbedForm || (embed && !embed.ok && !wikiActive))
+      (!embedView.wiki && (showEmbedForm || embedView.formVisible))
         ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
             h('input', {
               style: Object.assign({}, S.input, { height: '32px', width: '100%' }),
@@ -1943,7 +2277,7 @@ function Settings(props) {
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
               h('span', { style: Object.assign({}, S.hint, { flex: 1 }) }, embedMsg),
               h(Button, { icon: 'check', onClick: saveEmbed }, '保存并生效')))
-        : (embedMsg ? h('div', { style: S.hint }, embedMsg) : null)))
+        : (embedMsg && !embedView.wiki ? h('div', { style: S.hint }, embedMsg) : null)))
 
   const paneGlobal = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, {
@@ -1957,7 +2291,7 @@ function Settings(props) {
         onChange: function (e) { setGlobalPersona(e.target.value) },
       }),
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
-        notice ? h('span', { style: S.notice }, h(Icon, { name: 'check', size: 11 }), notice) : h('span', null),
+        globalNotice ? h('span', { style: S.notice }, h(Icon, { name: 'check', size: 11 }), globalNotice) : h('span', null),
         h('span', { style: S.spacer }),
         h(Button, { kind: 'primary', icon: 'check', onClick: saveGlobal }, '保存全局人设'))),
     h(Card, { title: '人设的层级', hint: '三层按顺序叠加，越靠后越具体。' },
@@ -2022,6 +2356,11 @@ function Settings(props) {
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: '1px' } },
               h('div', { style: { fontSize: '14px', fontWeight: 650, letterSpacing: '-0.01em' } }, current.title),
               h('div', { style: S.hint }, current.hint))),
+          actionError
+            ? h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '6px', marginBottom: '10px' } },
+                h('div', { style: { flex: 1, minWidth: 0 } }, h(ErrorBox, null, actionError)),
+                h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setActionError('') } }, '知道了'))
+            : null,
           panes[tab] || paneAssistant)),
     // A sibling of the settings modal, not a child: it is its own dialog with
     // its own Escape and focus handling, and it is rendered after the settings
@@ -2031,7 +2370,7 @@ function Settings(props) {
           row: drawerRow,
           onClose: function () { setDrawerRow(null) },
           onChanged: function () {
-            loadMemories(session)
+            if (sessionRef.current === session) loadMemories(session)
             if (props.onSaved) props.onSaved()
           },
         })
@@ -2207,7 +2546,8 @@ function PageView(props) {
                 actions: h(Button, {
                   kind: 'ghost', size: 'xs', icon: copied ? 'check' : 'copy',
                   onClick: function () {
-                    try { navigator.clipboard.writeText(page.markdown); setCopied(true) } catch (e) { void e }
+                    copyText(page.markdown).then(function () { setCopied(true); setError('') },
+                      function () { setError('复制失败，请手动选择文本复制') })
                   },
                 }, copied ? '已复制' : '复制原文'),
               }),
@@ -2282,10 +2622,10 @@ function MemoryPanel() {
   const [project, setProject] = useState('')
   const [pending, setPending] = useState('')
   const [menuFor, setMenuFor] = useState('')
-  const [editingId, setEditingId] = useState('')
-  const [draft, setDraft] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [level, setLevel] = useState('all')
   const [open, setOpen] = useState(loadOpen)
   const [titles, setTitles] = useState({})
   const [sessions, setSessions] = useState([])
@@ -2306,12 +2646,14 @@ function MemoryPanel() {
   const deletedSet = useRef(new Set())
   const pendingPatches = useRef(new Map())
   const rootRef = useRef(null)
+  const loadSeq = useRef(0)
 
   const retries = useRef(0)
 
   const loadStorage = useCallback(function () {
     get('/storage').then(function (res) {
       if (res && res.ok) setStorage(res)
+      else setActionError('读取存储状态失败：' + errorText(res, '请稍后重试'))
     })
   }, [])
 
@@ -2340,13 +2682,24 @@ function MemoryPanel() {
     return function () { document.removeEventListener('mousedown', onDown) }
   }, [menuFor])
 
+  // Confirming a delete was an indefinite armed state: once the menu closed,
+  // reopening it much later still deleted on the first click. A short window
+  // keeps the deliberate two-click confirmation, then disarms it.
+  useEffect(function () {
+    if (!pending) return undefined
+    const timer = setTimeout(function () { setPending('') }, 6000)
+    return function () { clearTimeout(timer) }
+  }, [pending])
+
   const wikiActive = !!(storage && storage.backend === 'wiki')
 
   const load = useCallback(function (silent) {
+    const seq = ++loadSeq.current
     if (!silent) setLoading(true)
-    setError('')
     get('/panel').then(function (res) {
+      if (seq !== loadSeq.current) return
       if (!res || !res.ok) { setError((res && res.error) || '加载失败'); return }
+      setError('')
       if (res.stale && retries.current < 3) {
         retries.current += 1
         setTimeout(function () { load(true) }, 1500)
@@ -2391,7 +2744,7 @@ function MemoryPanel() {
           }
         })
       }
-    }).finally(function () { if (!silent) setLoading(false) })
+    }).finally(function () { if (seq === loadSeq.current) setLoading(false) })
   }, [])
 
   useEffect(function () {
@@ -2468,13 +2821,18 @@ function MemoryPanel() {
   }, [])
 
   const startBackfill = useCallback(function () {
-    post('/backfill', {}).then(function () {
+    setActionError('')
+    post('/backfill', {}).then(function (res) {
+      if (!res || !res.ok) { setActionError('启动回填失败：' + errorText(res, '请稍后重试')); return }
       setBackfill({ state: 'running', sessions: 0, doneSessions: 0, turns: 0 })
     })
   }, [])
 
   const stopBackfill = useCallback(function () {
-    post('/backfill/stop', {}).then(function () {})
+    setActionError('')
+    post('/backfill/stop', {}).then(function (res) {
+      if (!res || !res.ok) setActionError('停止回填失败：' + errorText(res, '请稍后重试'))
+    })
   }, [])
 
   const isOpen = useCallback(function (key, fallback) {
@@ -2505,12 +2863,13 @@ function MemoryPanel() {
   const filtered = useMemo(function () {
     const q = query.trim().toLowerCase()
     return rows.filter(function (row) {
+      if (level !== 'all' && (row.scope || 'project') !== level) return false
       if (about !== 'all' && (row.about || 'user') !== about) return false
       if (project && (row.project || '') !== project) return false
       if (q && String(row.memory || '').toLowerCase().indexOf(q) === -1) return false
       return true
     })
-  }, [rows, project, query, about])
+  }, [rows, project, query, about, level])
 
   const counts = useMemo(function () {
     const out = { all: rows.length, global: 0, project: 0, session: 0 }
@@ -2640,10 +2999,20 @@ function MemoryPanel() {
     setOpen(next)
   }, [rows.length, tree])
 
+  const rememberPatch = function (id, patch) {
+    const previous = pendingPatches.current.get(id)
+    pendingPatches.current.set(id, {
+      patch: Object.assign({}, previous && previous.patch, patch),
+      expire: Date.now() + 60000,
+    })
+  }
+
   const ingest = useCallback(function (sessionId) {
     setIngesting(sessionId)
-    post('/ingest', { session: sessionId, maxTurns: 5 }).then(function () {
+    setActionError('')
+    post('/ingest', { session: sessionId, maxTurns: 5 }).then(function (res) {
       setIngesting('')
+      if (!res || !res.ok) { setActionError('提炼失败：' + errorText(res, '请稍后重试')); return }
       load()
     })
   }, [load])
@@ -2663,7 +3032,11 @@ function MemoryPanel() {
     const ids = Object.keys(selected)
     if (!ids.length) return
     const idSet = new Set(ids)
-    if (action === 'delete') {
+    const previousScopes = {}
+    rows.forEach(function (r) { if (idSet.has(r.id)) previousScopes[r.id] = r.scope || 'project' })
+    const isDelete = action === 'delete'
+    setActionError('')
+    if (isDelete) {
       ids.forEach(function (id) { deletedSet.current.add(id) })
       setRows(function (prev) { return prev.filter(function (r) { return !idSet.has(r.id) }) })
       try {
@@ -2677,10 +3050,7 @@ function MemoryPanel() {
         }
       } catch (e) { void e }
     } else if (action === 'global' || action === 'project') {
-      const exp = Date.now() + 60000
-      ids.forEach(function (id) {
-        pendingPatches.current.set(id, { patch: { scope: action }, expire: exp })
-      })
+      ids.forEach(function (id) { rememberPatch(id, { scope: action }) })
       setRows(function (prev) {
         return prev.map(function (r) { return idSet.has(r.id) ? Object.assign({}, r, { scope: action }) : r })
       })
@@ -2695,14 +3065,34 @@ function MemoryPanel() {
         }
       } catch (e) { void e }
     }
-    post('/batch', { ids: ids, action: action }).then(function () {
+    post('/batch', { ids: ids, action: action }).then(function (res) {
+      if (!res || !res.ok) {
+        if (isDelete) {
+          ids.forEach(function (id) { deletedSet.current.delete(id) })
+        } else {
+          ids.forEach(function (id) { pendingPatches.current.delete(id) })
+          setRows(function (prev) {
+            return prev.map(function (r) {
+              if (!idSet.has(r.id) || previousScopes[r.id] === undefined) return r
+              return Object.assign({}, r, { scope: previousScopes[r.id] })
+            })
+          })
+        }
+        const label = isDelete ? '批量删除失败：' : (action === 'global' ? '批量提升为全局失败：' : '批量提升为项目级失败：')
+        setActionError(label + errorText(res, '请稍后重试'))
+        load()
+        return
+      }
       setSelected({})
-      load()
+      load(true)
     })
-  }, [selected, load])
+  }, [selected, rows, load])
 
   const toggleAbout = useCallback(function (id, nextAbout) {
-    pendingPatches.current.set(id, { patch: { about: nextAbout }, expire: Date.now() + 60000 })
+    const found = rows.filter(function (r) { return r.id === id })[0]
+    const previous = found ? (found.about || 'user') : (nextAbout === 'agent' ? 'user' : 'agent')
+    setActionError('')
+    rememberPatch(id, { about: nextAbout })
     setRows(function (prev) {
       return prev.map(function (r) { return r.id === id ? Object.assign({}, r, { about: nextAbout }) : r })
     })
@@ -2716,12 +3106,22 @@ function MemoryPanel() {
         }
       }
     } catch (e) { void e }
-    post('/set', { id: id, about: nextAbout }).then(load)
-  }, [load])
+    post('/set', { id: id, about: nextAbout }).then(function (res) {
+      if (!res || !res.ok) {
+        pendingPatches.current.delete(id)
+        setRows(function (prev) {
+          return prev.map(function (r) { return r.id === id ? Object.assign({}, r, { about: previous }) : r })
+        })
+        setActionError('修改归属失败：' + errorText(res, '请稍后重试'))
+      }
+      load(true)
+    })
+  }, [rows, load])
 
   const remove = useCallback(function (id) {
     if (pending !== id) { setPending(id); return }
     setPending('')
+    setActionError('')
     deletedSet.current.add(id)
     setRows(function (prev) { return prev.filter(function (r) { return r.id !== id }) })
     try {
@@ -2734,11 +3134,22 @@ function MemoryPanel() {
         }
       }
     } catch (e) { void e }
-    post('/delete', { ids: [id] }).then(load)
+    post('/delete', { ids: [id] }).then(function (res) {
+      if (!res || !res.ok) {
+        deletedSet.current.delete(id)
+        setActionError('删除失败：' + errorText(res, '请稍后重试'))
+        load()
+        return
+      }
+      load(true)
+    })
   }, [pending, load])
 
   const promote = useCallback(function (id, nextScope) {
-    pendingPatches.current.set(id, { patch: { scope: nextScope }, expire: Date.now() + 60000 })
+    const found = rows.filter(function (r) { return r.id === id })[0]
+    const previous = found ? (found.scope || 'project') : (nextScope === 'global' ? 'project' : 'session')
+    setActionError('')
+    rememberPatch(id, { scope: nextScope })
     setRows(function (prev) {
       return prev.map(function (r) { return r.id === id ? Object.assign({}, r, { scope: nextScope }) : r })
     })
@@ -2752,42 +3163,22 @@ function MemoryPanel() {
         }
       }
     } catch (e) { void e }
-    post('/set', { id: id, scope: nextScope }).then(load)
-  }, [load])
-
-  const startEdit = useCallback(function (row) {
-    setEditingId(row.id)
-    setDraft(String(row.memory || ''))
-  }, [])
-
-  const saveEdit = useCallback(function () {
-    if (!editingId) return
-    const currentId = editingId
-    const currentDraft = draft
-    if (!currentDraft.trim()) return
-    pendingPatches.current.set(currentId, { patch: { memory: currentDraft }, expire: Date.now() + 60000 })
-    setRows(function (prev) {
-      return prev.map(function (r) { return r.id === currentId ? Object.assign({}, r, { memory: currentDraft }) : r })
-    })
-    try {
-      const raw = window.localStorage.getItem(CACHE_KEY)
-      if (raw) {
-        const doc = JSON.parse(raw)
-        if (Array.isArray(doc.rows)) {
-          doc.rows = doc.rows.map(function (r) { return r.id === currentId ? Object.assign({}, r, { memory: currentDraft }) : r })
-          window.localStorage.setItem(CACHE_KEY, JSON.stringify(doc))
-        }
+    post('/set', { id: id, scope: nextScope }).then(function (res) {
+      if (!res || !res.ok) {
+        pendingPatches.current.delete(id)
+        setRows(function (prev) {
+          return prev.map(function (r) { return r.id === id ? Object.assign({}, r, { scope: previous }) : r })
+        })
+        setActionError('修改可见范围失败：' + errorText(res, '请稍后重试'))
       }
-    } catch (e) { void e }
-    setEditingId('')
-    setDraft('')
-    post('/set', { id: currentId, text: currentDraft }).then(load)
-  }, [editingId, draft, load])
+      load(true)
+    })
+  }, [rows, load])
 
   const rowProps = {
     pending: pending, menuFor: menuFor, onMenu: setMenuFor, query: query,
     selected: selected, onSelect: toggleSelect, onAbout: toggleAbout,
-    onRemove: remove, onPromote: promote, onEdit: startEdit,
+    onRemove: remove, onPromote: promote, onEdit: function (row) { setDrawerRow(row) },
     onPage: wikiActive ? function (id) { setPageFor(id) } : null,
     onTranscript: wikiActive ? function (id) { setTranscriptFor(id) } : null,
   }
@@ -2916,15 +3307,18 @@ function MemoryPanel() {
             }, h(Icon, { name: wikiActive ? 'file' : 'database', size: 9 }), wikiActive ? 'Markdown' : 'mem0')
           : null,
         h('span', { style: S.spacer }),
-        h(Button, { kind: 'ghost', size: 'sm', icon: 'refresh', title: '刷新', disabled: loading, onClick: function () { load() } }),
+        h(Button, { kind: 'ghost', size: 'sm', icon: 'refresh', title: '刷新', disabled: loading, onClick: function () { setActionError(''); loadStorage(); load() } }),
         h(Button, {
           kind: 'ghost', size: 'sm', icon: 'gear', title: '设置',
           onClick: function () { setSettingsFor(''); setShowSettings(true) },
         })),
       h('div', { style: S.statRow },
-        h(StatCard, { value: counts.all, label: '全部记忆', icon: 'layers', color: T.text, onClick: function () { setAbout('all'); setProject('') } }),
-        h(StatCard, { value: counts.project, label: '项目级', icon: 'folder', color: T.success, onClick: function () { setAbout('all') } }),
-        h(StatCard, { value: counts.session, label: '会话级', icon: 'message', color: T.warn, onClick: function () { setAbout('agent') } })),
+        h(StatCard, { value: counts.all, label: '全部记忆', icon: 'layers', color: T.text, active: level === 'all',
+          onClick: function () { setLevel('all'); setAbout('all'); setProject('') } }),
+        h(StatCard, { value: counts.project, label: '项目级', icon: 'folder', color: T.success, active: level === 'project',
+          onClick: function () { setAbout('all'); setLevel(level === 'project' ? 'all' : 'project') } }),
+        h(StatCard, { value: counts.session, label: '会话级', icon: 'message', color: T.warn, active: level === 'session',
+          onClick: function () { setAbout('all'); setLevel(level === 'session' ? 'all' : 'session') } })),
       h('div', { style: S.filters },
         h('div', { style: S.searchWrap },
           h('span', { style: S.searchIcon }, h(Icon, { name: 'search', size: 12 })),
@@ -2986,6 +3380,11 @@ function MemoryPanel() {
             h(Button, { kind: 'ghost', size: 'xs', onClick: clearSelection }, '取消'))
         : null,
       error ? h(ErrorBox, null, error) : null,
+      actionError
+        ? h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '6px', marginBottom: '10px' } },
+            h('div', { style: { flex: 1, minWidth: 0 } }, h(ErrorBox, null, actionError)),
+            h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setActionError('') } }, '知道了'))
+        : null,
       (loading && rows.length === 0) ? h('div', { style: S.empty }, '加载中…') : null,
       (!loading && scope === 'all' && filtered.length === 0)
         ? h(EmptyState, {
@@ -2993,7 +3392,7 @@ function MemoryPanel() {
             title: rows.length ? '没有匹配的记忆' : '还没有任何记忆',
             hint: rows.length ? '换个关键词，或把筛选条件改成「全部归属 / 全部项目」。' : '对话会被自动提炼成记忆；也可以点右上角「新建」手动记一条。',
             action: rows.length
-              ? h(Button, { size: 'sm', icon: 'refresh', onClick: function () { setQuery(''); setAbout('all'); setProject('') } }, '清除筛选')
+              ? h(Button, { size: 'sm', icon: 'refresh', onClick: function () { setQuery(''); setAbout('all'); setProject(''); setLevel('all') } }, '清除筛选')
               : h(Button, { kind: 'primary', size: 'sm', icon: 'plus', onClick: function () { setShowAdd(true) } }, '新建记忆'),
           })
         : null,
@@ -3047,6 +3446,7 @@ Object.assign(exports, {
   TranscriptView: TranscriptView, PageView: PageView, MemoryPanel: MemoryPanel,
   MemoryRow: MemoryRow, MemoryDrawer: MemoryDrawer, Button: Button, Segmented: Segmented,
   SessionsView: SessionsView, AssistView: AssistView, Modal: Modal,
+  embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse,
 })
 
 exports.apply = function apply(ctx) {

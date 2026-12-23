@@ -3,6 +3,7 @@
     python server/selftest_wiki_extras.py
 """
 
+import json
 import os
 import shutil
 import sys
@@ -13,14 +14,21 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "pylibs"))
 sys.path.insert(0, HERE)
 
-VAULT = tempfile.mkdtemp(prefix="mem0-extras-")
+TMP_ROOT = tempfile.mkdtemp(prefix="mem0-extras-")
+VAULT = os.path.join(TMP_ROOT, "vault")
 os.environ["MEM0_WIKI_DIR"] = VAULT
 os.environ["MEM0_BACKEND"] = "wiki"
+os.environ["DSH_HOME"] = os.path.join(TMP_ROOT, "dsh-home")
+os.environ["MEM0_DIR"] = os.path.join(TMP_ROOT, "mem0-home")
+os.environ["MEM0_STATE_DIR"] = os.path.join(TMP_ROOT, "state")
+os.makedirs(os.path.join(os.environ["DSH_HOME"], "sessions"), exist_ok=True)
+os.makedirs(os.environ["MEM0_STATE_DIR"], exist_ok=True)
 
 import mem0_mcp_server as srv  # noqa: E402
 import mem0_wiki as wiki  # noqa: E402
 
-srv._SETTINGS_PATH = os.path.join(VAULT, "storage.json")
+srv._SETTINGS_PATH = os.path.join(TMP_ROOT, "storage.json")
+srv.ROOT = TMP_ROOT
 srv._mark_migration({"state": "done", "migrated": 0})
 FAILURES = []
 
@@ -176,6 +184,164 @@ def main() -> int:
     check("empty page is not indexed",
           not [x for x in wiki.list_everything() if x["id"] == "handmade"])
 
+    # --- third review pass: storage, links and retrieval regressions --------
+    # Frontmatter that looks like a Windows path must round-trip byte-for-byte.
+    win_path = r"C:\new\tools"
+    round_trip = wiki.render_markdown(
+        {"id": "yamlcheck01", "scope": "project", "project": win_path,
+         "tags": [win_path, "a,b"]}, "body")
+    parsed_meta, _ = wiki.parse_markdown(round_trip)
+    check("frontmatter round-trips backslash-n paths",
+          parsed_meta.get("project") == win_path, parsed_meta.get("project"))
+    check("frontmatter round-trips comma tags",
+          parsed_meta.get("tags") == [win_path, "a,b"], parsed_meta.get("tags"))
+
+    # update_memory must reject an empty body instead of creating a zombie page.
+    keep = wiki.write_memory("不能清空的正文", "project", "demo", "", "user")
+    try:
+        wiki.update_memory(keep["id"], text="   ")
+        rejected = False
+    except ValueError:
+        rejected = True
+    check("empty update is rejected", rejected)
+    check("rejected update keeps original page",
+          wiki.read_memory(keep["id"])["body"] == "不能清空的正文")
+
+    # Promoting to global clears project metadata and per-project listing.
+    promoted = wiki.update_memory(keep["id"], patch={"scope": "global"})
+    check("promote to global clears project",
+          promoted["meta"]["scope"] == "global" and promoted["meta"]["project"] == ""
+          and "/global/" in promoted["path"].replace("\\", "/"), promoted["meta"])
+    check("promoted global memory leaves project listing",
+          not [x for x in wiki.list_everything(project="demo") if x["id"] == keep["id"]])
+    try:
+        wiki.update_memory(keep["id"], patch={"scope": "project"})
+        demoted_without_project = True
+    except ValueError:
+        demoted_without_project = False
+    check("global->project without a project is rejected", not demoted_without_project)
+    check("rejected demotion stays global",
+          wiki.read_memory(keep["id"])["meta"]["scope"] == "global")
+    demoted = wiki.update_memory(keep["id"], patch={"scope": "project", "project": "demo"})
+    check("global->project with project moves bucket",
+          demoted["meta"]["scope"] == "project" and demoted["meta"]["project"] == "demo"
+          and "/project/demo/" in demoted["path"].replace("\\", "/"), demoted["path"])
+
+    # list_bucket used to read the DB directly (stale/empty after external writes)
+    # and forgot the project predicate for session buckets.
+    raw_dir = os.path.join(wiki._root(), "project", "bucketprobe")
+    os.makedirs(raw_dir, exist_ok=True)
+    raw_path = os.path.join(raw_dir, "bucketpage01.md")
+    with open(raw_path, "w", encoding="utf-8") as fh:
+        fh.write("---\nid: bucketpage01\nproject: bucketprobe\n---\n外部写入的桶页面\n")
+    wiki._invalidate_cache()
+    listed_bucket = [x["id"] for x in wiki.list_bucket("project", "bucketprobe")]
+    check("list_bucket syncs external files", listed_bucket == ["bucketpage01"], listed_bucket)
+    sess_bucket = wiki.write_memory("会话桶内容", "session", "bucketproj", "bucket-s1", "agent")
+    sess_listed = [x["id"] for x in wiki.list_bucket("session", "bucketproj", "bucket-s1")]
+    check("session bucket filters by project and session",
+          sess_listed == [sess_bucket["id"]], sess_listed)
+    check("delete_bucket removes session memories",
+          wiki.delete_bucket("session", "bucketproj", "bucket-s1") == 1
+          and wiki.read_memory(sess_bucket["id"]) is None)
+
+    # Short CJK terms separated by punctuation must match old memories/turns.
+    old_cn = wiki.write_memory("旧项目甲项约定 乙项流程", "project", "demo", "", "user",
+                               extra={"created_at": "2020-01-01 00:00:00"})
+    old_hits = wiki.search("甲项，乙项", "auto", "demo", "s1", about="", remember=False)
+    check("short CJK terms separated by punctuation match old memories",
+          any(h["id"] == old_cn["id"] for h in old_hits), [h["id"] for h in old_hits])
+    wiki.record_turn("s-turn-cn", "demo", 1, "旧项目甲项约定 乙项流程", "好的", 1, 2, "test")
+    turn_hits = wiki.search_turns("甲项，乙项", session="s-turn-cn")
+    check("short CJK terms match transcript turns",
+          len(turn_hits) == 1 and turn_hits[0]["turn"] == 1, turn_hits)
+
+    # A hand edit that changes the id must not leave the old id behind.
+    rename = wiki.write_memory("修改 id 的页面", "project", "demo", "", "user")
+    with open(rename["path"], encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("id:"):
+            lines[i] = "id: renamed0001"
+            break
+    with open(rename["path"], "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines))
+    os.utime(rename["path"], None)
+    wiki.sync_index(force=True)
+    ids_now = {x["id"] for x in wiki.list_everything(limit=5000)}
+    check("id edit drops old ghost row",
+          rename["id"] not in ids_now and "renamed0001" in ids_now,
+          (rename["id"], "renamed0001" in ids_now))
+
+    # A page emptied on disk must turn incoming edges into dead links.
+    empty_target = wiki.write_memory("将变为空页的目标正文", "project", "demo", "", "user")
+    empty_ref = wiki.write_memory("引用 [[将变为空页的目标正文]]", "project", "demo", "", "user")
+    with open(empty_target["path"], "w", encoding="utf-8") as fh:
+        fh.write("---\nid: " + empty_target["id"] + "\n---\n  \n")
+    os.utime(empty_target["path"], None)
+    wiki._invalidate_cache()
+    check("empty edit turns incoming edge dead",
+          any(d["target"] == "将变为空页的目标正文" for d in wiki.health()["deadLinks"]),
+          wiki.health()["deadLinks"])
+
+    # force=True must re-read even when mtime was preserved by a restore tool.
+    forced = wiki.write_memory("强制重建旧正文", "project", "demo", "", "user")
+    st = os.stat(forced["path"])
+    with open(forced["path"], encoding="utf-8") as fh:
+        text_now = fh.read().replace("强制重建旧正文", "强制重建新正文")
+    with open(forced["path"], "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text_now)
+    os.utime(forced["path"], (st.st_atime, st.st_mtime))
+    wiki.sync_index(force=True)
+    forced_rows = [x["memory"] for x in wiki.list_everything(limit=5000) if x["id"] == forced["id"]]
+    check("force sync rereads same-mtime content", forced_rows == ["强制重建新正文"], forced_rows)
+
+    # A link in alpha must not resolve to an identical body in beta.
+    beta_same = wiki.write_memory("跨项目同名目标正文", "project", "beta", "", "user")
+    alpha_same = wiki.write_memory("跨项目同名目标正文", "project", "alpha", "", "user")
+    alpha_ref = wiki.write_memory("引用 [[跨项目同名目标正文]]", "project", "alpha", "", "user")
+    resolved = wiki.graph(alpha_ref["id"])["resolved"]
+    check("identical body resolves inside the source project",
+          len(resolved) == 1 and resolved[0]["id"] == alpha_same["id"]
+          and resolved[0]["metadata"]["project"] == "alpha",
+          [(x["id"], x["metadata"]["project"]) for x in resolved])
+
+    # Extra identity/tag fields must stay consistent with the chosen directory.
+    extra = wiki.write_memory("extra 身份覆盖", "project", "projA", "", "user",
+                              extra={"project": "projB", "tags": "one,two"})
+    check("extra project moves the file with metadata",
+          "/project/projB/" in extra["path"].replace("\\", "/")
+          and extra["meta"]["project"] == "projB" and extra["meta"]["tags"] == ["one", "two"],
+          (extra["path"], extra["meta"]))
+    check("extra project does not list under old project",
+          not [x for x in wiki.list_everything(project="projA") if x["id"] == extra["id"]])
+
+    # Cache hits must not multiply the recall-strength bonus again.
+    scored = wiki.write_memory("缓存增益回归专用短语", "project", "demo", "", "user")
+    wiki._SEARCH_CACHE.clear()
+    wiki.search("缓存增益回归专用短语", "auto", "demo", "s1", remember=True)
+    wiki._SEARCH_CACHE.clear()
+    s2 = wiki.search("缓存增益回归专用短语", "auto", "demo", "s1", remember=True)
+    s3 = wiki.search("缓存增益回归专用短语", "auto", "demo", "s1", remember=True)
+    v2 = next((float(i.get("score") or 0.0) for i in s2 if i.get("id") == scored["id"]), 0.0)
+    v3 = next((float(i.get("score") or 0.0) for i in s3 if i.get("id") == scored["id"]), 0.0)
+    check("cache hit does not double the strength bonus",
+          v2 > 0 and v2 < v3 <= v2 * 1.4 + 1e-6, (v2, v3))
+
+    # Deleting a page with outgoing wikilinks must clear links.src too.
+    dangler = wiki.write_memory("临删节点引用 [[不存在的死链目标]]", "project", "demo", "", "user")
+    check("dead link recorded before delete",
+          any(d["from"] == dangler["id"] for d in wiki.health()["deadLinks"]))
+    wiki.delete_memory(dangler["id"])
+    check("outgoing links removed when source memory is deleted",
+          not any(d["from"] == dangler["id"] for d in wiki.health()["deadLinks"]))
+
+    # Deduplication respects `about`: identical user vs agent notes stay distinct.
+    srv.add("同文案区分归属测试", scope="project", project="demo", session="s1", about="user")
+    agent_add = json.loads(srv.add("同文案区分归属测试", scope="project", project="demo", session="s1", about="agent"))
+    check("agent note is not deduplicated against user memory",
+          agent_add.get("ok") is True and not agent_add.get("deduplicated"), agent_add)
+
     print()
     print("failures:", len(FAILURES), FAILURES if FAILURES else "")
     return 1 if FAILURES else 0
@@ -185,4 +351,4 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     finally:
-        shutil.rmtree(VAULT, ignore_errors=True)
+        shutil.rmtree(TMP_ROOT, ignore_errors=True)

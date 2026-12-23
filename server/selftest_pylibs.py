@@ -153,6 +153,7 @@ def main() -> int:
         env["DSH_HOME"] = os.path.join(work, "home")
         env["MEM0_WIKI_DIR"] = os.path.join(work, "vault")
         env["MEM0_STATE_DIR"] = os.path.join(work, "state")
+        env["MEM0_DIR"] = os.path.join(work, "mem0-home")
         env["MEM0_BACKEND"] = "wiki"
         os.makedirs(env["DSH_HOME"], exist_ok=True)
 

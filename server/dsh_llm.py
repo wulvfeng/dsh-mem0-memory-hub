@@ -132,6 +132,10 @@ def parse_yaml_subset(text: str):
 
 def credential(name: str) -> str:
     """Read a secret from the environment, then from DSH's .credentials.yaml refs."""
+    if not name:
+        # An empty key name must never fall through to the "any indented"
+        # regex below and hand back an unrelated secret.
+        return ""
     value = os.environ.get(name)
     if value:
         return value
@@ -196,9 +200,13 @@ def read_dsh_providers():
             if not isinstance(entry, dict):
                 continue
             if entry.get("id") == "agent-default-model":
-                default_model = entry.get("config") or {}
+                value = entry.get("config") or {}
+                default_model = value if isinstance(value, dict) else {}
             elif entry.get("id") == "llm-pi-ai":
-                providers = (entry.get("config") or {}).get("providers") or {}
+                config = entry.get("config") or {}
+                providers = config.get("providers") if isinstance(config, dict) else {}
+                if not isinstance(providers, dict):
+                    providers = {}
         if not providers:
             continue
         provider_key = str(default_model.get("provider") or "")
@@ -211,6 +219,8 @@ def read_dsh_providers():
             continue
         model_id = str(default_model.get("model") or "")
         provider = providers.get(provider_key) or {}
+        if not isinstance(provider, dict):
+            continue
         models = provider.get("models") or []
         if not model_id and models and isinstance(models[0], dict):
             model_id = str(models[0].get("id") or "")

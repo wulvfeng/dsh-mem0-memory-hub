@@ -68,6 +68,7 @@ def main() -> int:
             "DSH_HOME": home,
             "MEM0_WIKI_DIR": vault,
             "MEM0_STATE_DIR": state,
+            "MEM0_DIR": os.path.join(TMP, "mem0-home"),
             "MEM0_BACKEND": "wiki",
             "PYTHONUTF8": "1",
         })

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Checks for the host plugin: route coverage and request safety.
  *
  * The plugin is a Cordis module, so it is loaded with a stub context that
@@ -7,7 +7,7 @@
  *
  *   node plugin/selftest_plugin.mjs
  */
-import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -16,6 +16,29 @@ import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
+
+// Use the interpreter this checkout actually ships. Plain `python` on Windows
+// is often the Microsoft Store alias, which exits with code 9009 ("Python was
+// not found") and made every CLI-backed check fail for the wrong reason.
+function resolveTestPython() {
+  if (process.env.MEM0_PYTHON) return process.env.MEM0_PYTHON
+  const bundled = join(ROOT, 'runtime', 'python', process.platform === 'win32' ? 'python.exe' : 'python')
+  if (existsSync(bundled)) return bundled
+  for (const name of (process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'])) {
+    try {
+      const probe = spawnSync(name, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true })
+      if (probe && probe.status === 0) return name
+    } catch (error) { void error }
+  }
+  return 'python'
+}
+const PYTHON = resolveTestPython()
+if (!process.env.MEM0_PYTHON) process.env.MEM0_PYTHON = PYTHON
+
+// Child Python processes must be able to write the throw-away vault/home. The
+// agent sandbox only grants writes inside the workspace, so keep test scratch
+// directories there (they are removed in the finally blocks).
+const TEST_TMP = process.env.MEM0_TEST_TMPDIR || ROOT
 
 const failures = []
 function check(name, cond, detail) {
@@ -194,7 +217,7 @@ check('childEnv receives the configured home', /buildChildEnv\(process\.env,\s*h
 check('a dead service clears its handle', /mem0Child = null/.test(host) && /child\.on\('exit'/.test(host))
 check('a fresh instance token is minted per spawn', /const instanceToken = randomUUID\(\)/.test(host))
 check('the token reaches Python through the environment', /MEM0_INSTANCE_TOKEN: instanceToken/.test(host))
-check('startService returns the token', /return \{ child: child, pid: child\.pid \|\| 0, token: instanceToken \}/.test(host))
+check('startService returns the token', /return \{ child: child, pid: child\.pid \|\| 0, token: instanceToken, port: 0 \}/.test(host))
 check('the token is cleared when the service dies', /serviceToken = ''/.test(host))
 check('request paths keep startService returning a token', /try \{ return startService/.test(host))
 check('restarts are backed off', /SERVICE_BACKOFF_MS/.test(host))
@@ -222,7 +245,7 @@ check('mem0 manifest lists mem0ai and qdrant',
   /mem0ai/.test(readFileSync(join(ROOT, 'requirements-mem0.txt'), 'utf8'))
   && /qdrant/.test(readFileSync(join(ROOT, 'requirements-mem0.txt'), 'utf8')))
 check('wiki manifest does not pull mem0', !/mem0ai/.test(readFileSync(join(ROOT, 'requirements-wiki.txt'), 'utf8')))
-const tmpRoot = mkdtempSync(join(tmpdir(), 'mem0-deps-'))
+const tmpRoot = mkdtempSync(join(TEST_TMP, '.selftest-deps-'))
 try {
   const plan = setupModule.planInstall({ root: tmpRoot, pylibs: join(tmpRoot, 'pylibs'), backend: 'wiki' })
   check('planInstall reports a concrete status', typeof plan.status === 'string' && Array.isArray(plan.needed), plan.status)
@@ -232,7 +255,7 @@ try {
     // checking the probe identifies an absent module on an empty target.
     const emptyPylibs = mkdtempSync(join(tmpRoot, 'empty-'))
     try {
-      const python = process.env.MEM0_PYTHON || 'python'
+      const python = PYTHON
       const probe = spawnSync(python, ['-c',
         'import sys, importlib.util; sys.path=[p for p in sys.path if "site-packages" not in p and "dist-packages" not in p]; '
         + 'sys.path.insert(0, ' + JSON.stringify(emptyPylibs) + '); '
@@ -250,7 +273,7 @@ try {
       mkdirSync(join(brokenPylibs, 'zstandard'), { recursive: true })
       writeFileSync(join(brokenPylibs, 'zstandard', '__init__.py'),
         'raise ImportError("simulated ABI mismatch")\n')
-      const python = process.env.MEM0_PYTHON || 'python'
+      const python = PYTHON
       const reported = setupModule.missingModules(python, brokenPylibs, 'requirements-wiki.txt')
       check('a module that exists but fails to import is reported missing',
         reported.includes('zstandard'), reported)
@@ -273,11 +296,55 @@ try {
   rmSync(tmpRoot, { recursive: true, force: true })
 }
 
+// --- setup probe runs like the service -----------------------------------
+// Regression: missingModules() imported mem0 without MEM0_DIR/MEM0_TELEMETRY
+// and without pylibs/win32 on sys.path. mem0's import writes
+// $MEM0_DIR/config.json, so the probe failed (or hung) while the service
+// itself imported the very same packages fine, and /storage kept answering
+// 409 "dependencies installing" for an already-installed mem0 backend.
+{
+  const probeRoot = mkdtempSync(join(TEST_TMP, '.selftest-probe-'))
+  try {
+    const fakePylibs = join(probeRoot, 'pylibs')
+    for (const name of ['mem0', 'qdrant_client', 'openai', 'zstandard']) {
+      mkdirSync(join(fakePylibs, name), { recursive: true })
+      writeFileSync(join(fakePylibs, name, '__init__.py'), 'VALUE = "ok"\n')
+    }
+    // Make the fake mem0 fail its import unless the probe mirrors the service:
+    // MEM0_DIR under <root>/data/home, MEM0_TELEMETRY=False, win32 on sys.path.
+    mkdirSync(join(probeRoot, 'data', 'home'), { recursive: true })
+    writeFileSync(join(fakePylibs, 'mem0', '__init__.py'), [
+      'import os, sys',
+      'here = os.path.dirname(os.path.abspath(__file__))',
+      'pylibs = os.path.dirname(here)',
+      'root = os.path.dirname(pylibs)',
+      'norm = lambda p: os.path.normcase(os.path.abspath(p))',
+      'if norm(os.environ.get("MEM0_DIR", "")) != norm(os.path.join(root, "data", "home")):',
+      '    raise RuntimeError("MEM0_DIR is not the service home: " + repr(os.environ.get("MEM0_DIR")))',
+      'if os.environ.get("MEM0_TELEMETRY") != "False":',
+      '    raise RuntimeError("telemetry not disabled")',
+      'if norm(os.path.join(pylibs, "win32")) not in [norm(p) for p in sys.path]:',
+      '    raise RuntimeError("win32 path missing from sys.path")',
+      'VALUE = "ok"',
+      '',
+    ].join('\n'))
+    const missing = setupModule.missingModules(PYTHON, fakePylibs, 'requirements-mem0.txt')
+    check('setup probe imports mem0 under the service environment', missing.length === 0, missing)
+    const plan = setupModule.planInstall({ root: probeRoot, pylibs: fakePylibs, backend: 'mem0', python: PYTHON })
+    check('planInstall reports an installed mem0 backend ready', plan.ok === true && plan.status === 'ready', plan.status)
+    const badPlan = setupModule.planInstall({ root: probeRoot, pylibs: fakePylibs, backend: 'mem0', python: join(probeRoot, 'no-such-python.exe') })
+    check('planInstall rejects a configured interpreter that does not exist',
+      badPlan.ok === false && badPlan.status === 'missing-python', badPlan.status)
+  } finally {
+    rmSync(probeRoot, { recursive: true, force: true })
+  }
+}
+
 // --- runCli really talks to the Python CLI ------------------------------
 // Argument order is the bug this guards: `--user` must land after the
 // subcommand or argparse rejects the value as an unknown command.
-const vault = mkdtempSync(join(tmpdir(), 'mem0-runcli-'))
-const homeDir = mkdtempSync(join(tmpdir(), 'mem0-home-'))
+const vault = mkdtempSync(join(TEST_TMP, '.selftest-runcli-'))
+const homeDir = mkdtempSync(join(TEST_TMP, '.selftest-home-'))
 try {
   const env = Object.assign({}, process.env, {
     MEM0_WIKI_DIR: vault,
@@ -286,7 +353,7 @@ try {
     PYTHONUTF8: '1',
   })
   const cliScript = join(ROOT, 'server', 'mem0_cli.py')
-  const python = process.env.MEM0_PYTHON || 'python'
+  const python = PYTHON
 
   function runCliLike(args, userId) {
     // Use the SHIPPED construction, not a copy: a duplicated copy keeps

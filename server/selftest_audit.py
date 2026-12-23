@@ -27,6 +27,7 @@ os.makedirs(os.path.join(DSH_HOME, "sessions"), exist_ok=True)
 os.environ["DSH_HOME"] = DSH_HOME
 os.environ["MEM0_WIKI_DIR"] = VAULT
 os.environ["MEM0_BACKEND"] = "wiki"
+os.environ["MEM0_DIR"] = os.path.join(TMP, "mem0-home")
 # gc's grace-period bookkeeping must not land in the real data directory.
 os.environ["MEM0_STATE_DIR"] = os.path.join(TMP, "state")
 os.makedirs(os.environ["MEM0_STATE_DIR"], exist_ok=True)
@@ -40,6 +41,10 @@ import mem0_autosave as auto  # noqa: E402
 import mem0_cli as cli  # noqa: E402
 
 srv._SETTINGS_PATH = os.path.join(VAULT, "storage.json")
+# CLI helpers (gc/import/promote) read/write panel-cache.json and titles.json
+# under mem.ROOT/data. Redirect ROOT too so they can never touch the live data.
+srv.ROOT = TMP
+os.makedirs(os.path.join(TMP, "data"), exist_ok=True)
 srv._mark_migration({"state": "done", "migrated": 0})
 
 # The distiller keeps its cursors and logs under <root>/data/autosave. Point

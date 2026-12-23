@@ -128,7 +128,22 @@ def _rows(user, project="", scope="all", about="all", contains="", limit=1000, s
             project=project,
             session=session,
         )
-        return [{**item} for item in items[:limit]]
+        # Wiki rows carry their attributes under `metadata`; flatten them the
+        # same way the mem0 branch does so panel/list consumers can rely on
+        # `session`, `project`, `scope`, `about` and `source` being present.
+        out = []
+        for item in items[:limit]:
+            md = dict(item.get("metadata") or {})
+            out.append({
+                **item,
+                "project": md.get("project"),
+                "source": md.get("source"),
+                "scope": md.get("scope") or "project",
+                "about": md.get("about") or "user",
+                "session": md.get("session_id") or md.get("session") or "",
+                "created_at": item.get("created_at"),
+            })
+        return out
     items = _fetch(user, attempts)
     hits = []
     for item in items:
@@ -281,6 +296,25 @@ def cmd_ls(args) -> int:
 
 
 def cmd_show(args) -> int:
+    if _wiki_backend():
+        wiki = mem._wiki()
+        stored = wiki.read_memory(str(args.id))
+        if stored is None:
+            print(json.dumps({"ok": False, "error": "memory not found"}, ensure_ascii=False))
+            return 1
+        item = mem._wiki_item(stored)
+        md = stored.get("meta") or {}
+        item.update({
+            "project": md.get("project"),
+            "source": md.get("source"),
+            "scope": md.get("scope") or "project",
+            "about": md.get("about") or "user",
+            "session": md.get("session") or "",
+        })
+        # The wiki keeps one file per memory and no edit history.
+        print(json.dumps({"ok": True, "memory": item, "history": None},
+                         ensure_ascii=False, indent=2, default=str))
+        return 0
     with mem.memory_session() as m:
         item = None
         for candidate in (m.get_all(filters={"user_id": args.user}, top_k=FETCH_LIMIT) or {}).get("results") or []:
@@ -314,7 +348,9 @@ def cmd_set(args) -> int:
         if not result.get("ok"):
             print(json.dumps(result, ensure_ascii=False))
             return 1
-        patch = dict(md)
+        items = (result.get("result") or {}).get("results") or [{}]
+        rmeta = items[0].get("metadata") or {}
+        patch = {k: rmeta.get(k) for k in ("scope", "project", "about", "source") if k in rmeta}
         if args.text:
             patch["memory"] = args.text
         if patch:
@@ -323,6 +359,11 @@ def cmd_set(args) -> int:
         return 0
     try:
         with mem.memory_session() as m:
+            existing = m.get(str(args.id))
+            if existing is None:
+                print(json.dumps({"ok": False, "error": "memory not found"}, ensure_ascii=False))
+                return 1
+            md = mem._resolve_scope_patch(str(args.id), md, existing.get("metadata") or {})
             res = m.update(args.id, text=args.text or None, metadata=md or None)
         patch = dict(md)
         if args.text:
@@ -1081,12 +1122,16 @@ def cmd_promote(args) -> int:
     done = 0
     patches = {}
     if _wiki_backend():
-        wiki = mem._wiki()
         for item in targets:
             try:
-                if wiki.update_memory(str(item["id"]), patch={"scope": args.to}) is not None:
+                stored = mem._wiki_patch(str(item["id"]), patch={"scope": args.to})
+                if stored is not None:
                     done += 1
-                    patches[item["id"]] = {"scope": args.to}
+                    smeta = stored.get("meta") or {}
+                    patches[str(item["id"])] = {
+                        "scope": smeta.get("scope") or args.to,
+                        "project": smeta.get("project") or "",
+                    }
             except Exception:
                 pass
         if patches:
@@ -1097,10 +1142,11 @@ def cmd_promote(args) -> int:
         for item in targets:
             md = dict(_meta(item))
             md["scope"] = args.to
+            md = mem._resolve_scope_patch(str(item["id"]), md, _meta(item))
             try:
                 m.update(item["id"], metadata=md)
                 done += 1
-                patches[item["id"]] = {"scope": args.to}
+                patches[str(item["id"])] = {k: md[k] for k in ("scope", "project") if k in md}
             except Exception:
                 pass
     if patches:
@@ -1143,6 +1189,8 @@ def cmd_expire(args) -> int:
 
 
 def cmd_dedupe(args) -> int:
+    if _wiki_backend():
+        return _wiki_dedupe(args)
     try:
         import numpy as np
         from qdrant_client import QdrantClient
@@ -1222,6 +1270,50 @@ def cmd_dedupe(args) -> int:
     print(json.dumps({"ok": True, "groups": len(dupes), "deleted": deleted}, ensure_ascii=False))
     return 0
 
+
+
+def _wiki_dedupe(args) -> int:
+    """Exact-body dedupe inside one wiki bucket (no vectors are involved)."""
+    wiki = mem._wiki()
+    rows = wiki.list_everything(limit=1000000)
+    groups = {}
+    for row in rows:
+        body = str(row.get("memory") or "").strip()
+        if not body:
+            continue
+        meta = row.get("metadata") or {}
+        key = (
+            str(meta.get("scope") or ""),
+            str(meta.get("project") or ""),
+            str(meta.get("session_id") or ""),
+            str(meta.get("about") or "user"),
+            body,
+        )
+        groups.setdefault(key, []).append(row)
+    dupes = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        members.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or "")))
+        dupes.append((members[0], [str(r["id"]) for r in members[1:]]))
+    total = sum(len(drop) for _keep, drop in dupes)
+    if not args.yes:
+        sample = [{"keep": str(keep.get("memory") or "")[:60], "drop": len(drop)}
+                  for keep, drop in dupes[:5]]
+        print(json.dumps({"ok": True, "dry_run": True, "groups": len(dupes),
+                          "duplicates": total, "backend": "wiki",
+                          "mode": "exact-body", "sample": sample}, ensure_ascii=False))
+        return 0
+    deleted_ids = []
+    for _keep, drop in dupes:
+        for mid in drop:
+            if wiki.delete_memory(mid):
+                deleted_ids.append(mid)
+    if deleted_ids:
+        _purge_panel_cache(deleted_ids)
+    print(json.dumps({"ok": True, "groups": len(dupes), "deleted": len(deleted_ids),
+                      "backend": "wiki", "mode": "exact-body"}, ensure_ascii=False))
+    return 0
 
 
 def _live_sessions() -> set:
@@ -1375,17 +1467,31 @@ def cmd_gc(args) -> int:
     promoted = 0
     if _wiki_backend():
         wiki = mem._wiki()
+        deleted_ids = []
+        promoted_patches = {}
         for sid, rows in ready.items():
             for item in rows:
                 try:
                     if policy == "promote":
-                        if wiki.update_memory(str(item["id"]), patch={"scope": "project"}) is not None:
+                        stored = mem._wiki_patch(str(item["id"]), patch={"scope": "project"})
+                        if stored is not None:
                             promoted += 1
+                            smeta = stored.get("meta") or {}
+                            promoted_patches[str(item["id"])] = {
+                                "scope": smeta.get("scope") or "project",
+                                "project": smeta.get("project") or "",
+                            }
                     elif wiki.delete_memory(str(item["id"])):
                         deleted += 1
+                        deleted_ids.append(str(item["id"]))
                 except Exception:
                     pass
-        _purge_panel_cache([str(item["id"]) for rows in ready.values() for item in rows])
+        # Only actually removed rows leave the panel cache; a promoted memory
+        # is still there (with its new scope).
+        if deleted_ids:
+            _purge_panel_cache(deleted_ids)
+        if promoted_patches:
+            _update_panel_cache(promoted_patches)
         if policy != "promote" and ready:
             # Prune transcripts for the sessions this run actually collected -
             # never for sessions still inside the grace period. Using
@@ -1407,19 +1513,30 @@ def cmd_gc(args) -> int:
                           "deleted": deleted, "promoted": promoted}, ensure_ascii=False))
         return 0
     with mem.memory_session() as m:
+        deleted_ids = []
+        promoted_patches = {}
         for sid, rows in ready.items():
             for item in rows:
                 try:
                     if policy == "promote":
                         meta = dict(_meta(item))
                         meta["scope"] = "project"
+                        meta = mem._resolve_scope_patch(str(item["id"]), meta, _meta(item))
                         m.update(item["id"], metadata=meta)
                         promoted += 1
+                        promoted_patches[str(item["id"])] = {
+                            k: meta[k] for k in ("scope", "project") if k in meta
+                        }
                     else:
                         m.delete(item["id"])
                         deleted += 1
+                        deleted_ids.append(str(item["id"]))
                 except Exception:
                     pass
+        if deleted_ids:
+            _purge_panel_cache(deleted_ids)
+        if promoted_patches:
+            _update_panel_cache(promoted_patches)
     home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
     for sid in ready:
         for folder, ext in (("persona", ".md"), ("instructions", ".md")):

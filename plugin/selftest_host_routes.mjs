@@ -1,0 +1,205 @@
+/**
+ * Host /mem0/api request-safety checks that execute the real handler.
+ *
+ * index.js is loaded with a stub Cordis context; no Python service is started
+ * (the temporary install root has no server script) and every case below is
+ * rejected or answered before any service call is needed.
+ *
+ *   node plugin/selftest_host_routes.mjs
+ */
+import { mkdtempSync, rmSync, existsSync } from 'node:fs'
+import { Readable } from 'node:stream'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { apply } from './index.js'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const ROOT = dirname(HERE)
+const failures = []
+function check(name, cond, detail) {
+  console.log((cond ? 'ok   ' : 'FAIL ') + name + (detail !== undefined ? '  ' + JSON.stringify(detail) : ''))
+  if (!cond) failures.push(name)
+}
+
+const scratch = mkdtempSync(join(ROOT, '.selftest-host-routes-'))
+const installRoot = join(scratch, 'install')
+const home = join(scratch, 'home')
+const previousSkip = process.env.MEM0_SKIP_SETUP
+process.env.MEM0_SKIP_SETUP = '1'
+
+let route = null
+const cleanups = []
+const stub = {
+  logger: { info() {}, warn() {}, debug() {} },
+  effect(fn) {
+    const dispose = fn()
+    if (typeof dispose === 'function') cleanups.push(dispose)
+  },
+  tools: { register() {} },
+  inject(deps, callback) {
+    if (!deps.includes('webServer')) return
+    callback({
+      effect(fn) {
+        const dispose = fn()
+        if (typeof dispose === 'function') cleanups.push(dispose)
+      },
+      webServer: { register(options) { route = options; return function () {} } },
+    })
+  },
+  on() {},
+  agents: { list() { return [] } },
+}
+
+// No interpreter / server in the temp root: apply() must not spawn or install.
+apply(stub, { root: installRoot, home, pythonPath: join(installRoot, 'missing-python.exe') })
+
+function makeRequest(method, path, headers, body) {
+  const req = new Readable({ read() {} })
+  req.method = method
+  req.url = '/mem0/api' + path
+  req.headers = headers || {}
+  if (body !== undefined) req.push(body)
+  req.push(null)
+  return req
+}
+
+function makeResponse() {
+  let resolveDone
+  const done = new Promise((resolve) => { resolveDone = resolve })
+  const res = {
+    status: 0,
+    body: null,
+    writeHead(status) { this.status = status },
+    end(text) { this.body = text; resolveDone(this) },
+  }
+  return { res, done }
+}
+
+async function call(method, path, options = {}) {
+  const headers = Object.assign({ host: '127.0.0.1:64355' }, options.headers || {})
+  const req = makeRequest(method, path, headers, options.body)
+  const { res, done } = makeResponse()
+  await route.handler(req, res)
+  const response = await Promise.race([done, new Promise((resolve) => setTimeout(() => resolve({ status: 0, body: null, hung: true }), 3000))])
+  let doc = null
+  try { doc = JSON.parse(response.body) } catch (error) { void error }
+  return { status: response.status, doc, hung: !!response.hung }
+}
+
+try {
+  check('route registered under /mem0/api', !!route && route.kind === 'prefix' && route.path === '/mem0/api')
+  check('auth selector admits loopback Host', route.auth({ headers: { host: '127.0.0.1:64355' } }) === 'anonymous')
+  check('auth selector refuses foreign Host', route.auth({ headers: { host: 'evil.example.com' } }) === 'deny')
+
+  // --- mutation routes refuse cross-origin and wrong content-type ---------
+  const mutationRoutes = [
+    ['POST', '/add'], ['POST', '/delete'], ['POST', '/set'], ['POST', '/batch'],
+    ['POST', '/settings'], ['POST', '/session-config'], ['POST', '/persona'],
+    ['POST', '/embed/config'], ['POST', '/storage'], ['POST', '/migrate'],
+    ['POST', '/queries'], ['POST', '/ingest'],
+  ]
+  const crossOrigin = await call('POST', '/delete', {
+    headers: { origin: 'https://evil.example.com', 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: ['x'] }),
+  })
+  check('cross-origin mutation is refused with 403', crossOrigin.status === 403, crossOrigin.status)
+
+  for (const [method, path] of mutationRoutes) {
+    const wrongType = await call(method, path, { headers: { 'content-type': 'text/plain' }, body: '{}' })
+    check('wrong content-type is refused with 415 on ' + path, wrongType.status === 415 && wrongType.doc && wrongType.doc.ok === false,
+      { status: wrongType.status, error: wrongType.doc && wrongType.doc.error })
+    const badJson = await call(method, path, { headers: { 'content-type': 'application/json' }, body: '{not json' })
+    check('malformed JSON is refused with 400 on ' + path, badJson.status === 400 && badJson.doc && badJson.doc.ok === false,
+      { status: badJson.status, error: badJson.doc && badJson.doc.error })
+    const primitive = await call(method, path, { headers: { 'content-type': 'application/json' }, body: '[]' })
+    check('non-object JSON is refused with 400 on ' + path, primitive.status === 400, primitive.status)
+  }
+
+  // --- body size cap -------------------------------------------------------
+  const huge = await call('POST', '/add', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'x'.repeat(600 * 1024) }),
+  })
+  check('oversized body is refused with 413', huge.status === 413, huge.status)
+
+  // --- route-specific input validation ------------------------------------
+  const badBatch = await call('POST', '/batch', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: ['a'], action: 'bogus' }),
+  })
+  check('unknown batch action is rejected instead of defaulting to project',
+    badBatch.status === 400 && /action/.test(String(badBatch.doc && badBatch.doc.error)), badBatch)
+
+  const badScope = await call('POST', '/set', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'abcd1234', scope: '../../evil' }),
+  })
+  check('invalid scope is rejected by /set', badScope.status === 400, badScope)
+
+  const badAbout = await call('POST', '/set', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'abcd1234', about: 'everyone' }),
+  })
+  check('invalid about is rejected by /set', badAbout.status === 400, badAbout)
+
+  const traversalSession = await call('POST', '/persona', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scope: 'session', session: '../../evil', text: 'x' }),
+  })
+  check('traversal session id is rejected by /persona', traversalSession.status === 400, traversalSession)
+
+  const traversalCwd = await call('POST', '/persona', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scope: 'project', cwd: 'C:\\Windows\\System32', text: 'x' }),
+  })
+  check('foreign workspace cwd is rejected by /persona', traversalCwd.status === 400, traversalCwd)
+
+  const traversalRead = await call('GET', '/persona?scope=session&session=..%2F..%2Fevil')
+  check('traversal session id is rejected by GET /persona', traversalRead.status === 400, traversalRead)
+
+  const badSessionConfig = await call('POST', '/session-config', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session: '../escape', persona: 'x' }),
+  })
+  check('traversal session id is rejected by /session-config', badSessionConfig.status === 400, badSessionConfig)
+
+  const badPolicy = await call('POST', '/settings', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ policy: 'drop-everything' }),
+  })
+  check('invalid delete policy is rejected by /settings', badPolicy.status === 400, badPolicy)
+
+  const badSettingSession = await call('POST', '/settings', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session: '../bad', autoCapture: false }),
+  })
+  check('invalid session id is rejected by /settings', badSettingSession.status === 400, badSettingSession)
+
+  // --- global persona writes go to the configured home --------------------
+  const savePersona = await call('POST', '/persona', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scope: 'global', kind: 'persona', text: 'test-persona' }),
+  })
+  check('global persona saves under the configured home',
+    savePersona.status === 200 && savePersona.doc && savePersona.doc.ok === true
+      && String(savePersona.doc.path).startsWith(home), savePersona)
+  check('global persona file exists in the temp home',
+    existsSync(join(home, 'mem0', 'persona.global.md')))
+
+  const unknown = await call('GET', '/does-not-exist')
+  check('unknown endpoint returns 404', unknown.status === 404, unknown.status)
+
+  const current = await call('GET', '/current')
+  check('/current answers ok', current.status === 200 && current.doc && current.doc.ok === true, current)
+} finally {
+  for (const dispose of cleanups.reverse()) {
+    try { dispose() } catch (error) { void error }
+  }
+  if (previousSkip === undefined) delete process.env.MEM0_SKIP_SETUP
+  else process.env.MEM0_SKIP_SETUP = previousSkip
+  rmSync(scratch, { recursive: true, force: true })
+}
+
+console.log('')
+console.log('failures:', failures.length, failures)
+process.exit(failures.length ? 1 : 0)

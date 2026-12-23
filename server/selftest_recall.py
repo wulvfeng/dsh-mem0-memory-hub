@@ -15,14 +15,21 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "pylibs"))
 sys.path.insert(0, HERE)
 
-VAULT = tempfile.mkdtemp(prefix="mem0-recall-")
+TMP_ROOT = tempfile.mkdtemp(prefix="mem0-recall-")
+VAULT = os.path.join(TMP_ROOT, "vault")
 os.environ["MEM0_WIKI_DIR"] = VAULT
 os.environ["MEM0_BACKEND"] = "wiki"
+os.environ["DSH_HOME"] = os.path.join(TMP_ROOT, "dsh-home")
+os.environ["MEM0_DIR"] = os.path.join(TMP_ROOT, "mem0-home")
+os.environ["MEM0_STATE_DIR"] = os.path.join(TMP_ROOT, "state")
+os.makedirs(os.path.join(os.environ["DSH_HOME"], "sessions"), exist_ok=True)
+os.makedirs(os.environ["MEM0_STATE_DIR"], exist_ok=True)
 
 import mem0_mcp_server as srv  # noqa: E402
 import mem0_wiki as wiki  # noqa: E402
 
-srv._SETTINGS_PATH = os.path.join(VAULT, "storage.json")
+srv._SETTINGS_PATH = os.path.join(TMP_ROOT, "storage.json")
+srv.ROOT = TMP_ROOT
 srv._mark_migration({"state": "done", "migrated": 0})
 FAILURES = []
 
@@ -61,7 +68,11 @@ def main() -> int:
           wiki.query_tokens("pnpm install"))
 
     # --- temporal coverage ------------------------------------------------
-    recent = wiki._temporal_hits(wiki._connect(), "包管理器", "1", [], 10)
+    temporal_conn = wiki._connect()
+    try:
+        recent = wiki._temporal_hits(temporal_conn, "包管理器", "1", [], 10)
+    finally:
+        temporal_conn.close()
     check("temporal strategy scores by coverage", isinstance(recent, list))
 
     # --- forgetting curve -------------------------------------------------
@@ -132,4 +143,4 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     finally:
-        shutil.rmtree(VAULT, ignore_errors=True)
+        shutil.rmtree(TMP_ROOT, ignore_errors=True)

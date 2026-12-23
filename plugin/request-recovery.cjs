@@ -19,6 +19,12 @@ const http = require('node:http')
 function requestOnce(options) {
   const { port, method, path, body, timeoutMs } = options
   return new Promise((resolve) => {
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8')
     const headers = {}
     if (payload) {
@@ -37,14 +43,21 @@ function requestOnce(options) {
       let raw = ''
       res.setEncoding('utf8')
       res.on('data', (chunk) => { raw += chunk })
+      // A service that dies mid-response emits 'aborted'/'error' on the
+      // IncomingMessage. Without a listener the unhandled 'error' event takes
+      // the whole host process down; resolving a diagnosable failure lets the
+      // caller recover/retry instead.
+      res.on('error', (error) => finish({ ok: false, error: 'response error: ' + String(error) }))
+      res.on('aborted', () => finish({ ok: false, error: 'response aborted' }))
       res.on('end', () => {
+        if (settled) return
         let doc = null
         try { doc = JSON.parse(raw) } catch (error) { doc = null }
-        resolve({ ok: true, status: res.statusCode, doc })
+        finish({ ok: true, status: res.statusCode, doc })
       })
     })
-    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'timeout' }) })
-    req.on('error', (error) => resolve({ ok: false, error: String(error) }))
+    req.on('timeout', () => { req.destroy(); finish({ ok: false, error: 'timeout' }) })
+    req.on('error', (error) => finish({ ok: false, error: String(error) }))
     if (payload) req.write(payload)
     req.end()
   })

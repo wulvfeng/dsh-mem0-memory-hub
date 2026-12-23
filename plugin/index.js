@@ -159,6 +159,10 @@ export function apply(ctx, config = {}) {
   let mem0Child = null
   // Identity of the instance the current child represents (see startService).
   let serviceToken = ''
+  // Last port verified for that instance. Kept so a missing/overwritten port
+  // file cannot make a still-healthy child unreachable (startService hands it
+  // back to service.ensureService, which re-verifies it by token).
+  let servicePort = 0
   let serviceBackoffAt = 0
   const SERVICE_BACKOFF_MS = 5000
 
@@ -184,7 +188,7 @@ export function apply(ctx, config = {}) {
     // A running child is reused for the token of the instance it represents, so
     // callers always receive `{ child, pid, token }` and never a bare handle.
     if (mem0Child && !force) {
-      return { child: mem0Child, pid: mem0Child.pid || 0, token: serviceToken || '' }
+      return { child: mem0Child, pid: mem0Child.pid || 0, token: serviceToken || '', port: servicePort || 0 }
     }
     if (mem0Child && force) {
       // A restart was explicitly requested (the old port was proven dead) but
@@ -195,6 +199,7 @@ export function apply(ctx, config = {}) {
       try { mem0Child.kill() } catch (error) { void error }
       mem0Child = null
       invalidatePort()
+      servicePort = 0
       serviceBackoffAt = 0
     }
     if (serviceCoolingDown()) return null
@@ -213,6 +218,7 @@ export function apply(ctx, config = {}) {
       // are.
       const instanceToken = randomUUID()
       serviceToken = instanceToken
+      servicePort = 0
       const child = spawn(pythonPath, [serverPath], {
         cwd: root,
         env: childEnv({
@@ -237,6 +243,7 @@ export function apply(ctx, config = {}) {
         // new token, and keeping this one would make the new service look like
         // the old one.
         serviceToken = ''
+        servicePort = 0
         // The advertised port is meaningless now; leaving the file behind
         // made every later request reuse a port with nothing behind it.
         invalidatePort()
@@ -255,7 +262,7 @@ export function apply(ctx, config = {}) {
       ctx.logger.info('dsh-mem0: started loopback memory service')
       // The token is what proves /health came from THIS spawn; `pid` is kept
       // for logging only and must not be used for identity.
-      return { child: child, pid: child.pid || 0, token: instanceToken }
+      return { child: child, pid: child.pid || 0, token: instanceToken, port: 0 }
     } catch (error) {
       ctx.logger.warn('dsh-mem0: mem0 service spawn failed: ' + String(error))
       return null
@@ -268,6 +275,7 @@ export function apply(ctx, config = {}) {
     depTask = setup.ensureDepsAsync({
       root,
       backend: targetBackend,
+      python: pythonPath,
       logger: ctx.logger,
       onReady: function (ok) {
         installingDeps = false
@@ -299,6 +307,10 @@ export function apply(ctx, config = {}) {
     return function () {
       try { depTask.cancel() } catch (error) { void error }
       try { if (mem0Child) mem0Child.kill() } catch (error) { void error }
+      // Do not leave a port file pointing at the child we are tearing down.
+      invalidatePort()
+      serviceToken = ''
+      servicePort = 0
       mem0Child = null
     }
   }, 'dsh-mem0: mem0 service')
@@ -312,6 +324,13 @@ export function apply(ctx, config = {}) {
       if (tries > 12) return
       httpJsonAll('/embed/status', 45000).then(function (doc) {
         if (!doc) { setTimeout(tick, 1500); return }
+        // The wiki backend never embeds anything and answers with
+        // { ok:false, skipped:true, backend:'wiki' }. That is a healthy state,
+        // not a missing-embedding failure: do not warn about it on every launch.
+        if (doc.skipped || doc.backend === 'wiki') {
+          debugLog('embed probe skipped: backend=' + String(doc.backend || 'wiki'))
+          return
+        }
         const working = (doc.candidates || []).filter(function (c) { return c.ok })
         if (doc.ok && working.length) {
           debugLog('embed ready: ' + working.map(function (c) { return c.provider + '@' + (c.dims || '?') }).join(', '))
@@ -635,7 +654,19 @@ export function apply(ctx, config = {}) {
    * it), then restarts through service.ensureService so the cooldown and probe
    * rules are the ones the test exercises.
    */
-  async function recoverService(stalePort) {
+  // Serialize service recovery. Concurrent requests that both observe a dead
+  // port used to race: each called startService(), the second force-restart
+  // killed the child the first had just spawned, and the first request timed
+  // out against a token that no longer existed.
+  let serviceGate = Promise.resolve()
+  function serializeService(task) {
+    const run = serviceGate.then(task, task)
+    serviceGate = run.then(function () {}, function () {})
+    return run
+  }
+
+  function recoverService(stalePort) {
+    return serializeService(async function () {
     if (installingDeps) return 0
     const next = await service.ensureService({
       state: portState,
@@ -658,8 +689,10 @@ export function apply(ctx, config = {}) {
     })
     cachedPort = next
     cachedPortAt = next ? Date.now() : 0
+    if (next) servicePort = next
     serviceBackoffAt = portState.coolingDown() ? Date.now() : 0
     return next
+    })
   }
 
   /**
@@ -671,7 +704,8 @@ export function apply(ctx, config = {}) {
    * the second one succeed. Here the same start+wait+health loop that recovery
    * uses is applied, so a single request can wait out a cold start.
    */
-  async function ensureReady() {
+  function ensureReady() {
+    return serializeService(async function () {
     if (installingDeps) return 0
     const port = await service.ensureService({
       state: portState,
@@ -686,7 +720,9 @@ export function apply(ctx, config = {}) {
     })
     cachedPort = port
     cachedPortAt = port ? Date.now() : 0
+    if (port) servicePort = port
     return port
+    })
   }
 
   /**
@@ -1175,9 +1211,24 @@ export function apply(ctx, config = {}) {
       })
       req.on('end', () => {
         if (failed) return
-        try { resolve(raw ? JSON.parse(raw) : {}) } catch { resolve({}) }
+        let parsed
+        try {
+          parsed = raw ? JSON.parse(raw) : {}
+        } catch {
+          resolve({ error: 'invalid JSON body', status: 400 })
+          return
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          resolve({ error: 'JSON object required', status: 400 })
+          return
+        }
+        resolve(parsed)
       })
-      req.on('error', () => { if (!failed) resolve({}) })
+      req.on('error', () => {
+        if (failed) return
+        failed = true
+        resolve({ error: 'request body read failed', status: 400 })
+      })
     })
   }
 
@@ -1502,6 +1553,7 @@ export function apply(ctx, config = {}) {
           }
           if (path === '/embed/config' && req.method === 'POST') {
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             const data = await httpJsonPostAll('/embed/config', body, 60000)
             if (data && data.ok) invalidatePanel()
             return send(res, data && data.ok ? 200 : 500, data || { ok: false, error: 'save failed' })
@@ -1517,7 +1569,11 @@ export function apply(ctx, config = {}) {
               })
             }
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             if (body.policy || body.autoAgentNote !== undefined) {
+              if (body.policy !== undefined && !['delete', 'delete-all', 'promote', 'keep'].includes(String(body.policy))) {
+                return send(res, 400, { ok: false, error: 'bad policy' })
+              }
               const settings = readSettings()
               if (body.policy) settings.onSessionDelete = body.policy
               if (body.autoAgentNote !== undefined) settings.autoAgentNote = body.autoAgentNote === true
@@ -1529,6 +1585,7 @@ export function apply(ctx, config = {}) {
               })
             }
             if (!body.session) return send(res, 400, { ok: false, error: 'session required' })
+            if (!SESSION_ID_RE.test(String(body.session))) return send(res, 400, { ok: false, error: 'bad session' })
             const all = readSessionSettings()
             all[body.session] = Object.assign({}, all[body.session] || {}, { autoCapture: body.autoCapture !== false })
             const ok = writeJson(settingsPath, all)
@@ -1537,25 +1594,30 @@ export function apply(ctx, config = {}) {
           }
           if (path === '/batch' && req.method === 'POST') {
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            if (body.action !== 'delete' && body.action !== 'global' && body.action !== 'project') {
+              return send(res, 400, { ok: false, error: 'action must be delete, global or project' })
+            }
             const ids = Array.isArray(body.ids) ? body.ids.filter(Boolean) : []
             if (!ids.length) return send(res, 400, { ok: false, error: 'ids required' })
             let data
             if (body.action === 'delete') {
-              purgeFromPanelCache(ids)
-              data = await httpJsonPost('/delete', { ids }, 15000)
-              if (!data || !data.ok) {
+              data = await httpJsonPostAll('/delete', { ids }, 15000)
+              if (!data) {
                 data = await runCli(['rm', '--id', ...ids, '--yes'])
               }
-              purgeFromPanelCache(ids)
+              if (data && data.ok) purgeFromPanelCache(ids)
             } else {
               const target = body.action === 'global' ? 'global' : 'project'
-              batchUpdateInPanelCache(ids, { scope: target })
-              data = await httpJsonPost('/batch', { ids: ids, action: target }, 15000)
-              if (!data || !data.ok) {
+              const cachePatch = target === 'global' ? { scope: target, project: '' } : { scope: target }
+              data = await httpJsonPostAll('/batch', { ids: ids, action: target }, 15000)
+              if (!data) {
                 data = await runCli(['promote', '--id', ...ids, '--to', target, '--yes'])
               }
-              batchUpdateInPanelCache(ids, { scope: target })
-              refreshPanel().catch(function () {})
+              if (data && data.ok) {
+                batchUpdateInPanelCache(ids, cachePatch)
+                refreshPanel().catch(function () {})
+              }
             }
             return send(res, (data && data.ok) ? 200 : 500, data || { ok: false })
           }
@@ -1613,6 +1675,7 @@ export function apply(ctx, config = {}) {
           }
           if (path === '/ingest' && req.method === 'POST') {
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             if (!body.session) return send(res, 400, { ok: false, error: 'session required' })
             const args = ['ingest', '--session', String(body.session), '--max-turns', String(body.maxTurns || 5)]
             const data = await runCli(args)
@@ -1620,6 +1683,7 @@ export function apply(ctx, config = {}) {
           }
           if (path === '/list') {
             const params = new URLSearchParams()
+            if (config.userId) params.set('user', config.userId)
             for (const key of ['project', 'contains', 'scope', 'about', 'session']) {
               const value = url.searchParams.get(key)
               if (value) params.set(key, value)
@@ -1655,30 +1719,40 @@ export function apply(ctx, config = {}) {
           }
           if (path === '/delete' && req.method === 'POST') {
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             const ids = Array.isArray(body.ids) ? body.ids.filter(Boolean) : []
             if (!ids.length) return send(res, 200, { ok: true, deleted: 0 })
-            // 先立即标记墓碑并清空缓存
-            purgeFromPanelCache(ids)
-            let result = await httpJsonPost('/delete', { ids }, 10000)
-            if (!result || !result.ok) {
+            let result = await httpJsonPostAll('/delete', { ids }, 10000)
+            if (!result) {
               result = await runCli(['rm', '--id', ...ids, '--yes'])
             }
-            // 确保二次 purge 与墓碑加固
-            purgeFromPanelCache(ids)
-            return send(res, (result && result.ok) ? 200 : 500, { ok: !!(result && result.ok), deleted: ids.length })
+            if (result && result.ok) {
+              purgeFromPanelCache(ids)
+              const count = typeof result.deleted === 'number' ? result.deleted : ids.length
+              return send(res, 200, { ok: true, deleted: count })
+            }
+            return send(res, 500, result || { ok: false, error: 'delete failed' })
           }
           if (path === '/set' && req.method === 'POST') {
             const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             if (!body.id) return send(res, 400, { ok: false, error: 'id required' })
+            if (body.scope !== undefined && !['session', 'project', 'global'].includes(String(body.scope))) {
+              return send(res, 400, { ok: false, error: 'bad scope' })
+            }
+            if (body.about !== undefined && !['user', 'agent'].includes(String(body.about))) {
+              return send(res, 400, { ok: false, error: 'bad about' })
+            }
             const patch = {}
             if (body.text !== undefined) patch.memory = String(body.text)
             if (body.project) patch.project = String(body.project)
-            if (body.scope) patch.scope = String(body.scope)
+            if (body.scope) {
+              patch.scope = String(body.scope)
+              if (patch.scope === 'global') patch.project = ''
+            }
             if (body.about) patch.about = String(body.about)
-            updateInPanelCache(String(body.id), patch)
-
-            let data = await httpJsonPost('/set', body, 15000)
-            if (!data || !data.ok) {
+            let data = await httpJsonPostAll('/set', body, 15000)
+            if (!data) {
               const args = ['set', String(body.id)]
               if (body.text !== undefined) args.push('--text', String(body.text))
               if (body.project) args.push('--project', String(body.project))
@@ -1686,9 +1760,14 @@ export function apply(ctx, config = {}) {
               if (body.about) args.push('--about', String(body.about))
               data = await runCli(args)
             }
-            updateInPanelCache(String(body.id), patch)
-            refreshPanel().catch(function () {})
-            return send(res, (data && data.ok) ? 200 : 500, data || { ok: false })
+            if (data && data.ok) {
+              updateInPanelCache(String(body.id), patch)
+              refreshPanel().catch(function () {})
+              return send(res, 200, data)
+            }
+            const errText = String((data && data.error) || '')
+            const status = /not found/i.test(errText) ? 404 : (data && data.error ? 400 : 500)
+            return send(res, status, data || { ok: false, error: 'update failed' })
           }
           // --- wiki backend surface used by the panel --------------------
           //
@@ -1709,7 +1788,7 @@ export function apply(ctx, config = {}) {
               // installed. Check them before flipping: a switch that reported
               // success while the store could not open would lose every write.
               if (target === 'mem0') {
-                const plan = setup.planInstall({ root, pylibs: join(root, 'pylibs'), backend: 'mem0' })
+                const plan = setup.planInstall({ root, pylibs: join(root, 'pylibs'), backend: 'mem0', python: pythonPath })
                 if (!plan.ok) {
                   if (plan.status === 'missing-python') {
                     return send(res, 409, {
@@ -1779,16 +1858,32 @@ export function apply(ctx, config = {}) {
           }
           if (path === '/transcript') {
             // The panel may only widen a transcript search to its own project.
-            let project = url.searchParams.get('project') || ''
-            if (project && !knownProjects().has(project)) project = ''
             const passthrough = new URLSearchParams()
-            for (const key of ['q', 'session', 'limit']) {
+            for (const key of ['q', 'limit']) {
               const value = url.searchParams.get(key)
               if (value) passthrough.set(key, value)
             }
+            const ownProject = currentProject()
+            const requestedProject = url.searchParams.get('project') || ''
+            const project = requestedProject && ownProject && requestedProject === ownProject ? requestedProject : ''
             if (project) passthrough.set('project', project)
-            if ((url.searchParams.get('all') || '') === '1' && currentProject()) {
-              passthrough.set('project', currentProject())
+            const includeAll = (url.searchParams.get('all') || '') === '1'
+            if (includeAll && ownProject) {
+              // Include every session of the current project, nothing else.
+              passthrough.set('project', ownProject)
+            } else if (!project) {
+              // The panel's free transcript search sends neither session nor
+              // project. Relying on the service-side live marker made it go
+              // blank whenever the marker was older than 10 minutes; the host
+              // already knows the active session.
+              const requestedSession = url.searchParams.get('session') || ''
+              let session = requestedSession || lastActiveSession || ''
+              if (session && session !== lastActiveSession) {
+                await warmDiskKnown()
+                const info = diskKnown.sessions.get(session)
+                if (!info || (ownProject && info.project && info.project !== ownProject)) session = ''
+              }
+              if (session) passthrough.set('session', session)
             }
             const data = await httpJsonAll('/transcript?' + passthrough.toString(), 30000)
             return send(res, data ? 200 : 502, data || { ok: false, error: 'transcript unavailable' })

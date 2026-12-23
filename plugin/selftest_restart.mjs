@@ -331,6 +331,51 @@ try {
     service.identityMatches({ pid: 1, token: '', legacy: true }, 'x') === false)
   check('identityMatches accepts an exact match',
     service.identityMatches({ pid: 1, token: 'x', legacy: false }, 'x') === true)
+
+  // =====================================================================
+  // 11. A healthy child whose port file was lost/overwritten is recovered
+  // =====================================================================
+  // The plugin still owns the child (so start() hands back the existing
+  // instance and its known port) while data/http-port.txt was deleted or
+  // overwritten by another instance. Without the known-port fallback the wait
+  // loop only watched the file, timed out, and every later request failed
+  // forever while the child was actually healthy.
+  const lostToken = 'tok-lost-port-file'
+  const lostSvc = await startRealService(0, lostToken, 200008)
+  live.push(lostSvc.server)
+  const lostFile = join(work, 'lost-port.txt')
+  rmSync(lostFile, { force: true })
+  const lostState = service.createPortState({ portFile: lostFile, cooldownMs: 5000 })
+  let lostStarts = 0
+  const recoveredLost = await service.ensureService({
+    state: lostState,
+    verify: { timeoutMs: 2000, expectToken: lostToken },
+    start: async () => {
+      lostStarts += 1
+      return { token: lostToken, port: lostSvc.port }
+    },
+  })
+  check('a live child is recovered after its port file is deleted',
+    recoveredLost === lostSvc.port, { wanted: lostSvc.port, got: recoveredLost })
+  check('the port file is restored for the healthy child',
+    existsSync(lostFile) && Number(readFileSync(lostFile, 'utf8').trim()) === lostSvc.port,
+    existsSync(lostFile) ? readFileSync(lostFile, 'utf8').trim() : 'missing')
+  check('the port file was not treated as a new spawn', lostStarts === 1, lostStarts)
+
+  const overwrittenBy = await startRealService(0, 'tok-overwriter', 200009)
+  live.push(overwrittenBy.server)
+  writeFileSync(lostFile, String(overwrittenBy.port))
+  const overwrittenState = service.createPortState({ portFile: lostFile, cooldownMs: 5000 })
+  const recoveredOverwritten = await service.ensureService({
+    state: overwrittenState,
+    verify: { timeoutMs: 2000, expectToken: lostToken },
+    start: async () => ({ token: lostToken, port: lostSvc.port }),
+  })
+  check('a known healthy child beats a foreign port file',
+    recoveredOverwritten === lostSvc.port, { wanted: lostSvc.port, got: recoveredOverwritten })
+  check('the port file is re-published for our own child',
+    Number(readFileSync(lostFile, 'utf8').trim()) === lostSvc.port,
+    readFileSync(lostFile, 'utf8').trim())
 } finally {
   for (const server of live) await closeServer(server)
   rmSync(work, { recursive: true, force: true })

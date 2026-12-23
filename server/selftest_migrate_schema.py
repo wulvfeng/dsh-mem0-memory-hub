@@ -25,6 +25,9 @@ VAULT = os.path.join(TMP, "vault")
 os.environ["MEM0_WIKI_DIR"] = VAULT
 os.environ["MEM0_BACKEND"] = "wiki"
 os.environ["MEM0_STATE_DIR"] = os.path.join(TMP, "state")
+os.environ["DSH_HOME"] = os.path.join(TMP, "dsh-home")
+os.environ["MEM0_DIR"] = os.path.join(TMP, "mem0-home")
+os.makedirs(os.path.join(os.environ["DSH_HOME"], "sessions"), exist_ok=True)
 os.makedirs(os.environ["MEM0_STATE_DIR"], exist_ok=True)
 
 FAILURES = []
@@ -102,6 +105,10 @@ def main() -> int:
     # Import after the vault exists so the module sees a pre-existing index.
     import mem0_wiki as wiki  # noqa: E402
     import mem0_cli as cli  # noqa: E402
+    import mem0_mcp_server as srv  # noqa: E402
+
+    srv._SETTINGS_PATH = os.path.join(TMP, "storage.json")
+    srv.ROOT = TMP
 
     # A plain (non-forced) query is what a user does first.
     rows = wiki.list_everything()

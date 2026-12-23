@@ -88,6 +88,51 @@ if (typeof build === 'function') {
   check('text is trimmed', trimmed.payload && trimmed.payload.text === '空格', trimmed.payload && trimmed.payload.text)
 }
 
+// --- API error decoding -------------------------------------------------
+const decode = exported && exported.decodeResponse
+check('decodeResponse is exported', typeof decode === 'function')
+if (typeof decode === 'function') {
+  const fake = (ok, status, body) => ({ ok, status, text: () => Promise.resolve(body) })
+  const html = await decode(fake(false, 502, '<html>bad gateway</html>'))
+  check('non-JSON error keeps HTTP status', html.ok === false && html.status === 502 && /HTTP 502/.test(html.error), html)
+  const empty = await decode(fake(true, 200, ''))
+  check('empty body is not treated as success', empty.ok === false, empty)
+  const plain = await decode(fake(false, 500, 'boom'))
+  check('plain-text error is readable', plain.ok === false && /HTTP 500/.test(plain.error) && /boom/.test(plain.error), plain)
+  const jsonErr = await decode(fake(false, 403, JSON.stringify({ ok: false, error: 'cross-origin request refused' })))
+  check('JSON error reason is preserved', jsonErr.ok === false && jsonErr.error === 'cross-origin request refused', jsonErr)
+  const good = await decode(fake(true, 200, JSON.stringify({ ok: true, results: [1] })))
+  check('normal JSON is unchanged', good.ok === true && good.results.length === 1, good)
+}
+
+// --- embedding card states ----------------------------------------------
+const info = exported && exported.embedInfo
+check('embedInfo is exported', typeof info === 'function')
+if (typeof info === 'function') {
+  const checking = info(null, false)
+  check('embedding starts as checking', checking.state === 'checking', checking)
+  const skipped = info({ ok: false, skipped: true, backend: 'wiki', needsConfig: false, model: 'bge-m3', candidates: [] }, false)
+  check('wiki skipped is not an error', skipped.state === 'skipped' && skipped.tone !== 'danger' && skipped.formVisible === false, skipped)
+  check('wiki skipped explains no embedding needed', /不需要 embedding/.test(skipped.hint) && !/Ollama/.test(skipped.hint), skipped.hint)
+  const skippedWithStorage = info({ ok: false, skipped: true, backend: 'wiki', needsConfig: false, candidates: [] }, true)
+  check('wiki backend hides the config form', skippedWithStorage.wiki === true && skippedWithStorage.formVisible === false, skippedWithStorage)
+  const wikiBeforeProbe = info(null, true)
+  check('known wiki backend needs no probe', wikiBeforeProbe.state === 'skipped' && wikiBeforeProbe.formVisible === false, wikiBeforeProbe)
+  const staleWikiOnMem0 = info({ ok: false, skipped: true, backend: 'wiki', candidates: [] }, false, true)
+  check('authoritative mem0 backend ignores a stale wiki probe', staleWikiOnMem0.wiki === false && staleWikiOnMem0.state === 'unavailable', staleWikiOnMem0)
+  const ready = info({ ok: true, model: 'bge-m3', candidates: [{ ok: true, provider: 'local', dims: 1024 }] }, false)
+  check('working mem0 probe is ready', ready.state === 'ready' && ready.tone === 'success' && ready.formVisible === false, ready)
+  const down = info({ ok: false, model: 'bge-m3', candidates: [{ ok: false, error: 'refused' }], needsConfig: true }, false)
+  check('failing mem0 probe offers config', down.state === 'unavailable' && down.formVisible === true && down.tone === 'danger', down)
+  const netErr = info({ ok: false, error: 'TypeError: Failed to fetch' }, false)
+  check('probe transport failure is reported as error', netErr.state === 'error' && /Failed to fetch/.test(netErr.hint) && netErr.formVisible === true, netErr)
+  const errText = exported.errorText
+  check('errorText falls back sensibly',
+    errText({ error: 'bad thing' }, 'fallback') === 'bad thing'
+    && errText({ status: 502 }, 'fallback') === 'HTTP 502'
+    && errText(null, 'fallback') === 'fallback', true)
+}
+
 console.log('')
 console.log('failures:', failures.length, failures)
 process.exit(failures.length ? 1 : 0)
