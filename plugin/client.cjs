@@ -1,7 +1,7 @@
 window.__ModuleLoader__.load({id:"dsh-mem0-memory-hub",factory:(require)=>{var module={exports:{}};var exports=module.exports;
 const React = require('react')
 const h = React.createElement
-const { useState, useEffect, useCallback, useMemo, useRef } = React
+const { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } = React
 
 const NS = 'mem0'
 const DICT = { zh: { panel: '记忆' }, en: { panel: 'Memory' } }
@@ -414,41 +414,62 @@ function useEscape(handler, active) {
  * DSH's practices note that a plugin replacing a modal must keep the
  * behaviour users rely on, including focus handling.
  */
-function useModalFocus(containerRef, active) {
-  useEffect(function () {
+function useModalFocus(active, node) {
+  // The element that opened this layer, recorded once on the first render.
+  // This has to happen during render, before the modal is committed: React's
+  // autoFocus on an input runs in the child's layout phase, ahead of the
+  // parent's layout effects, so an effect-based capture reads the modal's own
+  // textarea as the "previous" element (and restoring it after unmount is a
+  // no-op). Render is still synchronous with activeElement, so the trigger is
+  // read here.
+  const previousRef = useRef(null)
+  const captured = useRef(false)
+  if (!captured.current && active !== false) {
+    captured.current = true
+    try {
+      const current = document.activeElement
+      if (current && current !== document.body) previousRef.current = current
+    } catch (error) { void error }
+  }
+
+  // Focus goes back inside a layout effect's destroy, which React runs while
+  // the modal is still attached. A passive cleanup runs after removal, when
+  // the browser has already reset focus to <body>, so the restore was a no-op.
+  useLayoutEffect(function () {
     if (active === false) return undefined
-    const previous = typeof document !== 'undefined' ? document.activeElement : null
-    const node = containerRef.current
-    const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-    const focusFirst = function () {
-      if (!node) return
-      const items = node.querySelectorAll(FOCUSABLE)
-      // Prefer an explicitly autoFocus-ed control, then the first one.
-      const auto = node.querySelector('[autofocus]')
-      const target = auto || items[0]
-      if (target && typeof target.focus === 'function') target.focus()
+    return function () {
+      const previous = previousRef.current
+      if (previous && typeof previous.focus === 'function' && document.contains(previous)) previous.focus()
     }
-    focusFirst()
+  }, [active])
+
+  useEffect(function () {
+    if (active === false || !node) return undefined
+    const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    const items = function () { return Array.prototype.slice.call(node.querySelectorAll(FOCUSABLE)) }
+    // First focus: the autoFocus control if the view marked one, else the head.
+    const all = items()
+    const auto = node.querySelector('[autofocus]')
+    const first = auto || all[0]
+    if (first && typeof first.focus === 'function') first.focus()
+    // Keep Tab inside the dialog.
     const onKey = function (event) {
-      if (event.key !== 'Tab' || !node) return
-      const items = Array.prototype.slice.call(node.querySelectorAll(FOCUSABLE))
-      if (!items.length) return
-      const first = items[0]
-      const last = items[items.length - 1]
-      if (!event.shiftKey && document.activeElement === last) {
+      if (event.key !== 'Tab') return
+      const list = items()
+      if (!list.length) return
+      const head = list[0]
+      const tail = list[list.length - 1]
+      if (!event.shiftKey && document.activeElement === tail) {
         event.preventDefault()
-        first.focus()
-      } else if (event.shiftKey && document.activeElement === first) {
+        head.focus()
+      } else if (event.shiftKey && document.activeElement === head) {
         event.preventDefault()
-        last.focus()
+        tail.focus()
       }
     }
     window.addEventListener('keydown', onKey, true)
-    return function () {
-      window.removeEventListener('keydown', onKey, true)
-      if (previous && typeof previous.focus === 'function') previous.focus()
-    }
-  }, [active])
+    return function () { window.removeEventListener('keydown', onKey, true) }
+  }, [active, node])
 }
 
 /**
@@ -458,15 +479,17 @@ function useModalFocus(containerRef, active) {
  * the six overlays instead of being re-implemented (and forgotten) per view.
  */
 function Modal(props) {
-  const ref = useRef(null)
+  const [modalNode, setModalNode] = useState(null)
   useEscape(props.onClose, props.escape !== false)
-  useModalFocus(ref, true)
+  // One callback ref both places the node and hands it to the focus trap, so
+  // neither first focus nor the Tab trap can silently lose its target.
+  useModalFocus(true, modalNode)
   return h('div', {
     style: S.overlay,
     onClick: function (event) { if (event.target === event.currentTarget) props.onClose() },
   },
     h('div', {
-      ref: ref,
+      ref: setModalNode,
       role: 'dialog',
       'aria-modal': 'true',
       'aria-label': props.label || '记忆面板',
