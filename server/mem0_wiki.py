@@ -1583,6 +1583,282 @@ def graph(memory_id: str) -> dict:
     }
 
 
+def _short_label(text: str, limit: int = 26) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else (s[:limit - 1] + "…")
+
+
+def _similarity_tokens(text: str) -> set[str]:
+    """Lightweight token set for optional soft-similarity edges."""
+    low = str(text or "").lower()
+    tokens: set[str] = set()
+    for word in re.findall(r"[a-z0-9_]{2,}", low):
+        tokens.add(word)
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", low):
+        for i in range(len(run) - 1):
+            tokens.add(run[i:i + 2])
+    return tokens
+
+
+def graph_overview(
+    project: str = "",
+    scope: str = "all",
+    about: str = "all",
+    focus_id: str = "",
+    hops: int = 2,
+    limit: int = 120,
+    include_links: bool = True,
+    include_tags: bool = True,
+    include_hierarchy: bool = True,
+    include_similar: bool = False,
+    include_orphans: bool = True,
+) -> dict:
+    """Return a configurable node/edge graph over the wiki vault.
+
+    All soft associations (shared tags and content similarity) stay strictly
+    inside the same visibility bucket (same project, or global), so enabling
+    them never bridges unrelated projects unless both link explicitly or share
+    a global node.
+    """
+    sync_index()
+    limit = max(10, min(int(limit or 120), 500))
+    hops = max(1, min(int(hops or 2), 3))
+    focus_id = str(focus_id or "").strip()
+    conn = _connect()
+    try:
+        clauses: list[str] = []
+        params: list = []
+        if project:
+            clauses.append("(project = ? OR scope = 'global')")
+            params.append(project)
+        if scope in SCOPES:
+            clauses.append("scope = ?")
+            params.append(scope)
+        if about in ABOUTS:
+            clauses.append("about = ?")
+            params.append(about)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        total = conn.execute("SELECT COUNT(*) AS n FROM memories " + where, params).fetchone()["n"]
+        all_rows = conn.execute(
+            "SELECT id, scope, project, session, about, body, source, tags, strength, created_at, updated_at "
+            "FROM memories " + where + " ORDER BY strength DESC, updated_at DESC",
+            params,
+        ).fetchall()
+        link_rows = conn.execute(
+            "SELECT src, dst, target FROM links WHERE target IS NOT NULL AND target != ''"
+        ).fetchall()
+        dead_rows = conn.execute(
+            "SELECT src, COUNT(*) AS n FROM links WHERE target IS NULL OR target = '' GROUP BY src"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    dead_counts = {str(r["src"]): int(r["n"]) for r in dead_rows}
+    by_id = {str(r["id"]): r for r in all_rows}
+    if focus_id and focus_id not in by_id:
+        return {"ok": False, "error": "focus memory not found"}
+
+    if focus_id:
+        selected_ids: list[str] = [focus_id]
+        seen = {focus_id}
+        frontier = {focus_id}
+        adj: dict[str, set[str]] = {}
+        if include_links:
+            for lr in link_rows:
+                s, t = str(lr["src"]), str(lr["target"])
+                if s in by_id and t in by_id:
+                    adj.setdefault(s, set()).add(t)
+                    adj.setdefault(t, set()).add(s)
+        if include_tags:
+            tag_groups: dict[tuple[str, str], list[str]] = {}
+            for mid, row in by_id.items():
+                bkt = "" if row["scope"] == "global" else str(row["project"] or "")
+                raw_tags = str(row["tags"] or "")
+                for tag in (_parse_tag_list("[" + raw_tags + "]") if raw_tags else []):
+                    tag_groups.setdefault((bkt, tag.lower()), []).append(mid)
+            for group in tag_groups.values():
+                if len(group) < 2:
+                    continue
+                for i, mid in enumerate(group):
+                    for peer in group[i + 1:i + 4]:
+                        adj.setdefault(mid, set()).add(peer)
+                        adj.setdefault(peer, set()).add(mid)
+        for _ in range(hops):
+            nxt: set[str] = set()
+            for mid in frontier:
+                for nb in sorted(adj.get(mid, ())):
+                    if nb not in seen:
+                        seen.add(nb)
+                        selected_ids.append(nb)
+                        nxt.add(nb)
+                        if len(selected_ids) >= limit:
+                            break
+                if len(selected_ids) >= limit:
+                    break
+            frontier = nxt
+            if not frontier or len(selected_ids) >= limit:
+                break
+        if include_hierarchy and len(selected_ids) < min(limit, 24):
+            frow = by_id[focus_id]
+            for mid, row in by_id.items():
+                if mid in seen:
+                    continue
+                same_sess = bool(frow["session"]) and row["session"] == frow["session"] and row["project"] == frow["project"]
+                same_proj = bool(frow["project"]) and row["project"] == frow["project"]
+                if same_sess or (row["scope"] == "global") or same_proj:
+                    seen.add(mid)
+                    selected_ids.append(mid)
+                    if len(selected_ids) >= min(limit, 36):
+                        break
+        selected_rows = [by_id[mid] for mid in selected_ids]
+        truncated = len(all_rows) > len(selected_rows)
+    else:
+        selected_rows = list(all_rows[:limit])
+        truncated = len(all_rows) > len(selected_rows)
+
+    selected_set = {str(r["id"]) for r in selected_rows}
+    edges: list[dict] = []
+    seen_edges: set[tuple[str, str, str]] = set()
+
+    def _add_edge(src: str, dst: str, kind: str, label: str = "") -> None:
+        if not src or not dst or src == dst:
+            return
+        if kind in ("tag", "similar") and src > dst:
+            src, dst = dst, src
+        key = (src, dst, kind)
+        if key in seen_edges:
+            return
+        seen_edges.add(key)
+        edges.append({"source": src, "target": dst, "kind": kind, "label": label})
+
+    if include_links:
+        for lr in link_rows:
+            s, t = str(lr["src"]), str(lr["target"])
+            if s in selected_set and t in selected_set:
+                _add_edge(s, t, "link", str(lr["dst"] or ""))
+
+    if include_tags:
+        tag_buckets: dict[tuple[str, str], list[str]] = {}
+        for row in selected_rows:
+            mid = str(row["id"])
+            raw_tags = str(row["tags"] or "").strip()
+            if not raw_tags:
+                continue
+            tags = _parse_tag_list("[" + raw_tags + "]")
+            bkt = "" if row["scope"] == "global" else str(row["project"] or "")
+            for tag in tags:
+                tag_buckets.setdefault((bkt, tag), []).append(mid)
+        for (_bkt, tag), mids in tag_buckets.items():
+            if len(mids) < 2:
+                continue
+            for i, mid in enumerate(mids):
+                for peer in mids[i + 1:i + 3]:
+                    _add_edge(mid, peer, "tag", tag)
+
+    if include_similar and len(selected_rows) >= 2:
+        by_bucket: dict[str, list[tuple[str, set[str]]]] = {}
+        for row in selected_rows:
+            bkt = "" if row["scope"] == "global" else str(row["project"] or "")
+            toks = _similarity_tokens(str(row["body"] or ""))
+            if len(toks) >= 2:
+                by_bucket.setdefault(bkt, []).append((str(row["id"]), toks))
+        for items in by_bucket.values():
+            for i, (id_a, tok_a) in enumerate(items):
+                scored: list[tuple[float, str]] = []
+                for j in range(i + 1, len(items)):
+                    id_b, tok_b = items[j]
+                    inter = len(tok_a & tok_b)
+                    if inter < 2:
+                        continue
+                    union = len(tok_a | tok_b)
+                    score = inter / union if union else 0.0
+                    if score >= 0.22:
+                        scored.append((score, id_b))
+                scored.sort(reverse=True)
+                for _score, id_b in scored[:2]:
+                    _add_edge(id_a, id_b, "similar", "相似")
+
+    group_nodes: dict[str, dict] = {}
+    if include_hierarchy:
+        for row in selected_rows:
+            mid = str(row["id"])
+            sc = str(row["scope"] or "project")
+            pr = str(row["project"] or "")
+            ss = str(row["session"] or "")
+            if sc == "global":
+                gid = "grp:global"
+                group_nodes.setdefault(gid, {
+                    "id": gid, "kind": "group", "scope": "global",
+                    "project": "", "session": "", "label": "全局",
+                })
+                _add_edge(gid, mid, "hierarchy", "")
+                continue
+            p_label = pr or "未命名项目"
+            pgid = "grp:proj:" + p_label
+            group_nodes.setdefault(pgid, {
+                "id": pgid, "kind": "group", "scope": "project",
+                "project": pr, "session": "", "label": p_label,
+            })
+            if sc == "session" and ss:
+                sgid = "grp:sess:" + p_label + ":" + ss
+                short_s = ss.replace("session-", "")[:8]
+                group_nodes.setdefault(sgid, {
+                    "id": sgid, "kind": "group", "scope": "session",
+                    "project": pr, "session": ss, "label": "会话 " + short_s,
+                })
+                _add_edge(pgid, sgid, "hierarchy", "")
+                _add_edge(sgid, mid, "hierarchy", "")
+            else:
+                _add_edge(pgid, mid, "hierarchy", "")
+
+    degree: dict[str, int] = {}
+    for e in edges:
+        degree[e["source"]] = degree.get(e["source"], 0) + 1
+        degree[e["target"]] = degree.get(e["target"], 0) + 1
+    if not include_orphans:
+        keep = {mid for mid in selected_set if degree.get(mid, 0) > 0}
+        if focus_id:
+            keep.add(focus_id)
+        selected_rows = [r for r in selected_rows if str(r["id"]) in keep]
+        selected_set = {str(r["id"]) for r in selected_rows}
+        valid_nodes = selected_set | set(group_nodes.keys())
+        edges = [e for e in edges if e["source"] in valid_nodes and e["target"] in valid_nodes]
+        if group_nodes:
+            linked_groups = {e["source"] for e in edges} | {e["target"] for e in edges}
+            group_nodes = {k: v for k, v in group_nodes.items() if k in linked_groups}
+
+    nodes: list[dict] = list(group_nodes.values())
+    for row in selected_rows:
+        mid = str(row["id"])
+        raw_tags = str(row["tags"] or "").strip()
+        tags = _parse_tag_list("[" + raw_tags + "]") if raw_tags else []
+        body = str(row["body"] or "")
+        nodes.append({
+            "id": mid,
+            "kind": "memory",
+            "label": _short_label(body),
+            "memory": body,
+            "scope": str(row["scope"] or "project"),
+            "project": str(row["project"] or ""),
+            "session": str(row["session"] or ""),
+            "about": str(row["about"] or "user"),
+            "tags": tags,
+            "strength": round(float(row["strength"] or 1.0), 3),
+            "created_at": str(row["created_at"] or ""),
+            "deadLinks": dead_counts.get(mid, 0),
+            "degree": degree.get(mid, 0),
+        })
+    return {
+        "ok": True,
+        "total": int(total),
+        "shown": len(selected_rows),
+        "truncated": truncated,
+        "focus": focus_id,
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
 def health() -> dict:
     """Dead wikilinks and orphan pages, from the pre-resolved edge table."""
     sync_index()

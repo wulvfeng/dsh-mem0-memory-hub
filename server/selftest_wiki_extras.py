@@ -342,6 +342,25 @@ def main() -> int:
     check("agent note is not deduplicated against user memory",
           agent_add.get("ok") is True and not agent_add.get("deduplicated"), agent_add)
 
+    # Configurable graph overview + persistent defaults
+    g_a = wiki.write_memory("图谱节点甲讨论向量检索调优", "project", "gprojA", "", "user", extra={"tags": ["search", "perf"]})
+    g_b = wiki.write_memory("图谱节点乙参考 [[图谱节点甲讨论向量检索调优]]", "project", "gprojA", "", "user", extra={"tags": ["search"]})
+    g_other = wiki.write_memory("跨项目同标签不应串联", "project", "gprojB", "", "user", extra={"tags": ["search"]})
+    ov = wiki.graph_overview(include_links=True, include_tags=True, include_hierarchy=True, include_similar=False)
+    edge_kinds = {e["kind"] for e in ov["edges"]}
+    check("graph_overview emits link, tag and hierarchy edges",
+          ov.get("ok") is True and {"link", "tag", "hierarchy"} <= edge_kinds, edge_kinds)
+    cross_tag = [e for e in ov["edges"] if e["kind"] == "tag" and g_other["id"] in (e["source"], e["target"]) and (g_a["id"] in (e["source"], e["target"]) or g_b["id"] in (e["source"], e["target"]))]
+    check("graph_overview tag edges never bridge distinct projects", not cross_tag, cross_tag)
+    ego = wiki.graph_overview(focus_id=g_b["id"], hops=1, include_links=True, include_tags=False, include_hierarchy=False)
+    ego_ids = {n["id"] for n in ego["nodes"]}
+    check("focus ego graph reaches linked neighbor", g_a["id"] in ego_ids and g_b["id"] in ego_ids and g_other["id"] not in ego_ids, ego_ids)
+    saved_cfg = srv.save_graph_config({"layout": "cluster", "limit": 240, "showOrphans": False, "edges": {"links": True, "tags": False, "hierarchy": True, "similar": True}})
+    check("graph config persists normalized defaults",
+          saved_cfg.get("ok") is True and srv.graph_config()["layout"] == "cluster"
+          and srv.graph_config()["limit"] == 240 and srv.graph_config()["edges"]["similar"] is True
+          and srv.graph_config()["showOrphans"] is False, saved_cfg)
+
     print()
     print("failures:", len(FAILURES), FAILURES if FAILURES else "")
     return 1 if FAILURES else 0

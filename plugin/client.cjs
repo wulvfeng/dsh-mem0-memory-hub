@@ -273,6 +273,7 @@ const ICONS = {
   pin: ['M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11z', 'M12 12a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z'],
   close: ['M6 6l12 12', 'M18 6L6 18'],
   server: ['M4 5h16v6H4z', 'M4 13h16v6H4z', 'M7.5 8h.01', 'M7.5 16h.01'],
+  graph: ['M6 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z', 'M18 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z', 'M12 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z', 'M8.2 6.6l7.6-1.2', 'M7.4 7.6l3.4 9', 'M16.6 7.6l-3.4 9'],
 }
 
 function Icon(props) {
@@ -795,6 +796,36 @@ function embedInfo(embed, wikiActive, backendKnown) {
   return {
     wiki: false, state: 'unavailable', label: '不可用', tone: 'danger', formVisible: true,
     hint: '当前对话网关不提供 /v1/embeddings。可指向一个支持它的地址，例如本地 Ollama：http://127.0.0.1:11434/v1，模型 bge-m3；维度必须与记忆库一致。',
+  }
+}
+
+const DEFAULT_GRAPH_CONFIG = {
+  layout: 'force',
+  limit: 120,
+  hops: 2,
+  showOrphans: true,
+  edges: { links: true, tags: true, hierarchy: true, similar: false },
+}
+
+function normalizeGraphConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const e = src.edges && typeof src.edges === 'object' ? src.edges : {}
+  const layout = src.layout === 'cluster' ? 'cluster' : 'force'
+  const limitRaw = Number(src.limit)
+  const limit = Number.isFinite(limitRaw) ? Math.max(20, Math.min(500, Math.round(limitRaw))) : DEFAULT_GRAPH_CONFIG.limit
+  const hopsRaw = Number(src.hops)
+  const hops = Number.isFinite(hopsRaw) ? Math.max(1, Math.min(3, Math.round(hopsRaw))) : DEFAULT_GRAPH_CONFIG.hops
+  return {
+    layout: layout,
+    limit: limit,
+    hops: hops,
+    showOrphans: src.showOrphans === undefined ? DEFAULT_GRAPH_CONFIG.showOrphans : Boolean(src.showOrphans),
+    edges: {
+      links: e.links === undefined ? DEFAULT_GRAPH_CONFIG.edges.links : Boolean(e.links),
+      tags: e.tags === undefined ? DEFAULT_GRAPH_CONFIG.edges.tags : Boolean(e.tags),
+      hierarchy: e.hierarchy === undefined ? DEFAULT_GRAPH_CONFIG.edges.hierarchy : Boolean(e.hierarchy),
+      similar: e.similar === undefined ? DEFAULT_GRAPH_CONFIG.edges.similar : Boolean(e.similar),
+    },
   }
 }
 
@@ -1623,6 +1654,8 @@ function Settings(props) {
   const [configSession, setConfigSession] = useState('')
   const [adding, setAdding] = useState('')
   const [switching, setSwitching] = useState(false)
+  const [graphCfg, setGraphCfg] = useState(function () { return normalizeGraphConfig(DEFAULT_GRAPH_CONFIG) })
+  const [graphCfgMsg, setGraphCfgMsg] = useState('')
   const deletedMemories = useRef(new Set())
   // Request generations: only the newest response may update the form. Without
   // these, switching sessions quickly let a slow response for the previous
@@ -2614,6 +2647,571 @@ function PageView(props) {
               }))
           : null)
 }
+function initialGraphPositions(nodes, width, height, spread) {
+  const pos = {}
+  const list = Array.isArray(nodes) ? nodes : []
+  if (!list.length) return pos
+  const cx = width / 2
+  const cy = height / 2
+  const k = typeof spread === 'number' ? spread : 1
+  const projects = []
+  const projSet = new Set()
+  for (const n of list) {
+    const p = n.scope === 'global' ? '__global__' : (n.project || '未命名项目')
+    if (!projSet.has(p)) { projSet.add(p); projects.push(p) }
+  }
+  const projIndex = {}
+  projects.forEach(function (p, i) { projIndex[p] = i })
+  const ringR = Math.min(width, height) * 0.30 * k
+  const projTotal = Math.max(1, projects.filter(function (p) { return p !== '__global__' }).length)
+  const groupAnchor = {}
+  let nonGlobalIdx = 0
+  for (const p of projects) {
+    if (p === '__global__') { groupAnchor[p] = { x: cx, y: cy }; continue }
+    const ang = (nonGlobalIdx / projTotal) * Math.PI * 2 - Math.PI / 2
+    groupAnchor[p] = { x: cx + Math.cos(ang) * ringR, y: cy + Math.sin(ang) * ringR }
+    nonGlobalIdx += 1
+  }
+  const bucketCounts = {}
+  for (let i = 0; i < list.length; i++) {
+    const n = list[i]
+    const p = n.scope === 'global' ? '__global__' : (n.project || '未命名项目')
+    const base = groupAnchor[p] || { x: cx, y: cy }
+    const idx = bucketCounts[p] || 0
+    bucketCounts[p] = idx + 1
+    if (n.kind === 'group' && n.scope !== 'session') {
+      pos[n.id] = { x: base.x, y: base.y }
+    } else {
+      const subR = (n.kind === 'group' ? 46 : (26 + Math.min(130, Math.sqrt(idx + 1) * 20))) * k
+      const ang = idx * 2.39996323 + (projIndex[p] || 0) * 0.6
+      pos[n.id] = { x: base.x + Math.cos(ang) * subR, y: base.y + Math.sin(ang) * subR }
+    }
+  }
+  return pos
+}
+
+function stepForceGraph(list, edgeList, pos, vel, alpha, width, height, pinnedId) {
+  const cx = width / 2
+  const cy = height / 2
+  const repulseK = list.length > 200 ? 1150 : 1800
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i]
+    const pa = pos[a.id]
+    if (!pa) continue
+    for (let j = i + 1; j < list.length; j++) {
+      const b = list[j]
+      const pb = pos[b.id]
+      if (!pb) continue
+      let dx = pa.x - pb.x
+      let dy = pa.y - pb.y
+      let d2 = dx * dx + dy * dy
+      if (d2 < 1) { dx = (i % 2 ? 1 : -1) * 1.5; dy = (j % 2 ? -1 : 1) * 1.5; d2 = 4.5 }
+      if (d2 > 38000) continue
+      const dist = Math.sqrt(d2)
+      const f = (repulseK / d2) * alpha
+      const fx = (dx / dist) * f
+      const fy = (dy / dist) * f
+      vel[a.id].vx += fx; vel[a.id].vy += fy
+      vel[b.id].vx -= fx; vel[b.id].vy -= fy
+    }
+  }
+  for (const e of edgeList) {
+    const pa = pos[e.source]
+    const pb = pos[e.target]
+    if (!pa || !pb) continue
+    const dx = pb.x - pa.x
+    const dy = pb.y - pa.y
+    const dist = Math.sqrt(dx * dx + dy * dy) || 1
+    const targetLen = e.kind === 'hierarchy' ? 56 : (e.kind === 'link' ? 84 : 98)
+    const strength = e.kind === 'link' ? 0.085 : (e.kind === 'hierarchy' ? 0.055 : 0.038)
+    const pull = (dist - targetLen) * strength * alpha
+    const fx = (dx / dist) * pull
+    const fy = (dy / dist) * pull
+    vel[e.source].vx += fx; vel[e.source].vy += fy
+    vel[e.target].vx -= fx; vel[e.target].vy -= fy
+  }
+  for (const n of list) {
+    const p = pos[n.id]
+    const v = vel[n.id]
+    if (!p || !v) continue
+    if (pinnedId && n.id === pinnedId) { v.vx = 0; v.vy = 0; continue }
+    v.vx = (v.vx + (cx - p.x) * 0.012 * alpha) * 0.74
+    v.vy = (v.vy + (cy - p.y) * 0.012 * alpha) * 0.74
+    p.x = Math.max(36, Math.min(width - 36, p.x + Math.max(-18, Math.min(18, v.vx))))
+    p.y = Math.max(36, Math.min(height - 36, p.y + Math.max(-18, Math.min(18, v.vy))))
+  }
+}
+
+function zoomAroundPoint(view, sx, sy, factor) {
+  const prev = view || { x: 0, y: 0, zoom: 1 }
+  const nextZoom = Math.max(0.35, Math.min(3.5, Number((prev.zoom * factor).toFixed(3))))
+  const gx = (sx - prev.x) / prev.zoom
+  const gy = (sy - prev.y) / prev.zoom
+  return { x: sx - gx * nextZoom, y: sy - gy * nextZoom, zoom: nextZoom }
+}
+
+function layoutGraph(nodes, edges, layoutMode, width, height) {
+  const list = Array.isArray(nodes) ? nodes : []
+  const pos = initialGraphPositions(list, width, height, 1)
+  if (layoutMode === 'cluster' || list.length <= 1) return pos
+  const edgeList = Array.isArray(edges) ? edges : []
+  const vel = {}
+  for (const n of list) vel[n.id] = { vx: 0, vy: 0 }
+  const iters = list.length > 220 ? 55 : 95
+  for (let step = 0; step < iters; step++) {
+    stepForceGraph(list, edgeList, pos, vel, 1 - step / (iters + 10), width, height, '')
+  }
+  return pos
+}
+
+function GraphView(props) {
+  const [config, setConfig] = useState(function () { return normalizeGraphConfig(DEFAULT_GRAPH_CONFIG) })
+  const [project, setProject] = useState(props.initialProject || '')
+  const [scopeFilter, setScopeFilter] = useState('all')
+  const [focusId, setFocusId] = useState(props.initialFocusId || '')
+  const [showConfig, setShowConfig] = useState(false)
+  const [graph, setGraph] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [saveMsg, setSaveMsg] = useState('')
+  const [selectedId, setSelectedId] = useState(props.initialFocusId || '')
+  const [hoverId, setHoverId] = useState('')
+  const [positions, setPositions] = useState({})
+  const [view, setView] = useState({ x: 0, y: 0, zoom: 1 })
+  const seqRef = useRef(0)
+  const configSyncedRef = useRef(false)
+  const dragRef = useRef(null)
+  const svgRef = useRef(null)
+  const canvasRef = useRef(null)
+  const simRef = useRef({ pos: {}, vel: {}, alpha: 0, raf: 0, layout: 'force' })
+  const viewRef = useRef(view)
+  viewRef.current = view
+
+  useEscape(props.onClose)
+
+  const fetchGraph = useCallback(function (cfg, proj, sc, foc) {
+    const seq = ++seqRef.current
+    setLoading(true)
+    setError('')
+    const qs = new URLSearchParams()
+    if (proj) qs.set('project', proj)
+    if (sc && sc !== 'all') qs.set('scope', sc)
+    if (foc) qs.set('focus', foc)
+    qs.set('hops', String(cfg.hops))
+    qs.set('limit', String(cfg.limit))
+    qs.set('links', cfg.edges.links ? '1' : '0')
+    qs.set('tags', cfg.edges.tags ? '1' : '0')
+    qs.set('hierarchy', cfg.edges.hierarchy ? '1' : '0')
+    qs.set('similar', cfg.edges.similar ? '1' : '0')
+    qs.set('orphans', cfg.showOrphans ? '1' : '0')
+    get('/wiki/graph/all?' + qs.toString()).then(function (res) {
+      if (seq !== seqRef.current) return
+      setLoading(false)
+      if (!res || !res.ok) { setError('加载图谱失败：' + errorText(res, '请稍后重试')); return }
+      setGraph(res)
+    })
+  }, [])
+
+  useEffect(function () {
+    get('/wiki/graph/config').then(function (res) {
+      const next = res && res.ok && res.config ? normalizeGraphConfig(res.config) : normalizeGraphConfig(DEFAULT_GRAPH_CONFIG)
+      configSyncedRef.current = true
+      setConfig(next)
+      fetchGraph(next, props.initialProject || '', 'all', props.initialFocusId || '')
+    })
+  }, [fetchGraph, props.initialProject, props.initialFocusId])
+
+  useEffect(function () {
+    if (!configSyncedRef.current) return
+    fetchGraph(config, project, scopeFilter, focusId)
+  }, [config, project, scopeFilter, focusId, fetchGraph])
+
+  const W = 920
+  const H = 560
+
+  const clientToSvg = function (svg, clientX, clientY) {
+    if (!svg) return { x: W / 2, y: H / 2 }
+    if (typeof svg.createSVGPoint === 'function' && typeof svg.getScreenCTM === 'function') {
+      const ctm = svg.getScreenCTM()
+      if (ctm && typeof ctm.inverse === 'function') {
+        const pt = svg.createSVGPoint()
+        pt.x = clientX
+        pt.y = clientY
+        const m = pt.matrixTransform(ctm.inverse())
+        if (Number.isFinite(m.x) && Number.isFinite(m.y)) return { x: m.x, y: m.y }
+      }
+    }
+    const rect = svg.getBoundingClientRect()
+    return {
+      x: ((clientX - rect.left) / Math.max(1, rect.width)) * W,
+      y: ((clientY - rect.top) / Math.max(1, rect.height)) * H,
+    }
+  }
+
+  const startAnimation = useCallback(function (nodeList, edgeList, layoutMode, reseed) {
+    const sim = simRef.current
+    if (sim.raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(sim.raf)
+    const list = Array.isArray(nodeList) ? nodeList : []
+    const eList = Array.isArray(edgeList) ? edgeList : []
+    const targetCluster = initialGraphPositions(list, W, H, 1)
+    const seeded = initialGraphPositions(list, W, H, reseed ? 0.55 : 1)
+    const nextPos = {}
+    const nextVel = {}
+    for (const n of list) {
+      const prevP = !reseed && sim.pos[n.id]
+      nextPos[n.id] = prevP ? { x: prevP.x, y: prevP.y } : (seeded[n.id] || { x: W / 2, y: H / 2 })
+      nextVel[n.id] = { vx: 0, vy: 0 }
+    }
+    sim.pos = nextPos
+    sim.vel = nextVel
+    sim.alpha = 1.0
+    sim.layout = layoutMode
+    setPositions(Object.assign({}, nextPos))
+    if (!list.length || typeof requestAnimationFrame !== 'function') return
+
+    const tick = function () {
+      const draggingNode = dragRef.current && dragRef.current.type === 'node' ? dragRef.current.id : ''
+      if (sim.layout === 'cluster') {
+        let moved = 0
+        for (const n of list) {
+          if (n.id === draggingNode) continue
+          const p = sim.pos[n.id]
+          const t = targetCluster[n.id]
+          if (!p || !t) continue
+          const dx = t.x - p.x
+          const dy = t.y - p.y
+          p.x += dx * 0.18
+          p.y += dy * 0.18
+          moved += Math.abs(dx) + Math.abs(dy)
+        }
+        setPositions(Object.assign({}, sim.pos))
+        if (moved > 0.8 || draggingNode) sim.raf = requestAnimationFrame(tick)
+        else sim.raf = 0
+        return
+      }
+      stepForceGraph(list, eList, sim.pos, sim.vel, sim.alpha, W, H, draggingNode)
+      sim.alpha = draggingNode ? Math.max(sim.alpha * 0.985, 0.28) : sim.alpha * 0.97
+      setPositions(Object.assign({}, sim.pos))
+      if (sim.alpha > 0.012 || draggingNode) sim.raf = requestAnimationFrame(tick)
+      else sim.raf = 0
+    }
+    sim.raf = requestAnimationFrame(tick)
+  }, [])
+
+  const reheat = useCallback(function (minAlpha) {
+    const sim = simRef.current
+    const list = (graph && graph.nodes) || []
+    const eList = (graph && graph.edges) || []
+    if (!list.length || typeof requestAnimationFrame !== 'function') return
+    sim.alpha = Math.max(sim.alpha || 0, minAlpha || 0.35)
+    if (sim.raf) return
+    const tick = function () {
+      const draggingNode = dragRef.current && dragRef.current.type === 'node' ? dragRef.current.id : ''
+      if (sim.layout === 'cluster') { sim.raf = 0; return }
+      stepForceGraph(list, eList, sim.pos, sim.vel, sim.alpha, W, H, draggingNode)
+      sim.alpha = draggingNode ? Math.max(sim.alpha * 0.985, 0.28) : sim.alpha * 0.965
+      setPositions(Object.assign({}, sim.pos))
+      if (sim.alpha > 0.012 || draggingNode) sim.raf = requestAnimationFrame(tick)
+      else sim.raf = 0
+    }
+    sim.raf = requestAnimationFrame(tick)
+  }, [graph])
+
+  useEffect(function () {
+    if (!graph) return undefined
+    startAnimation(graph.nodes || [], graph.edges || [], config.layout, true)
+    return function () {
+      if (simRef.current.raf && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(simRef.current.raf)
+        simRef.current.raf = 0
+      }
+    }
+  }, [graph, config.layout, startAnimation])
+
+  useEffect(function () {
+    const box = canvasRef.current
+    if (!box || typeof box.addEventListener !== 'function') return undefined
+    const onWheel = function (e) {
+      const svg = svgRef.current
+      if (!svg) return
+      e.preventDefault()
+      const s = clientToSvg(svg, e.clientX, e.clientY)
+      const factor = e.deltaY < 0 ? 1.14 : 0.88
+      setView(function (prev) { return zoomAroundPoint(prev, s.x, s.y, factor) })
+    }
+    box.addEventListener('wheel', onWheel, { passive: false })
+    return function () { box.removeEventListener('wheel', onWheel) }
+  }, [])
+
+  const nodeMap = useMemo(function () {
+    const m = {}
+    for (const n of ((graph && graph.nodes) || [])) m[n.id] = n
+    return m
+  }, [graph])
+
+  const activeId = hoverId || selectedId
+  const neighborSet = useMemo(function () {
+    const s = new Set()
+    if (!activeId) return s
+    s.add(activeId)
+    for (const e of ((graph && graph.edges) || [])) {
+      if (e.source === activeId) s.add(e.target)
+      else if (e.target === activeId) s.add(e.source)
+    }
+    return s
+  }, [activeId, graph])
+
+  const toggleEdge = function (key) {
+    setSaveMsg('')
+    setConfig(function (prev) {
+      return normalizeGraphConfig(Object.assign({}, prev, { edges: Object.assign({}, prev.edges, { [key]: !prev.edges[key] }) }))
+    })
+  }
+
+  const saveDefaults = function () {
+    setSaveMsg('保存中…')
+    post('/wiki/graph/config', { config: config }).then(function (res) {
+      if (res && res.ok) setSaveMsg('已设为默认配置')
+      else setSaveMsg('保存失败：' + errorText(res, '请稍后重试'))
+    })
+  }
+
+  const resetDefaults = function () {
+    setSaveMsg('')
+    setConfig(normalizeGraphConfig(DEFAULT_GRAPH_CONFIG))
+  }
+
+  const toGraphCoords = function (clientX, clientY) {
+    const svg = svgRef.current
+    if (!svg) return { x: W / 2, y: H / 2 }
+    const cur = viewRef.current
+    const s = clientToSvg(svg, clientX, clientY)
+    return { x: (s.x - cur.x) / cur.zoom, y: (s.y - cur.y) / cur.zoom }
+  }
+
+  const onMouseMove = function (e) {
+    const d = dragRef.current
+    if (!d) return
+    if (d.type === 'pan') {
+      const svg = svgRef.current
+      const p0 = clientToSvg(svg, d.startX, d.startY)
+      const p1 = clientToSvg(svg, e.clientX, e.clientY)
+      setView(function (prev) { return { x: d.origX + (p1.x - p0.x), y: d.origY + (p1.y - p0.y), zoom: prev.zoom } })
+    } else if (d.type === 'node') {
+      const pt = toGraphCoords(e.clientX, e.clientY)
+      const nx = pt.x - d.offsetX
+      const ny = pt.y - d.offsetY
+      simRef.current.pos[d.id] = { x: nx, y: ny }
+      if (simRef.current.vel[d.id]) { simRef.current.vel[d.id].vx = 0; simRef.current.vel[d.id].vy = 0 }
+      setPositions(Object.assign({}, simRef.current.pos))
+      reheat(0.32)
+    }
+  }
+
+  const stopDrag = function () {
+    const wasNode = dragRef.current && dragRef.current.type === 'node'
+    dragRef.current = null
+    if (wasNode) reheat(0.22)
+  }
+  const selectedNode = selectedId ? nodeMap[selectedId] : null
+  const nodes = (graph && graph.nodes) || []
+  const edges = (graph && graph.edges) || []
+
+  const nodeColor = function (n) {
+    if (n.scope === 'global') return T.accent
+    if (n.scope === 'project') return T.success
+    return T.warn
+  }
+
+  const edgeStyle = function (e) {
+    if (e.kind === 'link') return { stroke: T.accent, width: 1.8, dash: null, op: 0.9, marker: 'url(#mem0-arrow)' }
+    if (e.kind === 'tag') return { stroke: T.success, width: 1.25, dash: '5 3', op: 0.65, marker: null }
+    if (e.kind === 'similar') return { stroke: T.warn, width: 1.2, dash: '2 3', op: 0.6, marker: null }
+    return { stroke: T.borderStrong, width: 1, dash: null, op: 0.55, marker: null }
+  }
+
+  return h(Modal, {
+    title: '知识图谱', icon: 'graph', label: '知识图谱',
+    style: { width: 'min(1080px, 96vw)', height: 'min(720px, 92vh)' },
+    onClose: props.onClose,
+    headExtra: graph
+      ? h(Chip, { tone: 'neutral' }, '显示 ' + (graph.shown || 0) + ' / ' + (graph.total || 0) + ' 条记忆 · ' + edges.length + ' 条连线')
+      : null,
+  },
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', flex: 1, minHeight: 0, padding: '10px 14px 14px' } },
+      h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+        focusId
+          ? h(Button, { size: 'xs', kind: 'primary', icon: 'x', onClick: function () { setFocusId('') } }, '退出局部中心图')
+          : h(Chip, { tone: 'accent' }, '全局总图'),
+        h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) } },
+          h('option', { value: '' }, '全部项目'),
+          (props.projects || []).map(function (p) { return h('option', { key: p, value: p }, p) })),
+        h('select', { style: S.select, value: scopeFilter, onChange: function (e) { setScopeFilter(e.target.value) } },
+          h('option', { value: 'all' }, '全部层级'),
+          h('option', { value: 'global' }, '全局'),
+          h('option', { value: 'project' }, '项目级'),
+          h('option', { value: 'session' }, '会话级')),
+        h('span', { style: S.spacer }),
+        h(Button, { size: 'xs', icon: 'sliders', kind: showConfig ? 'primary' : 'ghost', onClick: function () { setShowConfig(!showConfig) } }, '图谱配置'),
+        h(Button, { size: 'xs', kind: 'ghost', onClick: function () { setView({ x: 0, y: 0, zoom: 1 }); if (graph) startAnimation(graph.nodes || [], graph.edges || [], config.layout, true) } }, '重置视图'),
+        h(Button, { size: 'xs', kind: 'ghost', icon: 'refresh', disabled: loading, onClick: function () { fetchGraph(config, project, scopeFilter, focusId) } }, '刷新')),
+      showConfig
+        ? h('div', { style: { padding: '9px 11px', borderRadius: '10px', border: '1px solid ' + T.border, background: T.sunken, display: 'flex', flexDirection: 'column', gap: '8px' } },
+            h('div', { style: { display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' } },
+              h('span', { style: { fontSize: '11.5px', fontWeight: 600, color: T.textSoft } }, '连线类型：'),
+              [
+                { key: 'links', label: '[[双链]]（默认开）' },
+                { key: 'tags', label: '共享标签（默认开）' },
+                { key: 'hierarchy', label: '归属骨架（默认开）' },
+                { key: 'similar', label: '内容相似（默认关）' },
+              ].map(function (item) {
+                return h('label', { key: item.key, style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', cursor: 'pointer' } },
+                  h('input', { type: 'checkbox', checked: Boolean(config.edges[item.key]), onChange: function () { toggleEdge(item.key) } }),
+                  item.label)
+              })),
+            h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
+              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px' } },
+                '布局',
+                h('select', {
+                  style: Object.assign({}, S.select, { height: '26px' }), value: config.layout,
+                  onChange: function (e) { setSaveMsg(''); setConfig(function (p) { return normalizeGraphConfig(Object.assign({}, p, { layout: e.target.value })) }) },
+                }, h('option', { value: 'force' }, '力导向（默认）'), h('option', { value: 'cluster' }, '分层聚类'))),
+              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px' } },
+                '节点上限',
+                h('select', {
+                  style: Object.assign({}, S.select, { height: '26px' }), value: String(config.limit),
+                  onChange: function (e) { setSaveMsg(''); setConfig(function (p) { return normalizeGraphConfig(Object.assign({}, p, { limit: Number(e.target.value) })) }) },
+                }, [60, 120, 240, 400].map(function (n) { return h('option', { key: n, value: String(n) }, n === 120 ? '120（默认）' : String(n)) }))),
+              focusId
+                ? h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px' } },
+                    '跳数',
+                    h('select', {
+                      style: Object.assign({}, S.select, { height: '26px' }), value: String(config.hops),
+                      onChange: function (e) { setSaveMsg(''); setConfig(function (p) { return normalizeGraphConfig(Object.assign({}, p, { hops: Number(e.target.value) })) }) },
+                    }, [1, 2, 3].map(function (n) { return h('option', { key: n, value: String(n) }, n + ' 跳') })))
+                : null,
+              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', cursor: 'pointer' } },
+                h('input', {
+                  type: 'checkbox', checked: Boolean(config.showOrphans),
+                  onChange: function (e) { setSaveMsg(''); setConfig(function (p) { return normalizeGraphConfig(Object.assign({}, p, { showOrphans: e.target.checked })) }) },
+                }), '显示孤立节点'),
+              h('span', { style: S.spacer }),
+              saveMsg ? h('span', { style: S.hint }, saveMsg) : null,
+              h(Button, { size: 'xs', kind: 'ghost', onClick: resetDefaults }, '恢复默认'),
+              h(Button, { size: 'xs', kind: 'primary', icon: 'check', onClick: saveDefaults }, '设为默认')))
+        : null,
+      error ? h(ErrorBox, null, error) : null,
+      h('div', { style: { display: 'flex', gap: '10px', flex: 1, minHeight: 0 } },
+        h('div', { ref: canvasRef, style: { flex: 1, minWidth: 0, position: 'relative', borderRadius: '11px', border: '1px solid ' + T.border, background: T.sunken, overflow: 'hidden' } },
+          loading && !nodes.length ? h('div', { style: S.empty }, '图谱计算中…') : null,
+          !loading && !nodes.length
+            ? h(EmptyState, { icon: 'graph', title: '当前条件下没有可展示的节点', hint: '尝试切回「全部项目」或勾选「归属骨架 / 显示孤立节点」。' })
+            : h('svg', {
+                ref: svgRef, viewBox: '0 0 ' + W + ' ' + H,
+                style: { width: '100%', height: '100%', display: 'block', cursor: 'grab', userSelect: 'none' },
+                onMouseDown: function (e) {
+                  if (e.target && e.target.getAttribute && e.target.getAttribute('data-node')) return
+                  dragRef.current = { type: 'pan', startX: e.clientX, startY: e.clientY, origX: view.x, origY: view.y }
+                },
+                onMouseMove: onMouseMove, onMouseUp: stopDrag, onMouseLeave: stopDrag,
+              },
+                h('defs', null,
+                  h('marker', { id: 'mem0-arrow', viewBox: '0 0 10 10', refX: 16, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' },
+                    h('path', { d: 'M 0 1.5 L 9 5 L 0 8.5 z', fill: T.accent }))),
+                h('g', { transform: 'translate(' + view.x + ',' + view.y + ') scale(' + view.zoom + ')' },
+                  edges.map(function (e, i) {
+                    const a = positions[e.source]
+                    const b = positions[e.target]
+                    if (!a || !b) return null
+                    const st = edgeStyle(e)
+                    const dim = activeId && e.source !== activeId && e.target !== activeId
+                    return h('line', {
+                      key: i, x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+                      stroke: st.stroke, strokeWidth: st.width,
+                      strokeDasharray: st.dash || undefined,
+                      markerEnd: st.marker || undefined,
+                      opacity: dim ? 0.12 : st.op,
+                    })
+                  }),
+                  nodes.map(function (n) {
+                    const p = positions[n.id]
+                    if (!p) return null
+                    const isGroup = n.kind === 'group'
+                    const isSel = selectedId === n.id
+                    const isHot = !activeId || neighborSet.has(n.id)
+                    const col = nodeColor(n)
+                    const r = isGroup ? (n.scope === 'session' ? 9 : 13) : (n.id === focusId ? 9.5 : Math.min(9, 5.2 + (n.degree || 0) * 0.45))
+                    const showLabel = isGroup || isSel || hoverId === n.id || nodes.length <= 45 || n.id === focusId
+                    return h('g', {
+                      key: n.id, transform: 'translate(' + p.x + ',' + p.y + ')',
+                      style: { cursor: 'pointer', opacity: isHot ? 1 : 0.2 },
+                      onMouseEnter: function () { setHoverId(n.id) },
+                      onMouseLeave: function () { setHoverId('') },
+                      onMouseDown: function (ev) {
+                        ev.stopPropagation()
+                        const pt = toGraphCoords(ev.clientX, ev.clientY)
+                        dragRef.current = { type: 'node', id: n.id, offsetX: pt.x - p.x, offsetY: pt.y - p.y }
+                        setSelectedId(n.id)
+                        reheat(0.18)
+                      },
+                    },
+                      h('circle', {
+                        'data-node': n.id, r: r + (isSel ? 2.5 : 0),
+                        fill: isGroup ? T.surface : col,
+                        stroke: isSel ? T.text : col,
+                        strokeWidth: isGroup ? 2 : (isSel ? 2.2 : 1.2),
+                        strokeDasharray: isGroup ? '3 2' : undefined,
+                      }),
+                      showLabel
+                        ? h('text', {
+                            y: r + 11, textAnchor: 'middle', fontSize: isGroup ? 10.5 : 9.8,
+                            fontWeight: isGroup || isSel ? 650 : 450, fill: T.textSoft, pointerEvents: 'none',
+                          }, n.label)
+                        : null)
+                  }))),
+          h('div', {
+            style: {
+              position: 'absolute', left: '10px', bottom: '10px', padding: '5px 9px', borderRadius: '8px',
+              background: T.surface, border: '1px solid ' + T.border, fontSize: '10.5px', color: T.dim,
+              display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap',
+            },
+          },
+            h('span', null, '● 蓝=全局 · 绿=项目 · 橙=会话 · 虚圈=分组'),
+            h('span', null, '— 双链 · - - 标签 · ··· 相似'),
+            graph && graph.truncated ? h('span', { style: { color: T.warn } }, '已截断前 ' + graph.shown + ' 条（可调大上限）') : null),
+          h('div', { style: { position: 'absolute', right: '10px', bottom: '10px', display: 'flex', gap: '4px' } },
+            h(Button, { size: 'xs', onClick: function () { setView(function (prev) { return zoomAroundPoint(prev, W / 2, H / 2, 1.22) }) } }, '+'),
+            h(Button, { size: 'xs', onClick: function () { setView(function (prev) { return zoomAroundPoint(prev, W / 2, H / 2, 0.82) }) } }, '−'))),
+        h('div', {
+          className: 'mem0-scroll',
+          style: { width: '256px', flex: 'none', borderRadius: '11px', border: '1px solid ' + T.border, background: T.surface, padding: '11px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px' },
+        },
+          selectedNode
+            ? (selectedNode.kind === 'group'
+                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                    h(Chip, { tone: 'neutral' }, selectedNode.scope === 'global' ? '全局分组' : (selectedNode.scope === 'session' ? '会话分组' : '项目分组')),
+                    h('div', { style: { fontSize: '13.5px', fontWeight: 650 } }, selectedNode.label),
+                    h('div', { style: S.hint }, '结构骨架节点：用于把同一项目/会话下的记忆聚在一起。'),
+                    selectedNode.project
+                      ? h(Button, { size: 'sm', icon: 'folder', onClick: function () { setProject(selectedNode.project); setFocusId('') } }, '只看此项目')
+                      : null)
+                : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                    h('div', { style: S.meta },
+                      h(ScopeChip, { scope: selectedNode.scope }),
+                      selectedNode.project ? h(Chip, { tone: 'neutral', icon: 'folder' }, selectedNode.project) : null,
+                      h(Chip, { tone: selectedNode.about === 'agent' ? 'neutral' : 'accent' }, selectedNode.about === 'agent' ? '助手笔记' : '关于我')),
+                    h('div', { style: Object.assign({}, S.text, { fontSize: '12.5px', whiteSpace: 'pre-wrap' }) }, selectedNode.memory),
+                    selectedNode.tags && selectedNode.tags.length
+                      ? h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
+                          selectedNode.tags.map(function (t) { return h(Chip, { key: t, tone: 'neutral' }, '#' + t) }))
+                      : null,
+                    h('div', { style: S.hint }, '连线度 ' + (selectedNode.degree || 0) + ' · 强度 ' + (selectedNode.strength || 1) + (selectedNode.deadLinks ? ' · 断链 ' + selectedNode.deadLinks : '')),
+                    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } },
+                      h(Button, { size: 'sm', kind: 'primary', icon: 'graph', onClick: function () { setFocusId(selectedNode.id) } }, '以它为中心看局部图'),
+                      props.onOpenPage ? h(Button, { size: 'sm', icon: 'file', onClick: function () { props.onOpenPage(selectedNode.id) } }, '查看 Markdown 页面') : null,
+                      props.onOpenDrawer ? h(Button, { size: 'sm', icon: 'edit', onClick: function () { props.onOpenDrawer(selectedNode) } }, '编辑详情') : null)))
+            : h('div', { style: S.empty }, '点击任意节点查看详情；拖拽节点可带动邻居弹性响应，滚轮以鼠标为中心缩放，拖空白处平移。')))))
+}
 
 function MemoryPanel() {
   const [rows, setRows] = useState([])
@@ -2642,6 +3240,7 @@ function MemoryPanel() {
   const [pageFor, setPageFor] = useState('')
   const [transcriptFor, setTranscriptFor] = useState(null)
   const [drawerRow, setDrawerRow] = useState(null)
+  const [graphFor, setGraphFor] = useState(null)
   const initialized = useRef(false)
   const deletedSet = useRef(new Set())
   const pendingPatches = useRef(new Map())
@@ -3307,6 +3906,7 @@ function MemoryPanel() {
             }, h(Icon, { name: wikiActive ? 'file' : 'database', size: 9 }), wikiActive ? 'Markdown' : 'mem0')
           : null,
         h('span', { style: S.spacer }),
+        wikiActive ? h(Button, { kind: 'ghost', size: 'sm', icon: 'graph', title: '知识图谱（可配置）', onClick: function () { setGraphFor('') } }, '图谱') : null,
         h(Button, { kind: 'ghost', size: 'sm', icon: 'refresh', title: '刷新', disabled: loading, onClick: function () { setActionError(''); loadStorage(); load() } }),
         h(Button, {
           kind: 'ghost', size: 'sm', icon: 'gear', title: '设置',
@@ -3423,7 +4023,15 @@ function MemoryPanel() {
       onStart: startBackfill, onStop: stopBackfill, onSaved: load,
       onClose: function () { setShowSettings(false) },
     }) : null,
-    pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') } }) : null,
+    pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') }, onOpenGraph: function (id) { setPageFor(''); setGraphFor(id) } }) : null,
+    graphFor !== null
+      ? h(GraphView, {
+          projects: projectNames, initialProject: project, initialFocusId: graphFor || '',
+          onClose: function () { setGraphFor(null) },
+          onOpenPage: function (id) { setGraphFor(null); setPageFor(id) },
+          onOpenDrawer: function (node) { setGraphFor(null); setDrawerRow(node) },
+        })
+      : null,
     transcriptFor !== null
       ? h(TranscriptView, { memoryId: transcriptFor || '', onClose: function () { setTranscriptFor(null) } })
       : null,
@@ -3446,7 +4054,7 @@ Object.assign(exports, {
   TranscriptView: TranscriptView, PageView: PageView, MemoryPanel: MemoryPanel,
   MemoryRow: MemoryRow, MemoryDrawer: MemoryDrawer, Button: Button, Segmented: Segmented,
   SessionsView: SessionsView, AssistView: AssistView, Modal: Modal,
-  embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse,
+  embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse, GraphView: GraphView, DEFAULT_GRAPH_CONFIG: DEFAULT_GRAPH_CONFIG, normalizeGraphConfig: normalizeGraphConfig, layoutGraph: layoutGraph, zoomAroundPoint: zoomAroundPoint,
 })
 
 exports.apply = function apply(ctx) {

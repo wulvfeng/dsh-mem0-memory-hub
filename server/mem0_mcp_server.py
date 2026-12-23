@@ -1410,6 +1410,97 @@ def wiki_graph(memory_id: str) -> dict:
     return _wiki().graph(str(memory_id))
 
 
+DEFAULT_GRAPH_CONFIG = {
+    "layout": "force",
+    "limit": 120,
+    "hops": 2,
+    "showOrphans": True,
+    "edges": {
+        "links": True,
+        "tags": True,
+        "hierarchy": True,
+        "similar": False,
+    },
+}
+
+
+def _normalize_graph_config(raw: dict | None) -> dict:
+    src = raw if isinstance(raw, dict) else {}
+    edges_src = src.get("edges") if isinstance(src.get("edges"), dict) else {}
+    layout = str(src.get("layout") or DEFAULT_GRAPH_CONFIG["layout"]).strip()
+    if layout not in ("force", "cluster"):
+        layout = DEFAULT_GRAPH_CONFIG["layout"]
+    try:
+        limit = max(20, min(int(src.get("limit") or DEFAULT_GRAPH_CONFIG["limit"]), 500))
+    except (TypeError, ValueError):
+        limit = DEFAULT_GRAPH_CONFIG["limit"]
+    try:
+        hops = max(1, min(int(src.get("hops") or DEFAULT_GRAPH_CONFIG["hops"]), 3))
+    except (TypeError, ValueError):
+        hops = DEFAULT_GRAPH_CONFIG["hops"]
+    return {
+        "layout": layout,
+        "limit": limit,
+        "hops": hops,
+        "showOrphans": bool(src.get("showOrphans", DEFAULT_GRAPH_CONFIG["showOrphans"])),
+        "edges": {
+            "links": bool(edges_src.get("links", DEFAULT_GRAPH_CONFIG["edges"]["links"])),
+            "tags": bool(edges_src.get("tags", DEFAULT_GRAPH_CONFIG["edges"]["tags"])),
+            "hierarchy": bool(edges_src.get("hierarchy", DEFAULT_GRAPH_CONFIG["edges"]["hierarchy"])),
+            "similar": bool(edges_src.get("similar", DEFAULT_GRAPH_CONFIG["edges"]["similar"])),
+        },
+    }
+
+
+def graph_config() -> dict:
+    """Persisted default configuration for the wiki graph view."""
+    return _normalize_graph_config(_storage_settings().get("graph"))
+
+
+def save_graph_config(patch: dict | None) -> dict:
+    if patch is not None and not isinstance(patch, dict):
+        return {"ok": False, "error": "config object required"}
+    cfg = _normalize_graph_config(patch)
+    try:
+        with _SETTINGS_LOCK:
+            os.makedirs(os.path.dirname(_SETTINGS_PATH), exist_ok=True)
+            current = _storage_settings()
+            current["graph"] = cfg
+            tmp = f"{_SETTINGS_PATH}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(current, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, _SETTINGS_PATH)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "config": cfg}
+
+
+def wiki_graph_all(project: str = "", scope: str = "all", about: str = "all",
+                   focus_id: str = "", hops: int | None = None, limit: int | None = None,
+                   links: bool | None = None, tags: bool | None = None,
+                   hierarchy: bool | None = None, similar: bool | None = None,
+                   orphans: bool | None = None) -> dict:
+    if storage_backend() != "wiki":
+        return {"ok": False, "error": "仅 Markdown wiki 后端支持知识图谱", "config": graph_config()}
+    cfg = graph_config()
+    edges_cfg = cfg["edges"]
+    out = _wiki().graph_overview(
+        project=project,
+        scope=scope or "all",
+        about=about or "all",
+        focus_id=focus_id,
+        hops=cfg["hops"] if hops is None else hops,
+        limit=cfg["limit"] if limit is None else limit,
+        include_links=edges_cfg["links"] if links is None else links,
+        include_tags=edges_cfg["tags"] if tags is None else tags,
+        include_hierarchy=edges_cfg["hierarchy"] if hierarchy is None else hierarchy,
+        include_similar=edges_cfg["similar"] if similar is None else similar,
+        include_orphans=cfg["showOrphans"] if orphans is None else orphans,
+    )
+    out["config"] = cfg
+    return out
+
+
 def wiki_health() -> dict:
     return _wiki().health()
 
@@ -1736,6 +1827,26 @@ def _start_http_api() -> int:
                     return self._send(200, wiki_page((params.get("id") or [""])[0]))
                 if parsed.path == "/wiki/graph":
                     return self._send(200, wiki_graph((params.get("id") or [""])[0]))
+                if parsed.path == "/wiki/graph/config":
+                    return self._send(200, {"ok": True, "config": graph_config()})
+                if parsed.path == "/wiki/graph/all":
+                    def _opt_bool(name: str):
+                        if name not in params:
+                            return None
+                        return (params[name][0] or "").lower() in ("1", "true", "yes")
+                    return self._send(200, wiki_graph_all(
+                        project=(params.get("project") or [""])[0],
+                        scope=(params.get("scope") or ["all"])[0],
+                        about=(params.get("about") or ["all"])[0],
+                        focus_id=(params.get("focus") or [""])[0],
+                        hops=_int_param(params, "hops", 0) or None,
+                        limit=_int_param(params, "limit", 0) or None,
+                        links=_opt_bool("links"),
+                        tags=_opt_bool("tags"),
+                        hierarchy=_opt_bool("hierarchy"),
+                        similar=_opt_bool("similar"),
+                        orphans=_opt_bool("orphans"),
+                    ))
                 if parsed.path == "/transcript":
                     return self._send(200, search_transcript(
                         (params.get("q") or [""])[0],
@@ -1796,6 +1907,9 @@ def _start_http_api() -> int:
                     synced = _wiki().sync_index(force=True)
                     cli._invalidate_panel_cache()
                     return self._send(200, synced)
+                if parsed.path == "/wiki/graph/config":
+                    cfg_patch = payload.get("config") if "config" in payload else payload
+                    return self._send(200, save_graph_config(cfg_patch))
                 if parsed.path == "/queries":
                     return self._send(200, save_query_page(
                         str(payload.get("question") or ""),

@@ -1848,6 +1848,27 @@ export function apply(ctx, config = {}) {
             const data = await httpJsonAll('/wiki/graph?id=' + encodeURIComponent(id), 15000)
             return send(res, data ? 200 : 502, data || { ok: false, error: 'graph unavailable' })
           }
+          if (path === '/wiki/graph/all') {
+            const focus = url.searchParams.get('focus') || ''
+            if (focus && !/^[A-Za-z0-9_-]{4,64}$/.test(focus)) return send(res, 400, { ok: false, error: 'bad focus id' })
+            const qs = new URLSearchParams()
+            for (const key of ['project', 'scope', 'about', 'focus', 'hops', 'limit', 'links', 'tags', 'hierarchy', 'similar', 'orphans']) {
+              const v = url.searchParams.get(key)
+              if (v !== null && v !== '') qs.set(key, v)
+            }
+            const data = await httpJsonAll('/wiki/graph/all' + (qs.toString() ? '?' + qs.toString() : ''), 30000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'graph unavailable' })
+          }
+          if (path === '/wiki/graph/config') {
+            if (req.method === 'POST') {
+              const body = await readBody(req)
+              if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+              const data = await httpJsonPostAll('/wiki/graph/config', body, 15000)
+              return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'save failed' })
+            }
+            const data = await httpJsonAll('/wiki/graph/config', 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'graph config unavailable' })
+          }
           if (path === '/wiki/health') {
             const data = await httpJsonAll('/wiki/health', 30000)
             return send(res, data ? 200 : 502, data || { ok: false, error: 'health unavailable' })

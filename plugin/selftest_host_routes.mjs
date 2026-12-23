@@ -96,7 +96,7 @@ try {
     ['POST', '/add'], ['POST', '/delete'], ['POST', '/set'], ['POST', '/batch'],
     ['POST', '/settings'], ['POST', '/session-config'], ['POST', '/persona'],
     ['POST', '/embed/config'], ['POST', '/storage'], ['POST', '/migrate'],
-    ['POST', '/queries'], ['POST', '/ingest'],
+    ['POST', '/queries'], ['POST', '/ingest'], ['POST', '/wiki/graph/config'],
   ]
   const crossOrigin = await call('POST', '/delete', {
     headers: { origin: 'https://evil.example.com', 'content-type': 'application/json' },

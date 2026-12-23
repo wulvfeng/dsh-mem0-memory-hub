@@ -133,6 +133,40 @@ if (typeof info === 'function') {
     && errText(null, 'fallback') === 'fallback', true)
 }
 
+// --- configurable graph helpers -----------------------------------------
+const normGraph = exported && exported.normalizeGraphConfig
+const defGraph = exported && exported.DEFAULT_GRAPH_CONFIG
+const layGraph = exported && exported.layoutGraph
+check('graph helpers are exported', typeof normGraph === 'function' && Boolean(defGraph) && typeof layGraph === 'function')
+if (typeof normGraph === 'function' && typeof layGraph === 'function') {
+  check('default graph config enables links, tags and hierarchy',
+    defGraph.layout === 'force' && defGraph.limit === 120 && defGraph.edges.links && defGraph.edges.tags && defGraph.edges.hierarchy && !defGraph.edges.similar, defGraph)
+  const custom = normGraph({ layout: 'cluster', limit: 9999, hops: 0, showOrphans: false, edges: { similar: true, tags: false } })
+  check('normalizeGraphConfig clamps bounds and merges defaults',
+    custom.layout === 'cluster' && custom.limit === 500 && custom.hops === 1 && custom.showOrphans === false && custom.edges.links === true && custom.edges.tags === false && custom.edges.similar === true, custom)
+  const pos = layGraph([
+    { id: 'grp:global', kind: 'group', scope: 'global', project: '' },
+    { id: 'm1', kind: 'memory', scope: 'global', project: '' },
+    { id: 'm2', kind: 'memory', scope: 'project', project: 'alpha' },
+  ], [{ source: 'grp:global', target: 'm1', kind: 'hierarchy' }], 'force', 920, 560)
+  check('layoutGraph computes finite coordinates for every node',
+    Number.isFinite(pos.m1.x) && Number.isFinite(pos.m1.y) && Number.isFinite(pos.m2.x), pos)
+  const zoomAt = exported && exported.zoomAroundPoint
+  check('zoomAroundPoint is exported', typeof zoomAt === 'function')
+  if (typeof zoomAt === 'function') {
+    const before = { x: 40, y: -20, zoom: 1.5 }
+    const sx = 320, sy = 210
+    const gxBefore = (sx - before.x) / before.zoom
+    const gyBefore = (sy - before.y) / before.zoom
+    const after = zoomAt(before, sx, sy, 1.2)
+    const gxAfter = (sx - after.x) / after.zoom
+    const gyAfter = (sy - after.y) / after.zoom
+    check('zoomAroundPoint keeps the pointer world coordinate fixed',
+      Math.abs(gxBefore - gxAfter) < 1e-3 && Math.abs(gyBefore - gyAfter) < 1e-3 && after.zoom > before.zoom,
+      { gxBefore, gxAfter, gyBefore, gyAfter, after })
+  }
+}
+
 console.log('')
 console.log('failures:', failures.length, failures)
 process.exit(failures.length ? 1 : 0)
