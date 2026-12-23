@@ -1,191 +1,690 @@
 window.__ModuleLoader__.load({id:"dsh-mem0-memory-hub",factory:(require)=>{var module={exports:{}};var exports=module.exports;
 const React = require('react')
 const h = React.createElement
-const { useState, useEffect, useCallback, useMemo, useRef } = React
+const { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } = React
 
 const NS = 'mem0'
 const DICT = { zh: { panel: '记忆' }, en: { panel: 'Memory' } }
 const STORE_KEY = 'dsh-mem0:open'
 const CACHE_KEY = 'dsh-mem0:cache'
 
-const C = {
-  blue: '#4f80ff',
-  blueLight: 'rgba(79, 128, 255, 0.12)',
-  blueBorder: 'rgba(79, 128, 255, 0.32)',
-  green: '#10b981',
-  greenLight: 'rgba(16, 185, 129, 0.12)',
-  amber: '#f59e0b',
-  amberLight: 'rgba(245, 158, 11, 0.12)',
-  red: '#ef4444',
-  redLight: 'rgba(239, 68, 68, 0.12)',
-  border: 'rgba(128, 128, 128, 0.14)',
-  borderStrong: 'rgba(128, 128, 128, 0.24)',
-  bgCard: 'rgba(128, 128, 128, 0.035)',
-  shadowSm: '0 1px 3px rgba(0, 0, 0, 0.05)',
-  shadowMd: '0 4px 12px rgba(0, 0, 0, 0.07)',
+/**
+ * Visual language
+ * ===============
+ *
+ * Every colour is a CSS custom property declared in <StyleSheet>, so the panel
+ * follows the host theme: DSH defines --dsw-* variables, and each token below
+ * layers a dark- and a light-theme fallback under it. Hard-coded hex values in
+ * component code were why the old panel looked wrong in one of the two themes
+ * and could not be tuned in one place.
+ *
+ * Layering, from the most to the least structural:
+ *   tokens   var(--mem0-*)  colour, spacing, radius, shadow
+ *   atoms    Icon / Button / Chip / Badge / Field / Toggle / Segmented / Switch row
+ *   surface  card, list row, empty state, grouping header
+ */
+const T = {
+  bg: 'var(--mem0-bg)',
+  surface: 'var(--mem0-surface)',
+  raised: 'var(--mem0-raised)',
+  surfaceHover: 'var(--mem0-surface-hover)',
+  surfaceActive: 'var(--mem0-surface-active)',
+  sunken: 'var(--mem0-sunken)',
+  border: 'var(--mem0-border)',
+  borderStrong: 'var(--mem0-border-strong)',
+  text: 'var(--mem0-text)',
+  textSoft: 'var(--mem0-text-soft)',
+  dim: 'var(--mem0-dim)',
+  faint: 'var(--mem0-faint)',
+  accent: 'var(--mem0-accent)',
+  accentSoft: 'var(--mem0-accent-soft)',
+  accentLine: 'var(--mem0-accent-line)',
+  success: 'var(--mem0-success)',
+  successSoft: 'var(--mem0-success-soft)',
+  warn: 'var(--mem0-warn)',
+  warnSoft: 'var(--mem0-warn-soft)',
+  danger: 'var(--mem0-danger)',
+  dangerSoft: 'var(--mem0-danger-soft)',
+  dangerLine: 'var(--mem0-danger-line)',
+  onAccent: 'var(--mem0-on-accent)',
+  shadowSm: 'var(--mem0-shadow-sm)',
+  shadowMd: 'var(--mem0-shadow-md)',
+  shadowLg: 'var(--mem0-shadow-lg)',
 }
 
 const S = {
   root: {
-    display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, color: 'inherit',
+    display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0,
+    color: T.text, background: T.bg,
     fontFamily: 'var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif)',
-    WebkitFontSmoothing: 'antialiased',
+    fontSize: '13px', lineHeight: 1.5, WebkitFontSmoothing: 'antialiased',
   },
   head: {
-    padding: '16px 20px 12px', display: 'flex', flexDirection: 'column', gap: '11px',
-    borderBottom: '1px solid ' + C.border, background: 'rgba(128, 128, 128, 0.015)',
+    padding: '15px 18px 11px', display: 'flex', flexDirection: 'column', gap: '10px',
+    borderBottom: '1px solid ' + T.border, background: T.surface,
   },
   titleRow: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-  title: { fontSize: '16px', fontWeight: 650, margin: 0, letterSpacing: '-0.02em', display: 'flex', alignItems: 'center', gap: '6px' },
-  summary: { fontSize: '12px', opacity: 0.55, fontWeight: 400 },
+  title: { fontSize: '15px', fontWeight: 650, margin: 0, letterSpacing: '-0.015em', display: 'flex', alignItems: 'center', gap: '7px' },
+  summary: { fontSize: '11.5px', color: T.dim, fontWeight: 450 },
   spacer: { flex: 1 },
-  btn: {
-    fontSize: '11.5px', padding: '4px 10px', borderRadius: '7px',
-    border: '1px solid ' + C.borderStrong, background: 'rgba(128, 128, 128, 0.04)',
-    color: 'inherit', cursor: 'pointer', opacity: 0.9, transition: 'all 0.15s ease',
-    fontWeight: 500, boxShadow: C.shadowSm,
+  // soft square icon button used in headers
+  ghost: {
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '5px',
+    height: '26px', minWidth: '26px', padding: '0 7px', borderRadius: '7px',
+    border: '1px solid transparent', background: 'transparent', color: T.textSoft,
+    cursor: 'pointer', fontSize: '11.5px', fontWeight: 500,
+    transition: 'background .14s ease, color .14s ease, border-color .14s ease',
   },
-  bar: {
-    display: 'flex', height: '4px', borderRadius: '999px', overflow: 'hidden',
-    background: 'rgba(128, 128, 128, 0.12)', boxShadow: 'inset 0 1px 2px rgba(0, 0, 0, 0.08)',
+  ghostActive: { background: T.surfaceActive, color: T.text, borderColor: T.border },
+  primary: {
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '5px',
+    height: '28px', padding: '0 12px', borderRadius: '8px', border: '1px solid transparent',
+    background: T.accent, color: T.onAccent, fontSize: '12px', fontWeight: 600, cursor: 'pointer',
+    boxShadow: '0 1px 2px rgba(0, 0, 0, 0.14)', transition: 'filter .14s ease, transform .1s ease',
   },
-  segB: { background: C.blue, transition: 'width 0.3s ease' },
-  segG: { background: C.green, transition: 'width 0.3s ease' },
-  segA: { background: C.amber, transition: 'width 0.3s ease' },
+  statRow: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '7px' },
+  statCard: {
+    display: 'flex', flexDirection: 'column', gap: '1px', padding: '7px 10px 8px',
+    borderRadius: '9px', border: '1px solid ' + T.border, background: T.surface,
+    cursor: 'pointer', transition: 'border-color .14s ease, background .14s ease', textAlign: 'left',
+  },
+  statValue: { fontSize: '16px', fontWeight: 680, letterSpacing: '-0.02em', lineHeight: 1.25, fontVariantNumeric: 'tabular-nums' },
+  statLabel: { fontSize: '10.5px', color: T.dim, fontWeight: 500, display: 'flex', alignItems: 'center', gap: '4px' },
+  searchWrap: { position: 'relative', display: 'flex', alignItems: 'center', flex: 1, minWidth: 0 },
+  searchIcon: { position: 'absolute', left: '9px', display: 'flex', color: T.faint, pointerEvents: 'none' },
+  search: {
+    width: '100%', height: '30px', fontSize: '12.5px', padding: '0 28px 0 30px', boxSizing: 'border-box',
+    borderRadius: '8px', border: '1px solid ' + T.borderStrong, background: T.sunken,
+    color: 'inherit', outline: 'none', transition: 'border-color .14s ease, box-shadow .14s ease',
+  },
+  clearSearch: {
+    position: 'absolute', right: '5px', width: '20px', height: '20px', display: 'flex',
+    alignItems: 'center', justifyContent: 'center', border: 'none', borderRadius: '5px',
+    background: 'transparent', color: T.faint, cursor: 'pointer',
+  },
+  filters: { display: 'flex', gap: '6px', alignItems: 'center' },
+  select: {
+    height: '30px', fontSize: '12px', padding: '0 8px', borderRadius: '8px', maxWidth: '150px',
+    border: '1px solid ' + T.borderStrong, background: T.sunken, color: 'inherit',
+    outline: 'none', cursor: 'pointer',
+  },
   tabs: {
-    display: 'flex', gap: '3px', padding: '3px', borderRadius: '9px',
-    background: 'rgba(128, 128, 128, 0.08)', border: '1px solid rgba(128, 128, 128, 0.06)', width: 'fit-content',
-    alignItems: 'center',
+    display: 'flex', gap: '2px', padding: '2px', borderRadius: '9px',
+    background: T.sunken, border: '1px solid ' + T.border, width: 'fit-content',
   },
   tab: {
-    fontSize: '12px', padding: '4px 12px', borderRadius: '7px', border: 'none',
-    background: 'transparent', color: 'inherit', cursor: 'pointer', opacity: 0.65,
-    fontWeight: 500, whiteSpace: 'nowrap', transition: 'all 0.15s ease',
+    display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', height: '24px',
+    padding: '0 11px', borderRadius: '7px', border: 'none', background: 'transparent',
+    color: T.dim, cursor: 'pointer', fontWeight: 500, whiteSpace: 'nowrap',
+    transition: 'background .15s ease, color .15s ease',
   },
-  tabOn: {
-    background: 'var(--dsw-surface, rgba(255, 255, 255, 0.14))',
-    opacity: 1, fontWeight: 600, boxShadow: '0 1px 4px rgba(0, 0, 0, 0.12)',
+  tabOn: { background: T.surfaceActive, color: T.text, fontWeight: 620, boxShadow: T.shadowSm },
+  body: { flex: 1, minHeight: 0, overflowY: 'auto', padding: '14px 18px 32px' },
+  groupHead: {
+    display: 'flex', alignItems: 'center', gap: '8px', padding: '7px 6px 7px 4px',
+    cursor: 'pointer', userSelect: 'none', borderRadius: '8px',
   },
-  filters: { display: 'flex', gap: '8px', alignItems: 'center' },
-  input: {
-    flex: 1, minWidth: 0, fontSize: '12.5px', padding: '7px 11px', borderRadius: '8px',
-    border: '1px solid ' + C.borderStrong, background: 'rgba(128, 128, 128, 0.04)',
-    color: 'inherit', outline: 'none', transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
+  chevron: {
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: T.faint,
+    transition: 'transform 160ms cubic-bezier(.4, 0, .2, 1)',
   },
-  select: {
-    fontSize: '12px', padding: '7px 10px', borderRadius: '8px',
-    border: '1px solid ' + C.borderStrong, background: 'rgba(128, 128, 128, 0.04)',
-    color: 'inherit', maxWidth: '170px', outline: 'none', cursor: 'pointer',
-    transition: 'border-color 0.15s ease',
-  },
-  body: { flex: 1, minHeight: 0, overflowY: 'auto', padding: '14px 20px 28px' },
-  groupHead: { display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 2px', cursor: 'pointer', userSelect: 'none' },
-  chevron: { width: 12, fontSize: '9px', opacity: 0.5, transition: 'transform 150ms cubic-bezier(0.4, 0, 0.2, 1)', display: 'inline-block' },
-  dot: { width: 7, height: 7, borderRadius: '50%', flex: 'none' },
-  groupName: { fontSize: '13px', fontWeight: 650, letterSpacing: '-0.01em' },
-  muted: { fontSize: '11px', opacity: 0.5 },
-  pill: {
-    fontSize: '10.5px', padding: '2px 8px', borderRadius: '999px',
-    background: 'rgba(128, 128, 128, 0.1)', border: '1px solid rgba(128, 128, 128, 0.1)',
-    opacity: 0.9, fontWeight: 500, letterSpacing: '0.02em',
-  },
+  dot: { width: '6px', height: '6px', borderRadius: '50%', flex: 'none' },
+  groupName: { fontSize: '12.5px', fontWeight: 650, letterSpacing: '-0.01em', color: T.text },
+  muted: { fontSize: '11px', color: T.faint },
   card: {
-    border: '1px solid ' + C.border, borderRadius: '12px', overflow: 'hidden',
-    marginBottom: '14px', background: C.bgCard, boxShadow: C.shadowSm,
+    border: '1px solid ' + T.border, borderRadius: '12px', overflow: 'hidden',
+    marginBottom: '12px', background: T.surface, boxShadow: T.shadowSm,
   },
   subHead: {
-    display: 'flex', alignItems: 'center', gap: '8px', padding: '7px 14px',
-    borderTop: '1px solid ' + C.border, fontSize: '11.5px', opacity: 0.85,
-    cursor: 'pointer', userSelect: 'none', background: 'rgba(128, 128, 128, 0.04)', fontWeight: 550,
+    display: 'flex', alignItems: 'center', gap: '7px', padding: '7px 11px',
+    borderTop: '1px solid ' + T.border, fontSize: '11.5px', color: T.textSoft,
+    cursor: 'pointer', userSelect: 'none', background: T.sunken, fontWeight: 550,
   },
-  mono: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', fontSize: '11px' },
+  mono: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', fontSize: '10.5px', letterSpacing: '0' },
   row: {
-    padding: '10px 14px', borderTop: '1px solid ' + C.border, display: 'flex',
-    flexDirection: 'column', gap: '6px', transition: 'background 0.12s ease',
+    padding: '10px 11px 10px 12px', borderTop: '1px solid ' + T.border, display: 'flex',
+    flexDirection: 'column', gap: '6px', transition: 'background .12s ease', background: T.surface,
   },
-  text: { fontSize: '13px', lineHeight: 1.6, wordBreak: 'break-word', letterSpacing: '0.01em' },
-  mark: { background: 'rgba(245, 158, 11, 0.28)', color: 'inherit', borderRadius: '3px', padding: '1px 3px' },
-  meta: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '11px', opacity: 0.55, flexWrap: 'wrap' },
-  actions: { display: 'flex', gap: '6px', justifyContent: 'flex-end', marginTop: '2px' },
-  tiny: {
-    fontSize: '11px', padding: '3px 8px', borderRadius: '6px',
-    border: '1px solid ' + C.borderStrong, background: 'rgba(128, 128, 128, 0.04)',
-    color: 'inherit', cursor: 'pointer', opacity: 0.9, fontWeight: 500,
-    transition: 'all 0.15s ease',
+  text: { fontSize: '12.8px', lineHeight: 1.62, wordBreak: 'break-word', color: T.text, letterSpacing: '0.002em' },
+  mark: {
+    background: T.warnSoft, color: T.warn, borderRadius: '3px', padding: '0 2px',
+    boxShadow: 'inset 0 -1px 0 ' + T.warn + '55', fontWeight: 600,
   },
-  danger: { borderColor: 'rgba(239, 68, 68, 0.45)', color: '#ef4444', background: 'rgba(239, 68, 68, 0.08)', opacity: 1 },
-  grid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))', gap: '10px', paddingBottom: '6px' },
+  meta: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '10.8px', color: T.faint, flexWrap: 'wrap' },
+  actions: { display: 'flex', gap: '4px', justifyContent: 'flex-end', marginTop: '1px', flexWrap: 'wrap' },
+  grid: {
+    display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))',
+    gap: '9px', paddingBottom: '4px',
+  },
   gcard: {
-    border: '1px solid ' + C.border, borderRadius: '12px', padding: '12px 14px',
-    display: 'flex', flexDirection: 'column', gap: '8px', background: C.bgCard,
-    boxShadow: C.shadowSm, transition: 'all 0.15s ease',
+    border: '1px solid ' + T.border, borderRadius: '11px', padding: '11px 12px',
+    display: 'flex', flexDirection: 'column', gap: '7px', background: T.surface,
+    boxShadow: T.shadowSm, transition: 'border-color .15s ease, box-shadow .15s ease, transform .15s ease',
   },
   editor: {
-    width: '100%', fontSize: '12.5px', lineHeight: 1.6, padding: '8px 10px',
-    borderRadius: '8px', border: '1px solid ' + C.borderStrong, background: 'rgba(128, 128, 128, 0.05)',
-    color: 'inherit', resize: 'vertical', minHeight: '58px', boxSizing: 'border-box', outline: 'none',
+    width: '100%', fontSize: '12.5px', lineHeight: 1.62, padding: '8px 10px',
+    borderRadius: '8px', border: '1px solid ' + T.borderStrong, background: T.sunken,
+    color: 'inherit', resize: 'vertical', minHeight: '58px', boxSizing: 'border-box',
+    outline: 'none', fontFamily: 'inherit', transition: 'border-color .14s ease, box-shadow .14s ease',
   },
-  empty: { fontSize: '12.5px', opacity: 0.5, padding: '36px 2px', textAlign: 'center' },
+  empty: { fontSize: '12.5px', color: T.faint, padding: '32px 8px', textAlign: 'center', lineHeight: 1.7 },
+  emptyTitle: { fontSize: '13px', fontWeight: 600, color: T.textSoft, marginBottom: '3px' },
   assistCard: {
-    border: '1px solid ' + C.border, borderRadius: '12px', padding: '14px 16px',
-    display: 'flex', flexDirection: 'column', gap: '8px', background: C.bgCard,
-    boxShadow: C.shadowSm, transition: 'all 0.18s cubic-bezier(0.16, 1, 0.3, 1)',
+    border: '1px solid ' + T.border, borderRadius: '11px', padding: '12px 13px',
+    display: 'flex', flexDirection: 'column', gap: '7px', background: T.surface,
+    boxShadow: T.shadowSm, transition: 'border-color .15s ease, box-shadow .15s ease, transform .15s ease',
   },
   memRow: {
-    display: 'flex', alignItems: 'flex-start', gap: '8px', padding: '8px 11px',
-    border: '1px solid ' + C.border, borderRadius: '8px', background: 'rgba(128, 128, 128, 0.03)',
-    transition: 'background 0.12s ease',
+    display: 'flex', alignItems: 'flex-start', gap: '8px', padding: '7px 10px',
+    border: '1px solid ' + T.border, borderRadius: '8px', background: T.surface,
+    transition: 'background .12s ease, border-color .12s ease',
   },
   selBar: {
-    position: 'sticky', top: 0, zIndex: 10, display: 'flex', alignItems: 'center', gap: '8px',
-    padding: '9px 14px', marginBottom: '12px', borderRadius: '10px',
-    border: '1px solid rgba(79, 128, 255, 0.35)', background: 'var(--dsw-alias-bg-overlay, #1c202a)',
-    fontSize: '12px', fontWeight: 500, boxShadow: '0 4px 16px rgba(0, 0, 0, 0.18)',
+    position: 'sticky', top: 0, zIndex: 10, display: 'flex', alignItems: 'center', gap: '6px',
+    padding: '7px 10px', marginBottom: '10px', borderRadius: '9px',
+    border: '1px solid ' + T.accentLine, background: T.accentSoft, color: T.accent,
+    fontSize: '11.5px', fontWeight: 550, boxShadow: T.shadowSm,
   },
   overlay: {
-    position: 'fixed', inset: 0, background: 'rgba(0, 0, 0, 0.65)', display: 'flex',
-    alignItems: 'center', justifyContent: 'center', zIndex: 50,
+    position: 'fixed', inset: 0, background: 'var(--mem0-scrim)', display: 'flex',
+    alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '24px',
+    animation: 'mem0-fade-in .14s ease-out',
   },
   modal: {
-    width: 'min(660px, 92vw)', maxHeight: '88vh', overflow: 'hidden', display: 'flex',
-    flexDirection: 'column', background: 'var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-base, #1e1f23))',
-    color: 'inherit', border: '1px solid var(--dsw-alias-settings-card-stroke, rgba(255, 255, 255, 0.12))',
-    borderRadius: '16px', boxShadow: '0 24px 80px rgba(0, 0, 0, 0.5), 0 4px 20px rgba(0, 0, 0, 0.25)',
+    width: 'min(680px, 94vw)', maxHeight: '88vh', overflow: 'hidden', display: 'flex',
+    flexDirection: 'column', background: T.surface, color: T.text,
+    border: '1px solid ' + T.borderStrong, borderRadius: '14px', boxShadow: T.shadowLg,
+    animation: 'mem0-pop-in .18s cubic-bezier(.2, .9, .3, 1)',
   },
-  modalHead: { display: 'flex', alignItems: 'center', gap: '8px', padding: '16px 22px', borderBottom: '1px solid ' + C.border },
-  modalTitle: { margin: 0, fontSize: '15px', fontWeight: 650, letterSpacing: '-0.01em' },
-  modalBody: { padding: '18px 22px 26px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '16px' },
-  section: { display: 'flex', flexDirection: 'column', gap: '8px' },
-  sectionTitle: { fontSize: '12.5px', fontWeight: 650, opacity: 0.95, letterSpacing: '0.01em', display: 'flex', alignItems: 'center', gap: '6px' },
-  sectionRow: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-  hint: { fontSize: '11.5px', opacity: 0.5, lineHeight: 1.5 },
-  notice: { fontSize: '11.5px', color: C.green, fontWeight: 500 },
-  check: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', userSelect: 'none' },
-  divider: { height: '1px', background: 'rgba(128, 128, 128, 0.12)', margin: '4px 0' },
+  modalHead: {
+    display: 'flex', alignItems: 'center', gap: '8px', padding: '13px 18px',
+    borderBottom: '1px solid ' + T.border, background: T.surface,
+  },
+  modalTitle: { margin: 0, fontSize: '14px', fontWeight: 650, letterSpacing: '-0.01em' },
+  modalBody: { padding: '16px 18px 18px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px' },
+  section: { display: 'flex', flexDirection: 'column', gap: '7px' },
+  sectionTitle: { fontSize: '12px', fontWeight: 650, color: T.text, letterSpacing: '0.005em', display: 'flex', alignItems: 'center', gap: '5px' },
+  sectionRow: { display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' },
+  hint: { fontSize: '11.5px', color: T.dim, lineHeight: 1.55 },
+  notice: { fontSize: '11.5px', color: T.success, fontWeight: 550, display: 'inline-flex', alignItems: 'center', gap: '4px' },
+  divider: { height: '1px', background: T.border, margin: '3px 0' },
   selectWide: {
-    width: '100%', fontSize: '12.5px', padding: '8px 12px', borderRadius: '8px',
-    border: '1px solid ' + C.borderStrong, background: 'rgba(128, 128, 128, 0.04)',
-    color: 'inherit', outline: 'none', cursor: 'pointer',
+    width: '100%', height: '32px', fontSize: '12.5px', padding: '0 10px', borderRadius: '8px',
+    border: '1px solid ' + T.borderStrong, background: T.sunken, color: 'inherit',
+    outline: 'none', cursor: 'pointer', boxSizing: 'border-box',
   },
-  btnPrimary: {
-    fontSize: '12px', padding: '6px 16px', borderRadius: '8px',
-    border: '1px solid rgba(255, 255, 255, 0.15)', background: 'linear-gradient(135deg, #4f80ff 0%, #3a68e8 100%)',
-    color: '#fff', cursor: 'pointer', fontWeight: 600, boxShadow: '0 2px 8px rgba(79, 128, 255, 0.3)',
-    transition: 'all 0.15s ease',
+  input: {
+    flex: 1, minWidth: 0, height: '30px', fontSize: '12.5px', padding: '0 10px',
+    borderRadius: '8px', border: '1px solid ' + T.borderStrong, background: T.sunken,
+    color: 'inherit', outline: 'none', boxSizing: 'border-box',
+    transition: 'border-color .14s ease, box-shadow .14s ease',
   },
   textarea: {
-    width: '100%', minHeight: '96px', fontSize: '12.5px', lineHeight: 1.6, padding: '10px 12px',
-    borderRadius: '10px', border: '1px solid ' + C.borderStrong, background: 'rgba(128, 128, 128, 0.05)',
+    width: '100%', minHeight: '88px', fontSize: '12.5px', lineHeight: 1.62, padding: '9px 11px',
+    borderRadius: '9px', border: '1px solid ' + T.borderStrong, background: T.sunken,
     color: 'inherit', resize: 'vertical', boxSizing: 'border-box', outline: 'none',
-    transition: 'border-color 0.15s ease',
+    fontFamily: 'inherit', transition: 'border-color .14s ease, box-shadow .14s ease',
+  },
+  btnPrimary: {
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '5px',
+    height: '30px', padding: '0 14px', borderRadius: '8px', border: '1px solid transparent',
+    background: T.accent, color: T.onAccent, fontSize: '12px', fontWeight: 600, cursor: 'pointer',
+    boxShadow: '0 1px 2px rgba(0, 0, 0, 0.14)', transition: 'filter .14s ease',
+  },
+  btnDisabled: { opacity: 0.55, cursor: 'default', filter: 'none' },
+  errorBox: {
+    fontSize: '11.5px', color: T.danger, lineHeight: 1.55, background: T.dangerSoft,
+    border: '1px solid ' + T.dangerLine, borderRadius: '8px', padding: '8px 10px',
+    wordBreak: 'break-word', display: 'flex', alignItems: 'flex-start', gap: '6px',
   },
 }
 
-function Icon() {
-  return h('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' },
-    h('path', { d: 'M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z' }),
-    h('path', { d: 'M4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7' }),
-    h('path', { d: 'M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3' }))
+/** Feather-style 24×24 outline glyphs, sized by the caller. */
+const ICONS = {
+  database: ['M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z', 'M4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7', 'M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3'],
+  search: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M20 20l-3.5-3.5'],
+  plus: ['M12 5v14', 'M5 12h14'],
+  refresh: ['M20 11a8 8 0 1 0-.6 4', 'M20 5v6h-6'],
+  gear: ['M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 9 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.6 9a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z'],
+  globe: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M3 12h18', 'M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18z'],
+  folder: ['M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z'],
+  message: ['M21 11.5a8 8 0 0 1-11.6 7.1L4 20l1.4-4.4A8 8 0 1 1 21 11.5z'],
+  chevron: ['M9 6l6 6-6 6'],
+  x: ['M6 6l12 12', 'M18 6L6 18'],
+  check: ['M4 12.5l5 5L20 6.5'],
+  edit: ['M4 20h4l10-10-4-4L4 16z', 'M14 6l4 4'],
+  copy: ['M9 9h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1z', 'M15 9V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3'],
+  trash: ['M4 7h16', 'M10 11v6', 'M14 11v6', 'M6 7l1 13h10l1-13', 'M9 7V4h6v3'],
+  arrowUp: ['M12 19V5', 'M6 11l6-6 6 6'],
+  file: ['M13 3H7a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V8z', 'M13 3v5h5'],
+  history: ['M12 7v5l3 2', 'M3.5 12a8.5 8.5 0 1 0 2.6-6.1', 'M3 4v4h4'],
+  user: ['M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M4.5 20a7.5 7.5 0 0 1 15 0'],
+  bot: ['M7 8h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2z', 'M12 4v4', 'M9.5 13h.01', 'M14.5 13h.01'],
+  sparkles: ['M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z', 'M18 15l.9 2.1 2.1.9-2.1.9L18 21l-.9-2.1-2.1-.9 2.1-.9z'],
+  alert: ['M12 8v5', 'M12 17h.01', 'M10.3 4.2L2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z'],
+  info: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M12 11v5', 'M12 8h.01'],
+  layers: ['M12 3l9 5-9 5-9-5z', 'M3 13l9 5 9-5', 'M3 17l9 5 9-5'],
+  link: ['M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1', 'M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1'],
+  sliders: ['M4 7h9', 'M17 7h3', 'M4 17h3', 'M11 17h9', 'M15 4.5v5', 'M8 14.5v5'],
+  cpu: ['M7 7h10v10H7z', 'M9.5 4v3', 'M14.5 4v3', 'M9.5 17v3', 'M14.5 17v3', 'M4 9.5h3', 'M4 14.5h3', 'M17 9.5h3', 'M17 14.5h3'],
+  broom: ['M14 4l6 6', 'M9 9l6 6', 'M12.5 12.5L5 20l-1-1 7.5-7.5z', 'M18 2l4 4'],
+  rotate: ['M3 12a9 9 0 1 0 3-6.7', 'M3 4v5h5'],
+  archive: ['M3 8h18v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z', 'M2 4h20v4H2z', 'M10 12h4'],
+  pin: ['M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11z', 'M12 12a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z'],
+  close: ['M6 6l12 12', 'M18 6L6 18'],
+  server: ['M4 5h16v6H4z', 'M4 13h16v6H4z', 'M7.5 8h.01', 'M7.5 16h.01'],
+}
+
+function Icon(props) {
+  const size = props.size || 14
+  const paths = ICONS[props.name] || []
+  return h('svg', {
+    width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+    stroke: 'currentColor', strokeWidth: props.stroke || 1.8,
+    strokeLinecap: 'round', strokeLinejoin: 'round',
+    style: Object.assign({ flex: 'none', display: 'block', opacity: props.soft ? 0.9 : 1 }, props.style || {}),
+    'aria-hidden': 'true',
+  }, paths.map(function (d, index) { return h('path', { key: index, d: d }) }))
+}
+
+/** Sidebar entry glyph, kept as its own name for the slot registration. */
+function Icon_sidebar() {
+  return h(Icon, { name: 'database', size: 18, stroke: 1.7 })
+}
+
+/**
+ * Theme tokens, as one stylesheet per shadow root.
+ *
+ * DSH renders host slots inside a shadow root, so a stylesheet must be rebuilt
+ * for every root the panel is mounted into - hence a function that returns a
+ * <style> element instead of a global injection.
+ *
+ * The `:where()` guards keep every selector at the specificity of a bare class
+ * or attribute, so the inline styles on atoms always win without !important.
+ */
+function StyleSheet() {
+  // Surfaces, borders and text come straight from the host theme tokens, so
+  // the panel follows DSH's own light/dark switch. An earlier version picked
+  // its palette from prefers-color-scheme, which only tracks the OPERATING
+  // SYSTEM: switching the app to light left the panel painting dark text on a
+  // light base. It also referenced --dsw-alias-bg-elevated, which DSH does not
+  // define (the token list from Client Theme is authoritative).
+  //
+  // Tinted backgrounds are derived from those tokens with color-mix(), so they
+  // keep working under any theme without a hard-coded hex per mode.
+  const css = [
+    ':host, :where(.mem0-root) {',
+    '  --mem0-bg: var(--dsw-alias-bg-base, Canvas);',
+    '  --mem0-surface: var(--dsw-alias-bg-layer-1, Canvas);',
+    '  --mem0-raised: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-1, Canvas));',
+    '  --mem0-sunken: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.06));',
+    '  --mem0-surface-hover: color-mix(in srgb, var(--mem0-surface) 92%, var(--mem0-text));',
+    '  --mem0-surface-active: color-mix(in srgb, var(--mem0-surface) 84%, var(--mem0-text));',
+    '  --mem0-border: var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2));',
+    '  --mem0-border-strong: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.35));',
+    '  --mem0-text: var(--dsw-alias-label-primary, CanvasText);',
+    '  --mem0-text-soft: var(--dsw-alias-label-secondary, GrayText);',
+    '  --mem0-dim: color-mix(in srgb, var(--mem0-text) 62%, var(--mem0-bg));',
+    '  --mem0-faint: color-mix(in srgb, var(--mem0-text) 44%, var(--mem0-bg));',
+    '  --mem0-accent: var(--dsw-alias-brand-primary, #4f6ef7);',
+    '  --mem0-accent-soft: color-mix(in srgb, var(--mem0-accent) 12%, var(--mem0-surface));',
+    '  --mem0-accent-line: color-mix(in srgb, var(--mem0-accent) 38%, var(--mem0-border));',
+    '  --mem0-success: var(--dsw-alias-state-success-primary, #0f9d6e);',
+    '  --mem0-success-soft: color-mix(in srgb, var(--mem0-success) 14%, var(--mem0-surface));',
+    '  --mem0-warn: var(--dsw-alias-state-warn-primary, #b7791f);',
+    '  --mem0-warn-soft: color-mix(in srgb, var(--mem0-warn) 20%, var(--mem0-surface));',
+    '  --mem0-danger: var(--dsw-alias-state-error-primary, #d92d20);',
+    '  --mem0-danger-soft: color-mix(in srgb, var(--mem0-danger) 11%, var(--mem0-surface));',
+    '  --mem0-danger-line: color-mix(in srgb, var(--mem0-danger) 34%, var(--mem0-border));',
+    '  --mem0-on-accent: #ffffff;',
+    '  --mem0-scrim: color-mix(in srgb, var(--dsw-alias-bg-base, #000) 55%, transparent);',
+    '  --mem0-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06);',
+    '  --mem0-shadow-md: 0 4px 14px rgba(0, 0, 0, 0.12);',
+    '  --mem0-shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.1);',
+    '}',
+    // Focus rings live in CSS: the :focus-visible pseudo-class cannot be
+    // expressed in an inline style object.
+    'input:focus-visible, textarea:focus-visible, select:focus-visible {',
+    '  border-color: var(--mem0-accent) !important;',
+    '  box-shadow: 0 0 0 3px var(--mem0-accent-soft) !important;',
+    '}',
+    'button:focus-visible { outline: 2px solid var(--mem0-accent); outline-offset: 1px; }',
+    // A modal must own keyboard focus: without this, Tab walks the page behind
+    // the scrim while it is open.
+    '.mem0-modal { position: relative; }',
+    // The row menu is a fixed layer anchored to a measured point, so an
+    // overflow or contain on the panel body can never clip it.
+    '.mem0-menu { animation: mem0-pop-in .12s ease-out; }',
+    '.mem0-btn { transition: background .14s ease, color .14s ease, border-color .14s ease; }',
+    '.mem0-btn:not(:disabled):hover { background: var(--mem0-surface-hover) !important; color: var(--mem0-text) !important; }',
+    '.mem0-primary:not(:disabled):hover { filter: brightness(1.07); }',
+    '.mem0-ghost:hover { background: var(--mem0-surface-active) !important; color: var(--mem0-text) !important; }',
+    '.mem0-row:hover { background: var(--mem0-surface-hover) !important; }',
+    '.mem0-ghostrow:hover { background: var(--mem0-surface-hover) !important; }',
+    '.mem0-card-hover:hover { border-color: var(--mem0-accent-line) !important; transform: translateY(-1px); }',
+    '.mem0-scroll { scrollbar-width: thin; scrollbar-color: var(--mem0-border-strong) transparent; }',
+    '.mem0-scroll::-webkit-scrollbar { width: 8px; height: 8px; }',
+    '.mem0-scroll::-webkit-scrollbar-thumb { background: var(--mem0-border-strong); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }',
+    '.mem0-scroll::-webkit-scrollbar-track { background: transparent; }',
+    '@keyframes mem0-fade-in { from { opacity: 0 } to { opacity: 1 } }',
+    '@keyframes mem0-pop-in { from { opacity: 0; transform: translateY(6px) scale(.985) } to { opacity: 1; transform: none } }',
+    '@keyframes mem0-slide-in { from { opacity: 0; transform: translateX(14px) } to { opacity: 1; transform: none } }',
+    '@media (prefers-reduced-motion: reduce) {',
+    '  * { animation-duration: .01ms !important; transition-duration: .01ms !important; }',
+    '}',
+  ].join('\n')
+  return h('style', { key: 'mem0-style' }, css)
+}
+
+/**
+ * Escape closes exactly ONE layer: the topmost one.
+ *
+ * Every modal used to add its own window keydown listener, so one Escape
+ * closed all open layers at once - the drawer took the settings dialog with
+ * it, and the panel's own selection reset ran too. Layers now push themselves
+ * onto a shared stack and only the last one reacts.
+ */
+const ESCAPE_STACK = []
+
+function useEscape(handler, active) {
+  const ref = useRef(handler)
+  ref.current = handler
+  useEffect(function () {
+    if (active === false) return undefined
+    const token = { run: function () { ref.current && ref.current() } }
+    ESCAPE_STACK.push(token)
+    const onKey = function (event) {
+      if (event.key !== 'Escape') return
+      if (ESCAPE_STACK[ESCAPE_STACK.length - 1] !== token) return
+      event.stopPropagation()
+      token.run()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return function () {
+      window.removeEventListener('keydown', onKey, true)
+      const index = ESCAPE_STACK.indexOf(token)
+      if (index !== -1) ESCAPE_STACK.splice(index, 1)
+    }
+  }, [active])
+}
+
+/**
+ * Keep Tab inside an open modal and hand focus back when it closes.
+ *
+ * DSH's practices note that a plugin replacing a modal must keep the
+ * behaviour users rely on, including focus handling.
+ */
+function useModalFocus(active, node) {
+  // The element that opened this layer, recorded once on the first render.
+  // This has to happen during render, before the modal is committed: React's
+  // autoFocus on an input runs in the child's layout phase, ahead of the
+  // parent's layout effects, so an effect-based capture reads the modal's own
+  // textarea as the "previous" element (and restoring it after unmount is a
+  // no-op). Render is still synchronous with activeElement, so the trigger is
+  // read here.
+  const previousRef = useRef(null)
+  const captured = useRef(false)
+  if (!captured.current && active !== false) {
+    captured.current = true
+    try {
+      const current = document.activeElement
+      if (current && current !== document.body) previousRef.current = current
+    } catch (error) { void error }
+  }
+
+  // Focus goes back inside a layout effect's destroy, which React runs while
+  // the modal is still attached. A passive cleanup runs after removal, when
+  // the browser has already reset focus to <body>, so the restore was a no-op.
+  useLayoutEffect(function () {
+    if (active === false) return undefined
+    return function () {
+      const previous = previousRef.current
+      if (previous && typeof previous.focus === 'function' && document.contains(previous)) previous.focus()
+    }
+  }, [active])
+
+  useEffect(function () {
+    if (active === false || !node) return undefined
+    const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    const items = function () { return Array.prototype.slice.call(node.querySelectorAll(FOCUSABLE)) }
+    // First focus: the autoFocus control if the view marked one, else the head.
+    const all = items()
+    const auto = node.querySelector('[autofocus]')
+    const first = auto || all[0]
+    if (first && typeof first.focus === 'function') first.focus()
+    // Keep Tab inside the dialog.
+    const onKey = function (event) {
+      if (event.key !== 'Tab') return
+      const list = items()
+      if (!list.length) return
+      const head = list[0]
+      const tail = list[list.length - 1]
+      if (!event.shiftKey && document.activeElement === tail) {
+        event.preventDefault()
+        head.focus()
+      } else if (event.shiftKey && document.activeElement === head) {
+        event.preventDefault()
+        tail.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return function () { window.removeEventListener('keydown', onKey, true) }
+  }, [active, node])
+}
+
+/**
+ * Reusable modal shell: scrim, pop animation, Escape, focus trap.
+ *
+ * Centralising it is what keeps the focus and escape rules identical across
+ * the six overlays instead of being re-implemented (and forgotten) per view.
+ */
+function Modal(props) {
+  const [modalNode, setModalNode] = useState(null)
+  useEscape(props.onClose, props.escape !== false)
+  // One callback ref both places the node and hands it to the focus trap, so
+  // neither first focus nor the Tab trap can silently lose its target.
+  useModalFocus(true, modalNode)
+  return h('div', {
+    style: S.overlay,
+    onClick: function (event) { if (event.target === event.currentTarget) props.onClose() },
+  },
+    h('div', {
+      ref: setModalNode,
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': props.label || '记忆面板',
+      className: 'mem0-modal',
+      style: Object.assign({}, S.modal, props.style || {}),
+      onClick: function (event) { event.stopPropagation() },
+    },
+      h('div', { style: S.modalHead },
+        props.icon ? h(Icon, { name: props.icon, size: 14, style: { color: T.dim } }) : null,
+        h('h3', { style: S.modalTitle }, props.title),
+        props.headExtra || null,
+        h('span', { style: S.spacer }),
+        props.headActions || null,
+        h(Button, { kind: 'ghost', size: 'sm', icon: 'close', title: '关闭（Esc）', onClick: props.onClose })),
+      h('div', { className: 'mem0-scroll', style: S.modalBody }, props.children)))
+}
+
+// --- atoms ---------------------------------------------------------------
+
+/**
+ * One button, four kinds.
+ *
+ *   primary  the single affirmative action of a view
+ *   default  secondary actions
+ *   ghost    header/toolbar actions that should not draw attention
+ *   danger   destructive, only turns red on the confirming second click
+ */
+function Button(props) {
+  const kind = props.kind || 'default'
+  const size = props.size || 'md'
+  const disabled = Boolean(props.disabled)
+  const metrics = size === 'sm'
+    ? { height: '24px', padding: '0 9px', fontSize: '11.5px', borderRadius: '7px', gap: '4px' }
+    : size === 'xs'
+      ? { height: '21px', padding: '0 7px', fontSize: '11px', borderRadius: '6px', gap: '3px' }
+      : { height: '30px', padding: '0 13px', fontSize: '12px', borderRadius: '8px', gap: '5px' }
+  const skins = {
+    primary: { background: T.accent, color: T.onAccent, borderColor: 'transparent', boxShadow: '0 1px 2px rgba(0, 0, 0, 0.14)', fontWeight: 600 },
+    default: { background: T.surface, color: T.textSoft, borderColor: T.borderStrong, boxShadow: T.shadowSm, fontWeight: 520 },
+    ghost: { background: 'transparent', color: T.dim, borderColor: 'transparent', fontWeight: 520 },
+    danger: props.confirming
+      ? { background: T.danger, color: T.onAccent, borderColor: 'transparent', fontWeight: 600 }
+      : { background: 'transparent', color: T.danger, borderColor: T.dangerLine, fontWeight: 520 },
+  }
+  const skin = skins[kind] || skins.default
+  const style = Object.assign({
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+    cursor: disabled ? 'default' : 'pointer', whiteSpace: 'nowrap', userSelect: 'none',
+    fontFamily: 'inherit', lineHeight: 1,
+  }, metrics, skin, disabled ? { opacity: 0.5 } : null, props.style || {})
+  const cls = 'mem0-btn' + (kind === 'primary' ? ' mem0-primary' : '') + (kind === 'ghost' ? ' mem0-ghost' : '')
+  return h('button', {
+    type: 'button', className: cls, style: style, disabled: disabled,
+    ref: props.ref,
+    title: props.title || undefined, onClick: props.onClick,
+  },
+    props.icon ? h(Icon, { name: props.icon, size: size === 'xs' ? 11 : 13 }) : null,
+    props.children)
+}
+
+/** Small static label: scope, counts, provenance. */
+function Chip(props) {
+  const tones = {
+    neutral: { background: T.sunken, color: T.dim, borderColor: T.border },
+    accent: { background: T.accentSoft, color: T.accent, borderColor: T.accentLine },
+    success: { background: T.successSoft, color: T.success, borderColor: 'transparent' },
+    warn: { background: T.warnSoft, color: T.warn, borderColor: 'transparent' },
+    danger: { background: T.dangerSoft, color: T.danger, borderColor: T.dangerLine },
+  }
+  const tone = tones[props.tone || 'neutral']
+  return h('span', {
+    title: props.title || undefined,
+    style: Object.assign({
+      display: 'inline-flex', alignItems: 'center', gap: '3px', fontSize: '10px',
+      height: '17px', padding: '0 6px', borderRadius: '999px', border: '1px solid transparent',
+      fontWeight: 550, letterSpacing: '0.01em', whiteSpace: 'nowrap', flex: 'none',
+    }, tone, props.style || {}),
+  }, props.children)
+}
+
+/** A label + value pair, for the compact fact strips. */
+function StatCard(props) {
+  const active = Boolean(props.active)
+  return h('button', {
+    type: 'button',
+    className: 'mem0-btn',
+    style: Object.assign({}, S.statCard, {
+      borderColor: active ? T.accentLine : T.border,
+      background: active ? T.accentSoft : T.surface,
+    }),
+    title: props.title || undefined,
+    onClick: props.onClick,
+  },
+    h('span', { style: Object.assign({}, S.statValue, { color: props.color || T.text }) }, String(props.value)),
+    h('span', { style: S.statLabel }, props.icon ? h(Icon, { name: props.icon, size: 10 }) : null, props.label))
+}
+
+/** Section heading used inside the settings workbench. */
+function SectionHead(props) {
+  return h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', marginBottom: '2px' } },
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 } },
+      h('div', { style: { fontSize: '13px', fontWeight: 650, letterSpacing: '-0.01em' } }, props.title),
+      props.hint ? h('div', { style: S.hint }, props.hint) : null),
+    h('span', { style: S.spacer }),
+    props.actions || null)
+}
+
+/**
+ * A settings row: title + description on the left, control on the right.
+ *
+ * Every switch and select in the settings view uses this so the label and the
+ * explanation are never separated from the control that changes them.
+ */
+function SettingRow(props) {
+  return h('div', {
+    style: {
+      display: 'flex', alignItems: 'center', gap: '14px', padding: '11px 13px',
+      border: '1px solid ' + T.border, borderRadius: '10px', background: T.surface,
+    },
+  },
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0, flex: 1 } },
+      h('div', { style: { fontSize: '12.5px', fontWeight: 570, display: 'flex', alignItems: 'center', gap: '5px' } },
+        props.icon ? h(Icon, { name: props.icon, size: 12, style: { color: T.dim } }) : null,
+        props.title),
+      props.hint ? h('div', { style: S.hint }, props.hint) : null),
+    props.children)
+}
+
+/** iOS-style switch; the whole row is the hit target when used in SettingRow. */
+function Toggle(props) {
+  const on = Boolean(props.checked)
+  return h('button', {
+    type: 'button', role: 'switch', 'aria-checked': on ? 'true' : 'false',
+    disabled: props.disabled,
+    onClick: function () { if (!props.disabled && props.onChange) props.onChange(!on) },
+    style: {
+      position: 'relative', width: '34px', height: '20px', flex: 'none', padding: 0,
+      borderRadius: '999px', cursor: props.disabled ? 'default' : 'pointer',
+      border: '1px solid ' + (on ? 'transparent' : T.borderStrong),
+      background: on ? T.accent : T.sunken,
+      transition: 'background .18s ease, border-color .18s ease',
+      opacity: props.disabled ? 0.5 : 1,
+    },
+  }, h('span', {
+    style: {
+      position: 'absolute', top: '2px', left: on ? '16px' : '2px', width: '14px', height: '14px',
+      borderRadius: '50%', background: on ? '#fff' : T.faint,
+      boxShadow: '0 1px 2px rgba(0, 0, 0, 0.25)', transition: 'left .18s cubic-bezier(.4, 0, .2, 1)',
+    },
+  }))
+}
+
+/** Two-and-more option segmented control, replacing loose button pairs. */
+function Segmented(props) {
+  return h('div', {
+    style: Object.assign({
+      display: 'inline-flex', gap: '2px', padding: '2px', borderRadius: '9px',
+      background: T.sunken, border: '1px solid ' + T.border,
+    }, props.style || {}),
+  }, props.options.map(function (option) {
+    const on = option.value === props.value
+    return h('button', {
+      key: option.value, type: 'button',
+      className: 'mem0-btn',
+      disabled: option.disabled,
+      title: option.title || undefined,
+      onClick: function () { if (!option.disabled && props.onChange) props.onChange(option.value) },
+      style: {
+        display: 'inline-flex', alignItems: 'center', gap: '5px', height: '24px', padding: '0 10px',
+        borderRadius: '7px', border: 'none', fontSize: '11.5px', fontFamily: 'inherit',
+        cursor: option.disabled ? 'default' : 'pointer', whiteSpace: 'nowrap',
+        background: on ? T.surface : 'transparent',
+        color: on ? T.text : T.dim, fontWeight: on ? 620 : 500,
+        boxShadow: on ? T.shadowSm : 'none',
+        opacity: option.disabled ? 0.5 : 1,
+      },
+    }, option.icon ? h(Icon, { name: option.icon, size: 11 }) : null, option.label)
+  }))
+}
+
+/** Centred empty state with one call to action. */
+function EmptyState(props) {
+  return h('div', { style: S.empty },
+    props.icon ? h('div', { style: { display: 'flex', justifyContent: 'center', marginBottom: '7px', color: T.faint, opacity: 0.8 } },
+      h(Icon, { name: props.icon, size: 22, stroke: 1.5 })) : null,
+    h('div', { style: S.emptyTitle }, props.title),
+    props.hint ? h('div', null, props.hint) : null,
+    props.action ? h('div', { style: { marginTop: '10px' } }, props.action) : null)
+}
+
+/** Inline error banner; used wherever an action can fail. */
+function ErrorBox(props) {
+  return h('div', { style: S.errorBox },
+    h(Icon, { name: 'alert', size: 13, style: { marginTop: '1px' } }),
+    h('span', { style: { flex: 1 } }, props.children))
 }
 
 function get(path) {
@@ -234,104 +733,180 @@ function sessionLabel(item, titles) {
   return project + (stamp ? ' · ' + stamp : '')
 }
 
-function Row(props) {
-  const row = props.row
-  const editing = props.editingId === row.id
-  const pending = props.pending === row.id
-  return h('div', { style: S.row },
-    h('div', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start' } },
-      h('input', {
-        type: 'checkbox', checked: !!(props.selected && props.selected[row.id]), title: '选择',
-        onChange: function () { props.onSelect(row.id) },
-        style: { marginTop: '4px', cursor: 'pointer', accentColor: C.blue, width: '14px', height: '14px' },
-      }),
-      h('div', { style: { flex: 1, minWidth: 0 } },
-      editing
-      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-          h('textarea', {
-            style: S.editor, value: props.draft,
-            onChange: function (e) { props.onDraft(e.target.value) },
-          }),
-          h('div', { style: S.actions },
-            h('button', { style: S.tiny, onClick: props.onCancel }, '取消'),
-            h('button', { style: S.tiny, onClick: props.onSave }, '保存')
-          )
-        )
-      : h('div', { style: S.text }, highlight(row.memory, props.query))
-      )
-    ),
-    editing ? null : h('div', { style: S.meta },
-      h('span', null, row.source || '手动'),
-      h('span', null, '·'),
-      h('span', null, String(row.created_at || '').slice(0, 10)),
-      row.scope ? h('span', { style: S.pill }, row.scope) : null
-    ),
-    editing ? null : h('div', { style: S.actions },
-      props.onPage ? h('button', { style: S.tiny, onClick: function () { props.onPage(row.id) } }, '页面') : null,
-      props.onTranscript ? h('button', { style: S.tiny, onClick: function () { props.onTranscript(row.id) } }, '原文') : null,
-      h('button', { style: S.tiny, onClick: function () { props.onEdit(row) } }, '编辑'),
-      h('button', {
-        style: S.tiny,
-        onClick: function () {
-          try { navigator.clipboard.writeText(String(row.memory)) } catch (error) { void error }
-        },
-      }, '复制'),
-      row.scope === 'session' ? h('button', { style: S.tiny, onClick: function () { props.onPromote(row.id, 'project') } }, '提升为项目级') : null,
-      row.scope !== 'global' ? h('button', { style: S.tiny, onClick: function () { props.onPromote(row.id, 'global') } }, '提升为全局') : null,
-      h('button', {
-        style: S.tiny,
-        onClick: function () { props.onAbout(row.id, row.about === 'agent' ? 'user' : 'agent') },
-      }, row.about === 'agent' ? '转为关于我' : '记为笔记'),
-      h('button', {
-        style: pending ? Object.assign({}, S.tiny, S.danger) : S.tiny,
-        onClick: function () { props.onRemove(row.id) },
-      }, pending ? '确认删除？' : '删除')
-    )
-  )
+/** Scope → tone/label, shared by every view that renders a memory. */
+const SCOPE_META = {
+  global: { label: '全局', tone: 'accent', icon: 'globe' },
+  project: { label: '项目', tone: 'success', icon: 'folder' },
+  session: { label: '会话', tone: 'warn', icon: 'message' },
 }
 
-function GlobalCard(props) {
+/** `source` is an internal token ("sweep", "autosave"); show it in Chinese. */
+const SOURCE_LABEL = {
+  sweep: '自动提炼', autosave: '自动保存', backfill: '回填', ingest: '手动提炼',
+  migrated: '迁移导入', query: '问答', test: '测试',
+}
+
+function sourceLabel(source) {
+  return SOURCE_LABEL[source] || source || '手动'
+}
+
+function ScopeChip(props) {
+  const meta = SCOPE_META[props.scope]
+  if (!meta) return null
+  return h(Chip, { tone: meta.tone, title: '可见范围：' + props.title },
+    h(Icon, { name: meta.icon, size: 9 }), meta.label)
+}
+
+/**
+ * A memory row.
+ *
+ * The old row put eight equal-weight buttons under every memory, which made
+ * a list of memories read as a wall of buttons. Here the content leads, two
+ * frequent actions sit beside it as quiet icon buttons, and everything else
+ * (page, transcript, scope, about, delete) moves into one overflow menu that
+ * is only open for one row at a time.
+ */
+function MemoryRow(props) {
   const row = props.row
-  const editing = props.editingId === row.id
-  return h('div', { style: S.gcard },
+  const pending = props.pending === row.id
+  const menuOpen = props.menuFor === row.id
+  const selected = Boolean(props.selected && props.selected[row.id])
+  // Callback refs, not useRef: the placement effect has to run on the real DOM
+  // node, and a callback ref fires exactly when React attaches or detaches it.
+  const [menuNode, setMenuNode] = useState(null)
+  const [moreNode, setMoreNode] = useState(null)
+  const [menuPos, setMenuPos] = useState(null)
+
+  // The menu is a fixed layer placed from the button's measured position.
+  // Rendering it inside the row (position:absolute) broke in two ways: the
+  // panel body scrolls, so it was clipped at the bottom edge, and the document
+  // click handler that closes it also fired on clicks inside the modal - the
+  // user had to click twice to act.
+  useEffect(function () {
+    if (!menuOpen) { setMenuPos(null); return }
+    const place = function () {
+      const button = moreNode
+      if (!button || typeof button.getBoundingClientRect !== 'function') return
+      const rect = button.getBoundingClientRect()
+      const height = (row.scope === 'global' ? 4 : 5) * 30 + 10
+      const below = rect.bottom + 4
+      const openUp = below + height > window.innerHeight
+      setMenuPos({
+        top: openUp ? Math.max(8, rect.top - height - 4) : below,
+        right: Math.max(8, window.innerWidth - rect.right),
+      })
+    }
+    place()
+    window.addEventListener('scroll', place, true)
+    window.addEventListener('resize', place)
+    return function () {
+      window.removeEventListener('scroll', place, true)
+      window.removeEventListener('resize', place)
+    }
+  }, [menuOpen, moreNode])
+  // A click inside the menu must not reach the document-level "close" rule.
+  useEffect(function () {
+    if (!menuOpen) return undefined
+    const node = menuNode
+    if (!node) return undefined
+    const stop = function (event) { event.stopPropagation() }
+    node.addEventListener('mousedown', stop)
+    return function () { node.removeEventListener('mousedown', stop) }
+  }, [menuOpen, menuNode])
+
+  const actions = []
+  if (props.onPage) actions.push({ key: 'page', label: '页面', icon: 'file', run: function () { props.onPage(row.id) } })
+  if (props.onTranscript) actions.push({ key: 'raw', label: '原文', icon: 'history', run: function () { props.onTranscript(row.id) } })
+  if (row.scope !== 'project') {
+    actions.push({ key: 'toProject', label: '提升为项目级', icon: 'arrowUp', run: function () { props.onPromote(row.id, 'project') } })
+  }
+  if (row.scope !== 'global') {
+    actions.push({ key: 'toGlobal', label: '提升为全局', icon: 'arrowUp', run: function () { props.onPromote(row.id, 'global') } })
+  }
+  actions.push({
+    key: 'about',
+    label: row.about === 'agent' ? '改为关于我' : '记为助手笔记',
+    icon: row.about === 'agent' ? 'user' : 'bot',
+    run: function () { props.onAbout(row.id, row.about === 'agent' ? 'user' : 'agent') },
+  })
+  actions.push({ key: 'delete', label: pending ? '再次点击确认删除' : '删除', icon: 'trash', danger: true, run: function () { props.onRemove(row.id) } })
+
+  return h('div', {
+    className: 'mem0-row',
+    style: Object.assign({}, S.row, selected ? { background: T.accentSoft } : null, {
+      position: 'relative', paddingLeft: '10px',
+    }),
+  },
     h('div', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start' } },
       h('input', {
-        type: 'checkbox', checked: !!props.selected, title: '选择',
+        type: 'checkbox', checked: selected, title: '选择这条记忆',
+        onClick: function (e) { e.stopPropagation() },
         onChange: function () { props.onSelect(row.id) },
-        style: { marginTop: '4px', cursor: 'pointer', accentColor: C.blue, width: '14px', height: '14px' },
+        style: { marginTop: '3px', cursor: 'pointer', accentColor: T.accent, width: '13px', height: '13px', flex: 'none' },
       }),
-      h('div', { style: { flex: 1, minWidth: 0 } },
-    editing
-      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-          h('textarea', {
-            style: S.editor, value: props.draft,
-            onChange: function (e) { props.onDraft(e.target.value) },
-          }),
-          h('div', { style: S.actions },
-            h('button', { style: S.tiny, onClick: props.onCancel }, '取消'),
-            h('button', { style: S.tiny, onClick: props.onSave }, '保存')
-          )
-        )
-      : h('div', { style: S.text }, highlight(row.memory, props.query))
-      )
-    ),
-    editing ? null : h('div', { style: S.meta }, h('span', null, row.source || '手动'), h('span', null, String(row.created_at || '').slice(0, 10))),
-    editing ? null : h('div', { style: S.actions },
-      h('button', { style: S.tiny, onClick: function () { props.onEdit(row) } }, '编辑'),
-      h('button', {
-        style: props.pending === row.id ? Object.assign({}, S.tiny, S.danger) : S.tiny,
-        onClick: function () { props.onRemove(row.id) },
-      }, props.pending === row.id ? '确认删除？' : '删除')
-    )
-  )
+      h('div', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' } },
+        h('div', { style: S.text }, highlight(row.memory, props.query)),
+        h('div', { style: S.meta },
+          h(ScopeChip, { scope: row.scope }),
+          h('span', null, sourceLabel(row.source)),
+          h('span', { style: { opacity: 0.5 } }, '·'),
+          h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, String(row.created_at || '').slice(0, 10)),
+          row.about === 'agent' ? h(Chip, { tone: 'neutral' }, '助手笔记') : null,
+          row.strength !== undefined && row.recalled
+            ? h(Chip, { tone: 'neutral', title: '遗忘曲线强度，越接近 1 越新鲜' }, '强度 ' + row.strength)
+            : null)),
+      h('div', { style: { display: 'flex', gap: '2px', flex: 'none', alignItems: 'center' } },
+        h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', title: '编辑这条记忆', onClick: function () { props.onEdit(row) } }),
+        h(Button, {
+          kind: 'ghost', size: 'xs', icon: 'copy', title: '复制内容',
+          onClick: function () { try { navigator.clipboard.writeText(String(row.memory)) } catch (error) { void error } },
+        }),
+        h(Button, {
+          kind: 'ghost', size: 'xs', title: '更多操作', icon: 'sliders',
+          ref: setMoreNode,
+          style: menuOpen ? { background: T.surfaceActive, color: T.text } : null,
+          onClick: function (e) { e.stopPropagation(); props.onMenu(menuOpen ? '' : row.id) },
+        }))),
+    menuOpen
+      ? h('div', {
+          ref: setMenuNode,
+          role: 'menu',
+          className: 'mem0-menu',
+          style: {
+            position: 'fixed',
+            top: menuPos ? menuPos.top : -9999,
+            right: menuPos ? menuPos.right : 8,
+            visibility: menuPos ? 'visible' : 'hidden',
+            zIndex: 60, minWidth: '168px',
+            padding: '4px', borderRadius: '10px', border: '1px solid ' + T.borderStrong,
+            background: T.raised, boxShadow: T.shadowMd,
+          },
+        }, actions.map(function (action) {
+          return h('button', {
+            key: action.key, type: 'button', role: 'menuitem', className: 'mem0-ghostrow',
+            onMouseDown: function (e) { e.preventDefault() },
+            onClick: function (e) {
+              e.stopPropagation()
+              props.onMenu('')
+              action.run()
+            },
+            style: {
+              display: 'flex', alignItems: 'center', gap: '7px', width: '100%', height: '27px',
+              padding: '0 8px', border: 'none', borderRadius: '6px', background: 'transparent',
+              color: action.danger ? T.danger : T.textSoft, fontSize: '11.5px',
+              fontFamily: 'inherit', cursor: 'pointer', textAlign: 'left',
+            },
+          }, h(Icon, { name: action.icon, size: 11 }), action.label)
+        }))
+      : null)
 }
 
 function AssistView(props) {
   const { cards, titles, project, currentSession, onConfigure } = props
   return h('div', null,
-    h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '12px' } },
-      h('span', { style: S.hint }, cards.length + ' 个定制助理 · 点击卡片即可编辑人设与专属记忆')
-    ),
+    h('div', { style: { display: 'flex', gap: '7px', alignItems: 'center', margin: '2px 0 10px' } },
+      h(Icon, { name: 'sparkles', size: 12, style: { color: T.dim } }),
+      h('span', { style: S.hint }, cards.length + ' 个定制助理 · 点击卡片即可编辑人设与专属记忆')),
     h('div', { style: S.grid },
       cards.map(function (item) {
         const title = sessionLabel(item, titles)
@@ -339,60 +914,49 @@ function AssistView(props) {
         const isCurrent = item.id === currentSession
         return h('div', {
           key: item.id,
-          style: Object.assign({}, S.assistCard, { cursor: 'pointer', userSelect: 'none' }, isCurrent ? {
-            borderColor: C.blueBorder,
-            background: 'rgba(79, 128, 255, 0.04)',
-            boxShadow: '0 2px 12px rgba(79, 128, 255, 0.08)'
+          className: 'mem0-card-hover',
+          style: Object.assign({}, S.assistCard, { cursor: 'pointer', userSelect: 'none', transition: 'border-color .15s ease, box-shadow .15s ease, transform .15s ease' }, isCurrent ? {
+            borderColor: T.accentLine,
+            background: T.accentSoft,
           } : {}),
           onClick: function () { onConfigure(item.id) },
         },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-            isCurrent
-              ? h('span', { style: { width: 7, height: 7, borderRadius: '50%', background: C.green, boxShadow: '0 0 6px ' + C.green, flex: 'none' }, title: '当前会话' })
-              : null,
-            h('span', { style: { fontSize: '13px', fontWeight: 650, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', letterSpacing: '-0.01em' } }, title),
-            h('span', { style: S.pill }, total + ' 条')
-          ),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+            h(Icon, { name: 'bot', size: 13, style: { color: isCurrent ? T.success : T.dim } }),
+            h('span', { style: { fontSize: '12.5px', fontWeight: 640, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', letterSpacing: '-0.01em' } }, title),
+            isCurrent ? h(Chip, { tone: 'success' }, '当前') : null,
+            h(Chip, { tone: 'neutral' }, total + ' 条')),
           h('div', { style: S.meta },
-            h('span', { style: { opacity: 0.85, fontWeight: 500 } }, item.project || '未标注'),
-            h('span', null, '·'),
-            h('span', null, '我 ' + item.userCount),
-            h('span', null, '·'),
-            h('span', null, '助手 ' + item.agentCount)
-          ),
-          h('div', { style: {
-            fontSize: '11.5px', opacity: 0.85, lineHeight: 1.5, minHeight: '26px',
-            padding: '5px 8px', borderRadius: '6px',
-            background: 'rgba(128, 128, 128, 0.05)',
-            borderLeft: '2.5px solid ' + C.blue,
-            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'
-          } },
-            '🎭 人设：' + item.personaHint
-          ),
-          h('div', { style: S.actions },
-            h('button', {
-              style: Object.assign({}, S.tiny, {
-                padding: '4px 12px',
-                fontWeight: 550,
-                color: C.blue,
-                borderColor: C.blueBorder,
-                background: 'rgba(79, 128, 255, 0.06)'
-              }),
+            h(Chip, { tone: 'neutral', icon: 'folder' }, item.project || '未标注'),
+            h('span', null, '关于我 ' + item.userCount),
+            h('span', { style: { opacity: 0.45 } }, '·'),
+            h('span', null, '笔记 ' + item.agentCount)),
+          h('div', {
+            style: {
+              fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55, minHeight: '24px',
+              padding: '5px 9px', borderRadius: '7px', background: T.sunken,
+              borderLeft: '2.5px solid ' + T.accent,
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            },
+            title: item.personaHint,
+          }, item.personaHint || '（未填写人设摘要）'),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+            h(Button, {
+              kind: 'ghost', size: 'xs', icon: 'edit',
               onClick: function (e) {
                 e.stopPropagation()
                 onConfigure(item.id)
-              }
-            }, '编辑人设')
-          )
-        )
-      })
-    )
-  )
+              },
+            }, '编辑人设')))
+      })))
 }
 
 function SessionsView(props) {
   const { sessions, titles, counts, onIngest, ingesting, currentSession, onConfigure } = props
   const currentProject = (sessions.filter(function (item) { return item.id === currentSession })[0] || {}).project || ''
+  // Every hook must run before any early return. The hook is declared first so
+  // the derived lists below may read it; a return (or throw) placed before a
+  // hook would change the hook order between renders and React rejects the tree.
   const [project, setProject] = useState(currentProject)
   const byProject = {}
   for (const session of sessions) {
@@ -405,6 +969,7 @@ function SessionsView(props) {
     return sum(byProject[b]) - sum(byProject[a])
   })
   const names = project ? allNames.filter(function (name) { return name === project }) : allNames
+
   return h('div', null,
     h('div', { style: { display: 'flex', gap: '8px', marginBottom: '12px' } },
       h('select', {
@@ -423,9 +988,9 @@ function SessionsView(props) {
       const list = byProject[name]
       return h('div', { key: name, style: { marginBottom: '14px' } },
         h('div', { style: S.groupHead },
-          h('span', { style: Object.assign({}, S.dot, { background: C.green }) }),
+          h(Icon, { name: 'folder', size: 12, style: { color: T.success } }),
           h('span', { style: S.groupName }, name),
-          h('span', { style: S.pill }, list.length + ' 个会话 · ' + list.reduce(function (n, s) { return n + s.count }, 0) + ' 条记忆')
+          h(Chip, { tone: 'neutral' }, list.length + ' 个会话 · ' + list.reduce(function (n, s) { return n + s.count }, 0) + ' 条记忆')
         ),
         h('div', { style: S.card },
           list.map(function (session, index) {
@@ -433,23 +998,25 @@ function SessionsView(props) {
             const when = new Date(session.modified * 1000)
             return h('div', {
               key: session.id,
+              className: 'mem0-row',
               style: Object.assign({}, index === 0 ? Object.assign({}, S.row, { borderTop: 'none' }) : S.row, { cursor: 'pointer' }),
               onClick: function () { if (onConfigure) onConfigure(session.id) },
             },
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-                session.live ? h('span', { style: { width: 6, height: 6, borderRadius: '50%', background: C.green, flex: 'none' }, title: '进行中' }) : null,
-                h('span', { style: { fontSize: '12.5px', fontWeight: 560, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, title),
-                h('span', { style: S.pill }, session.count + ' 条'),
-                h('button', {
-                  style: S.tiny,
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
+                h(Icon, { name: 'message', size: 11, style: { color: session.live ? T.success : T.faint } }),
+                h('span', { style: { fontSize: '12.3px', fontWeight: 560, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, title),
+                session.live ? h(Chip, { tone: 'success' }, '进行中') : null,
+                h(Chip, { tone: 'neutral' }, session.count + ' 条'),
+                h(Button, {
+                  kind: 'ghost', size: 'xs', icon: 'gear',
                   onClick: function (e) {
                     e.stopPropagation()
                     if (onConfigure) onConfigure(session.id)
                   }
                 }, '配置'),
                 session.count === 0
-                  ? h('button', {
-                      style: S.tiny,
+                  ? h(Button, {
+                      kind: 'ghost', size: 'xs', icon: 'sparkles',
                       disabled: ingesting === session.id,
                       onClick: function (e) {
                         e.stopPropagation()
@@ -460,7 +1027,9 @@ function SessionsView(props) {
               ),
               h('div', { style: S.meta },
                 h('span', { style: S.mono }, session.id.replace('session-', '').slice(0, 12)),
-                h('span', null, when.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))
+                h('span', null, when.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })),
+                h('span', null, '·'),
+                h('span', null, session.project || '未标注项目')
               )
             )
           })
@@ -518,6 +1087,8 @@ function AddDialog(props) {
     if (!session && props.currentSession) setSession(props.currentSession)
   }, [props.currentSession, session])
 
+  useEscape(props.onClose)
+
   const save = useCallback(function () {
     if (!text.trim()) return
     setError('')
@@ -545,109 +1116,321 @@ function AddDialog(props) {
     })
   }, [text, scope, about, project, session, props])
 
-  return h('div', { style: S.overlay, onClick: function () { props.onClose() } },
-    h('div', { style: Object.assign({}, S.modal, { width: 'min(520px, 92vw)' }), onClick: function (e) { e.stopPropagation() } },
-      h('div', { style: S.modalHead },
-        h('h3', { style: S.modalTitle }, '新建记忆'),
-        h('span', { style: S.spacer }),
-        h('button', { style: S.btn, onClick: function () { props.onClose() } }, '关闭')
-      ),
-      h('div', { style: S.modalBody },
+  // Scope explains itself: "where will this be visible" is the only thing a
+  // person actually has to decide here, so it is a labelled control group
+  // instead of a bare dropdown.
+  const scopeNote = {
+    session: session ? '只属于当前会话；落盘时沿用该会话所在的项目。' : '当前没有打开中的会话，无法写入会话级记忆。',
+    project: '本项目所有会话都能看到。',
+    global: '所有项目都能看到，适合身份、语言、机器配置这类通用事实。',
+  }[scope]
+
+  return h(Modal, {
+    title: '新建记忆', icon: 'sparkles', label: '新建记忆',
+    style: { width: 'min(540px, 94vw)' }, onClose: props.onClose,
+  },
         h('div', { style: S.section },
-          h('textarea', {
-            style: Object.assign({}, S.textarea, { minHeight: '110px' }),
+          h(Textarea, {
+            style: { minHeight: '104px' },
             value: text,
             placeholder: '写一条值得长期记住的事实，例如：生产服务器是 10.110.62.106。',
+            autoFocus: true,
             onChange: function (e) { setText(e.target.value) },
-          })
-        ),
+            onKeyDown: function (e) {
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save()
+            },
+          }),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+            h('span', { style: S.hint }, 'Ctrl + Enter 保存'),
+            h('span', { style: S.spacer }),
+            h('span', { style: Object.assign({}, S.hint, { fontVariantNumeric: 'tabular-nums' }) }, text.trim().length + ' 字'))),
+
         h('div', { style: S.section },
-          h('div', { style: S.sectionRow },
-            h('select', { style: S.select, value: scope, onChange: function (e) { setScope(e.target.value) } },
-              h('option', { value: 'session' }, '仅本会话'),
-              h('option', { value: 'project' }, '本项目'),
-              h('option', { value: 'global' }, '全局')
-            ),
-            // Always offer a project when one is required: on an empty vault
-            // props.projects is empty, and hiding the control left the user
-            // unable to save a project-level memory at all.
-            scope === 'project'
-              ? (props.projects.length
-                ? h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) } },
-                    props.projects.map(function (name) { return h('option', { key: name, value: name }, name) })
-                  )
-                : h('input', {
-                    style: S.input, value: project, placeholder: '项目名，如 dsh-mem0-memory-hub',
-                    onChange: function (e) { setProject(e.target.value) },
-                  }))
-              : null,
-            h('select', { style: S.select, value: about, onChange: function (e) { setAbout(e.target.value) } },
-              h('option', { value: 'user' }, '关于我'),
-              h('option', { value: 'agent' }, '关于助手')
-            )
-          ),
-          h('div', { style: S.hint }, '「关于助手」会原文入库，不经过提炼。'),
-          scope === 'session'
-            ? h('div', { style: S.hint }, session
-                ? '这条记忆只属于当前会话，落盘时沿用该会话所在的项目。'
-                : '当前没有打开中的会话，无法写入会话级记忆。')
-            : null
-        ),
-        error
-          ? h('div', {
-              style: {
-                fontSize: '12px', color: '#ef4444', lineHeight: 1.5,
-                background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.35)',
-                borderRadius: '8px', padding: '8px 10px', wordBreak: 'break-word',
-              },
-            }, error)
-          : null,
-        h('div', { style: S.sectionRow },
+          h('div', { style: S.sectionTitle }, '保存到'),
+          h(Segmented, {
+            value: scope,
+            onChange: setScope,
+            style: { width: '100%' },
+            options: [
+              { value: 'session', label: '仅本会话', icon: 'message' },
+              { value: 'project', label: '本项目', icon: 'folder' },
+              { value: 'global', label: '全局', icon: 'globe' },
+            ],
+          }),
+          h('div', { style: S.hint }, scopeNote),
+          // Always offer a project when one is required: on an empty vault
+          // props.projects is empty, and hiding the control left the user
+          // unable to save a project-level memory at all.
+          scope === 'project'
+            ? (props.projects.length
+              ? h('select', { style: S.selectWide, value: project, onChange: function (e) { setProject(e.target.value) } },
+                  props.projects.map(function (name) { return h('option', { key: name, value: name }, name) })
+                )
+              : h('input', {
+                  style: Object.assign({}, S.input, { width: '100%', height: '32px' }),
+                  value: project, placeholder: '项目名，如 dsh-mem0-memory-hub',
+                  onChange: function (e) { setProject(e.target.value) },
+                }))
+            : null),
+
+        h('div', { style: S.section },
+          h('div', { style: S.sectionTitle }, '关于谁'),
+          h(Segmented, {
+            value: about,
+            onChange: setAbout,
+            style: { width: '100%' },
+            options: [
+              { value: 'user', label: '关于我（事实与偏好）', icon: 'user' },
+              { value: 'agent', label: '助手自己的笔记', icon: 'bot' },
+            ],
+          }),
+          h('div', { style: S.hint }, '「关于我」会经过模型提炼；「助手笔记」原文入库，写什么存什么。')),
+
+        error ? h(ErrorBox, null, error) : null,
+
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', paddingTop: '2px' } },
           h('span', { style: S.spacer }),
-          h('button', { style: S.btnPrimary, onClick: save }, busy ? '保存中…' : '保存')
-        )
-      )
-    )
-  )
+          h(Button, { onClick: function () { props.onClose() } }, '取消'),
+          h(Button, { kind: 'primary', icon: 'check', disabled: busy, onClick: save }, busy ? '保存中…' : '保存记忆')))
 }
 
+/**
+ * Textarea with the shared look. Kept as a component so the style, the resize
+ * behaviour and the focus ring stay identical everywhere one is used.
+ */
+function Textarea(props) {
+  return h('textarea', {
+    className: 'mem0-scroll',
+    style: Object.assign({}, S.textarea, props.style || {}),
+    value: props.value === undefined ? '' : props.value,
+    placeholder: props.placeholder,
+    onChange: props.onChange,
+    onKeyDown: props.onKeyDown,
+    autoFocus: props.autoFocus,
+  })
+}
+
+/**
+ * Memory detail drawer.
+ *
+ * The settings pane used to "edit" a memory in place with the same controls
+ * that were needed to read it, so any edit meant losing the overview. The
+ * drawer keeps the memory in context and groups what can change about it:
+ * text, visibility, whose memory it is - plus its provenance.
+ */
+function MemoryDrawer(props) {
+  const row = props.row
+  const [text, setText] = useState(String((row && row.memory) || ''))
+  const [scope, setScope] = useState((row && row.scope) || 'project')
+  const [about, setAbout] = useState((row && row.about) || 'user')
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [confirming, setConfirming] = useState(false)
+
+  useEscape(props.onClose)
+
+  const dirty = row && (text !== String(row.memory || '') || scope !== row.scope || about !== (row.about || 'user'))
+
+  const saveAll = useCallback(function () {
+    if (!row) return
+    setBusy(true)
+    setError('')
+    const body = { id: row.id }
+    if (text !== String(row.memory || '')) body.text = text
+    if (scope !== row.scope) body.scope = scope
+    if (about !== (row.about || 'user')) body.about = about
+    if (!body.text && !body.scope && !body.about) { setBusy(false); setMessage('没有改动'); return }
+    post('/set', body).then(function (res) {
+      setBusy(false)
+      if (!res || !res.ok) { setError((res && res.error) || '保存失败'); return }
+      setMessage('已保存')
+      if (props.onChanged) props.onChanged()
+    })
+  }, [row, text, scope, about, props])
+
+  const removeIt = useCallback(function () {
+    if (!confirming) { setConfirming(true); return }
+    setBusy(true)
+    post('/delete', { ids: [row.id] }).then(function () {
+      setBusy(false)
+      if (props.onChanged) props.onChanged()
+      props.onClose()
+    })
+  }, [confirming, row, props])
+
+  if (!row) return null
+  return h(Modal, {
+    title: '记忆详情', icon: 'edit', label: '记忆详情',
+    style: { width: 'min(620px, 94vw)' }, onClose: props.onClose,
+  },
+        h('div', { style: S.section },
+          h('div', { style: S.sectionTitle }, '内容'),
+          h(Textarea, {
+            value: text, autoFocus: true, style: { minHeight: '118px' },
+            onChange: function (e) { setText(e.target.value) },
+          })),
+        h('div', { style: S.section },
+          h('div', { style: S.sectionTitle }, '可见范围'),
+          h(Segmented, {
+            value: scope, onChange: setScope, style: { width: '100%' },
+            options: [
+              { value: 'session', label: '仅本会话', icon: 'message' },
+              { value: 'project', label: '本项目', icon: 'folder' },
+              { value: 'global', label: '全局', icon: 'globe' },
+            ],
+          })),
+        h('div', { style: S.section },
+          h('div', { style: S.sectionTitle }, '关于谁'),
+          h(Segmented, {
+            value: about, onChange: setAbout, style: { width: '100%' },
+            options: [
+              { value: 'user', label: '关于我', icon: 'user' },
+              { value: 'agent', label: '助手笔记', icon: 'bot' },
+            ],
+          })),
+        h('div', {
+          style: {
+            display: 'flex', flexDirection: 'column', gap: '4px', padding: '9px 11px',
+            borderRadius: '9px', background: T.sunken, border: '1px solid ' + T.border,
+          },
+        },
+          h('div', { style: S.meta },
+            h('span', null, '来源 ' + sourceLabel(row.source)),
+            row.created_at ? h('span', null, '· 创建 ' + String(row.created_at).slice(0, 16)) : null,
+            row.updated_at ? h('span', null, '· 更新 ' + String(row.updated_at).slice(0, 16)) : null),
+          row.project ? h('div', { style: S.meta }, h('span', { style: S.mono }, '项目 ' + row.project)) : null,
+          h('div', { style: S.meta }, h('span', { style: Object.assign({}, S.mono, { wordBreak: 'break-all' }) }, 'id ' + row.id))),
+        error ? h(ErrorBox, null, error) : null,
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+          h(Button, {
+            kind: 'ghost', size: 'sm', icon: 'copy',
+            onClick: function () { try { navigator.clipboard.writeText(text); setMessage('已复制') } catch (e) { void e } },
+          }, '复制'),
+          h(Button, {
+            kind: 'danger', size: 'sm', icon: 'trash', confirming: confirming, disabled: busy,
+            onClick: removeIt,
+          }, confirming ? '确认删除？' : '删除'),
+          h('span', { style: S.spacer }),
+          message ? h('span', { style: S.notice }, h(Icon, { name: 'check', size: 11 }), message) : null,
+          h(Button, { kind: 'primary', disabled: busy || !dirty, onClick: saveAll }, busy ? '保存中…' : '保存改动')))
+}
+
+/**
+ * A short list of memories with a quick-add box.
+ *
+ * Used for "关于我" / "关于助手笔记", where the point is to write one more fact
+ * without leaving the pane. Reading and editing happens here too - the drawer
+ * is only opened when a row is actually clicked.
+ */
 function MemoryGroup(props) {
   const list = props.items
-  return h('div', { style: S.section },
-    h('div', { style: S.sectionRow },
-      h('span', { style: S.sectionTitle }, props.title),
-      h('span', { style: S.pill }, list.length + ' 条'),
-      h('span', { style: S.hint }, props.hint)
-    ),
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '7px' } },
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+      h(Icon, { name: props.icon || 'layers', size: 12, style: { color: T.dim } }),
+      h('span', { style: { fontSize: '12px', fontWeight: 600 } }, props.title),
+      h(Chip, { tone: 'neutral' }, list.length + ' 条'),
+      h('span', { style: S.spacer }),
+      h('span', { style: S.hint }, props.hint)),
     list.length
-      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '160px', overflowY: 'auto' } },
+      ? h('div', { className: 'mem0-scroll', style: { display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '190px', overflowY: 'auto' } },
           list.map(function (item) {
-            return h('div', { key: item.id, style: S.memRow },
-              h('span', { style: { flex: 1, minWidth: 0, fontSize: '12px', lineHeight: 1.5, wordBreak: 'break-word' } }, item.memory),
-              h('button', { style: S.tiny, onClick: function () { props.onRemove(item.id) } }, '✕')
-            )
-          })
-        )
-      : h('div', { style: S.hint }, '还没有'),
-    h('div', { style: S.sectionRow },
+            return h('div', { key: item.id, className: 'mem0-row', style: Object.assign({}, S.memRow, { alignItems: 'center' }) },
+              h('span', { style: { flex: 1, minWidth: 0, fontSize: '12px', lineHeight: 1.55, wordBreak: 'break-word' } }, item.memory),
+              h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', title: '编辑', onClick: function () { props.onEdit(item) } }),
+              h(Button, { kind: 'ghost', size: 'xs', icon: 'x', title: '删除', onClick: function () { props.onRemove(item.id) } }))
+          }))
+      : h('div', { style: Object.assign({}, S.hint, { padding: '10px 11px', borderRadius: '8px', background: T.sunken, border: '1px dashed ' + T.border }) },
+          props.emptyText || '还没有'),
+    h('div', { style: { display: 'flex', gap: '6px' } },
       h('input', {
-        style: Object.assign({}, S.textarea, { minHeight: '0', padding: '6px 9px', flex: 1 }),
+        className: 'mem0-scroll',
+        style: Object.assign({}, S.input, { height: '30px' }),
         placeholder: props.placeholder,
         value: props.draft,
         onChange: function (e) { props.onDraft(e.target.value) },
         onKeyDown: function (e) { if (e.key === 'Enter') props.onAdd() },
       }),
-      h('button', { style: S.btn, onClick: props.onAdd }, '添加')
-    )
-  )
+      h(Button, { icon: 'plus', disabled: !String(props.draft || '').trim(), onClick: props.onAdd }, '添加')))
 }
 
+/* --- settings workbench: small presentational blocks ---------------------- */
+
+/** Section title + description + optional right-aligned actions. */
+function Card(props) {
+  return h('div', {
+    style: {
+      border: '1px solid ' + T.border, borderRadius: '12px', background: T.surface,
+      padding: '13px 14px', display: 'flex', flexDirection: 'column', gap: '10px',
+    },
+  },
+    h(SectionHead, { title: props.title, hint: props.hint, actions: props.actions }),
+    props.children)
+}
+
+/** Left rail entry in the settings workbench. */
+function NavItem(props) {
+  const on = props.active
+  return h('button', {
+    type: 'button', className: 'mem0-btn',
+    onClick: props.onClick,
+    style: {
+      display: 'flex', alignItems: 'center', gap: '7px', width: '100%', padding: '7px 9px',
+      borderRadius: '8px', border: '1px solid ' + (on ? T.accentLine : 'transparent'),
+      background: on ? T.accentSoft : 'transparent',
+      color: on ? T.accent : T.textSoft, fontSize: '12px', fontWeight: on ? 620 : 520,
+      fontFamily: 'inherit', cursor: 'pointer', textAlign: 'left',
+    },
+  },
+    h(Icon, { name: props.icon, size: 13 }),
+    h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, props.label),
+    props.badge ? h('span', {
+      style: Object.assign({}, S.mono, {
+        fontSize: '10px', padding: '0 5px', height: '15px', lineHeight: '15px', borderRadius: '999px',
+        background: on ? T.surface : T.sunken, color: on ? T.accent : T.faint,
+      }),
+    }, String(props.badge)) : null)
+}
+
+/** A collapsible block of read-only memories the session can see. */
+function VisibleBlock(props) {
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+      h(Icon, { name: props.icon, size: 11, style: { color: T.faint } }),
+      h('span', { style: { fontSize: '11.5px', fontWeight: 600, color: T.textSoft } }, props.title),
+      h(Chip, { tone: 'neutral' }, props.items.length + ' 条')),
+    props.items.length
+      ? h('div', { className: 'mem0-scroll', style: { display: 'flex', flexDirection: 'column', gap: '3px', maxHeight: '150px', overflowY: 'auto' } },
+          props.items.map(function (item) {
+            return h('div', { key: item.id, style: Object.assign({}, S.memRow, { alignItems: 'center', padding: '5px 9px' }) },
+              h('span', { style: { flex: 1, minWidth: 0, fontSize: '11.5px', lineHeight: 1.5, wordBreak: 'break-word', color: T.textSoft } }, item.memory),
+              item.session
+                ? h('span', { style: Object.assign({}, S.mono, { color: T.faint }) }, '…' + (item.session || '').replace('session-', '').slice(-6))
+                : null)
+          }))
+      : h('div', { style: S.hint }, '没有'))
+}
+
+/**
+ * Settings, as a workbench.
+ *
+ * The previous version was one very long modal: session picker, two personas,
+ * two memory lists, storage backend, embeddings, cleanup, backfill and the
+ * global persona, all stacked with divider rules. Everything was reachable and
+ * nothing was findable. This splits it into six panes behind a left rail, so
+ * each pane is short enough to read in one glance and the danger zone is never
+ * one scroll away from a text field.
+ *
+ * Every endpoint, payload and request body is unchanged - this is a view
+ * rewrite only.
+ */
 function Settings(props) {
   const initialPreset = useMemo(function () {
     if (!props.initialSession) return null
     return props.sessions.filter(function (item) { return item.id === props.initialSession })[0] || null
   }, [props.initialSession, props.sessions])
 
+  const [tab, setTab] = useState(initialPreset ? 'assistant' : 'overview')
   const [project, setProject] = useState((initialPreset && initialPreset.project) || (props.sessions[0] || {}).project || '')
   const [session, setSession] = useState(props.initialSession || (props.sessions[0] || {}).id || '')
   const [currentSession, setCurrentSession] = useState('')
@@ -656,8 +1439,6 @@ function Settings(props) {
   const [autoCapture, setAutoCapture] = useState(true)
   const [notice, setNotice] = useState('')
   const [globalPersona, setGlobalPersona] = useState('')
-  const [showGlobal, setShowGlobal] = useState(false)
-  const [showAdvanced, setShowAdvanced] = useState(false)
   const [showScope, setShowScope] = useState(false)
   const [gcNotice, setGcNotice] = useState('')
   const [memories, setMemories] = useState([])
@@ -675,7 +1456,10 @@ function Settings(props) {
   const [storage, setStorage] = useState(null)
   const [storageMsg, setStorageMsg] = useState('')
   const [migrating, setMigrating] = useState(false)
+  const [drawerRow, setDrawerRow] = useState(null)
   const deletedMemories = useRef(new Set())
+
+  useEscape(props.onClose, drawerRow ? false : true)
 
   const grouped = useMemo(function () {
     const map = {}
@@ -905,286 +1689,357 @@ function Settings(props) {
   }
 
   const pickedSession = props.sessions.filter(function (item) { return item.id === session })[0]
+  const hasSession = Boolean(pickedSession)
+  const userMemories = memories.filter(function (item) { return (item.about || 'user') === 'user' })
+  const agentMemories = memories.filter(function (item) { return item.about === 'agent' })
 
-  return h('div', { style: S.overlay, onClick: function () { props.onClose() } },
-    h('div', { style: S.modal, onClick: function (e) { e.stopPropagation() } },
-      h('div', { style: S.modalHead },
-        h('h3', { style: S.modalTitle }, '设置'),
-        h('span', { style: S.spacer }),
-        h('button', { style: S.btn, onClick: function () { props.onClose() } }, '关闭')
-      ),
-      h('div', { style: S.modalBody },
+  // --- session picker, shared by every pane that is about one session ------
+  const sessionPicker = h('div', { style: { display: 'flex', gap: '7px', flexWrap: 'wrap' } },
+    h('select', {
+      style: Object.assign({}, S.selectWide, { flex: '1 1 150px', width: 'auto' }),
+      value: project,
+      onChange: function (e) { setProject(e.target.value) },
+    },
+      h('option', { value: '' }, '选择项目…'),
+      grouped.map(function (group) {
+        return h('option', { key: group.name, value: group.name }, group.name + '（' + group.items.length + '）')
+      })
+    ),
+    h('select', {
+      style: Object.assign({}, S.selectWide, { flex: '1 1 220px', width: 'auto' }),
+      value: session,
+      onChange: function (e) { setSession(e.target.value) },
+    },
+      h('option', { value: '' }, '选择会话…'),
+      projectSessions.map(function (item) {
+        return h('option', { key: item.id, value: item.id }, (item.id === currentSession ? '● ' : '') + label(item))
+      })
+    ))
 
-        h('div', { style: S.section },
-          h('div', { style: S.sectionTitle }, '会话'),
-          h('div', { style: { display: 'flex', gap: '8px' } },
-            h('select', {
-              style: Object.assign({}, S.selectWide, { flex: '0 0 40%' }),
-              value: project,
-              onChange: function (e) { setProject(e.target.value) },
-            },
-              h('option', { value: '' }, '选择项目…'),
-              grouped.map(function (group) {
-                return h('option', { key: group.name, value: group.name }, group.name + '（' + group.items.length + '）')
-              })
-            ),
-            h('select', {
-              style: Object.assign({}, S.selectWide, { flex: 1 }),
-              value: session,
-              onChange: function (e) { setSession(e.target.value) },
-            },
-              h('option', { value: '' }, '选择会话…'),
-              projectSessions.map(function (item) {
-                return h('option', { key: item.id, value: item.id }, (item.id === currentSession ? '● ' : '') + label(item))
-              })
-            )
-          ),
-          pickedSession
-            ? h('div', { style: S.hint },
-                (pickedSession.id === currentSession ? '● 当前会话 · ' : '') +
-                '上次活动 ' + new Date(pickedSession.modified * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) +
-                ' · ' + pickedSession.count + ' 条记忆 · ' + sessionLabel(pickedSession, props.titles))
-            : h('div', { style: S.hint }, '先选项目，再选会话')
-        ),
-
-        h('div', { style: S.section },
-          h('div', { style: S.sectionTitle }, '人设'),
-          h('textarea', {
-            style: S.textarea, value: persona, placeholder: '这个会话里助手是谁、什么语气、边界在哪…',
-            onChange: function (e) { setPersona(e.target.value) },
-          })
-        ),
-
-        h('div', { style: S.section },
-          h('div', { style: S.sectionTitle }, '指令'),
-          h('textarea', {
-            style: S.textarea, value: instructions, placeholder: '必须遵守的规则，例如：先给结论；只改我点名的文件…',
-            onChange: function (e) { setInstructions(e.target.value) },
-          })
-        ),
-
-        h('div', { style: S.sectionRow },
-          notice ? h('span', { style: S.notice }, notice) : null,
-          h('span', { style: S.spacer }),
-          h('button', { style: S.btnPrimary, onClick: save }, '保存本会话')
-        ),
-
-        h('div', { style: S.divider }),
-
-        h(MemoryGroup, {
-          title: '关于我', hint: '这个助手对你的了解',
-          items: memories.filter(function (item) { return (item.about || 'user') === 'user' }),
-          draft: draftUser, onDraft: setDraftUser, onAdd: function () { addMemory('user') },
-          onRemove: removeMemory, placeholder: '例如：我在做多模态检索，偏好 pnpm',
-        }),
-
-        h(MemoryGroup, {
-          title: '关于它自己', hint: '它的笔记、决定、工作状态',
-          items: memories.filter(function (item) { return item.about === 'agent' }),
-          draft: draftAgent, onDraft: setDraftAgent, onAdd: function () { addMemory('agent') },
-          onRemove: removeMemory, placeholder: '例如：先看参考文献再动笔',
-        }),
-
-        h('div', { style: S.divider }),
-
-        h('div', { style: S.sectionRow, cursor: 'pointer', onClick: function () { setShowScope(!showScope) } },
-          h('span', { style: S.sectionTitle }, '它还能看到'),
-          h('span', { style: S.pill }, '项目 ' + visible.project.length),
-          h('span', { style: S.pill }, '全局 ' + visible.global.length),
-          h('span', { style: S.hint }, '其他会话与全局贡献的只读记忆'),
-          h('span', { style: S.spacer }),
-          h('span', { style: S.hint }, showScope ? '收起' : '展开')
-        ),
-        showScope
-          ? h('div', { style: S.section },
-              h('div', { style: S.hint }, '本项目（来自其他会话）'),
-              visible.project.length
-                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '140px', overflowY: 'auto' } },
-                    visible.project.map(function (item) {
-                      return h('div', { key: item.id, style: S.memRow },
-                        h('span', { style: { flex: 1, minWidth: 0, fontSize: '12px', lineHeight: 1.5, wordBreak: 'break-word' } }, item.memory),
-                        h('span', { style: Object.assign({}, S.mono, { opacity: 0.4 }) }, (item.session || '').replace('session-', '').slice(0, 6))
-                      )
-                    })
-                  )
-                : h('div', { style: S.hint }, '没有'),
-              h('div', { style: S.hint }, '全局'),
-              visible.global.length
-                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '140px', overflowY: 'auto' } },
-                    visible.global.map(function (item) {
-                      return h('div', { key: item.id, style: S.memRow },
-                        h('span', { style: { flex: 1, minWidth: 0, fontSize: '12px', lineHeight: 1.5, wordBreak: 'break-word' } }, item.memory)
-                      )
-                    })
-                  )
-                : h('div', { style: S.hint }, '没有')
-            )
+  const sessionFact = pickedSession
+    ? h('div', {
+        style: {
+          display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap',
+          padding: '7px 10px', borderRadius: '8px', background: T.sunken, fontSize: '11px', color: T.dim,
+        },
+      },
+        pickedSession.id === currentSession
+          ? h(Chip, { tone: 'success' }, h('span', { style: Object.assign({}, S.dot, { background: T.success }) }), '当前会话')
           : null,
+        h(Icon, { name: 'history', size: 10 }),
+        h('span', null, '上次活动 ' + new Date(pickedSession.modified * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })),
+        h('span', { style: { opacity: 0.5 } }, '·'),
+        h('span', null, pickedSession.count + ' 条记忆'),
+        h('span', { style: S.spacer }),
+        h('span', { style: S.mono }, sessionLabel(pickedSession, props.titles)))
+    : h('div', { style: S.hint }, '先选项目，再选会话')
 
-        h('div', { style: S.divider }),
+  // --- panes ---------------------------------------------------------------
+  const paneAssistant = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+    h(Card, { title: '选择会话', hint: '人设与指令按会话生效，也可以只改这一个会话的记忆。' },
+      sessionPicker, sessionFact),
+    h(Card, {
+      title: '人设',
+      hint: '这个会话里助手是谁、用什么语气、边界在哪。留空则沿用项目与全局人设。',
+      actions: h(Chip, { tone: persona.trim() ? 'accent' : 'neutral' }, persona.trim() ? '已设置' : '未设置'),
+    },
+      h(Textarea, {
+        value: persona, style: { minHeight: '92px' },
+        placeholder: '例如：你是我的后端搭子，回答先给结论，代码只给关键片段，不写客套话。',
+        onChange: function (e) { setPersona(e.target.value) },
+      })),
+    h(Card, { title: '指令', hint: '必须遵守的规则，会随人设一起注入每一轮对话。' },
+      h(Textarea, {
+        value: instructions, style: { minHeight: '80px' },
+        placeholder: '例如：先给结论；只改我点名的文件；改完跑一遍测试再汇报。',
+        onChange: function (e) { setInstructions(e.target.value) },
+      })),
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+      h('span', { style: S.hint }, hasSession ? '保存后约 10 秒内对当前会话生效。' : '请先选择一个会话。'),
+      h('span', { style: S.spacer }),
+      notice ? h('span', { style: Object.assign({}, S.notice, { marginRight: '4px' }) }, h(Icon, { name: 'check', size: 11 }), notice) : null,
+      h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession, onClick: save }, '保存人设与指令')))
 
-        h('div', { style: S.sectionRow, cursor: 'pointer', onClick: function () { setShowAdvanced(!showAdvanced) } },
-          h('span', { style: S.sectionTitle }, '高级'),
-          h('span', { style: S.hint }, '记忆自动提炼，通常不用改'),
-          h('span', { style: S.spacer }),
-          h('span', { style: S.hint }, showAdvanced ? '收起' : '展开')
-        ),
+  const paneMemories = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+    h(Card, { title: '会话记忆', hint: '这个会话专属的记忆，不会出现在别的会话里。' },
+      sessionPicker, sessionFact),
+    h(Card, {
+      title: '关于我',
+      hint: '助手对「你」的了解，在这个会话内可见',
+      actions: h(Chip, { tone: 'neutral' }, userMemories.length + ' 条'),
+    },
+      h(MemoryGroup, {
+        title: '关于我', icon: 'user', items: userMemories,
+        draft: draftUser, onDraft: setDraftUser, onAdd: function () { addMemory('user') },
+        onRemove: removeMemory, onEdit: setDrawerRow,
+        placeholder: '例如：我在做多模态检索，偏好 pnpm',
+        emptyText: '还没有关于你的会话记忆',
+      })),
+    h(Card, {
+      title: '助手笔记',
+      hint: '它自己的笔记、决定与工作状态，原文入库不经过提炼',
+      actions: h(Chip, { tone: 'neutral' }, agentMemories.length + ' 条'),
+    },
+      h(MemoryGroup, {
+        title: '助手笔记', icon: 'bot', items: agentMemories,
+        draft: draftAgent, onDraft: setDraftAgent, onAdd: function () { addMemory('agent') },
+        onRemove: removeMemory, onEdit: setDrawerRow,
+        placeholder: '例如：先看参考文献再动笔',
+        emptyText: '还没有助手笔记',
+      })),
+    h(Card, {
+      title: '它还能看到',
+      hint: '来自本项目其他会话与全局的只读记忆',
+      actions: h('div', { style: { display: 'flex', gap: '5px', alignItems: 'center' } },
+        h(Chip, { tone: 'success' }, '项目 ' + visible.project.length),
+        h(Chip, { tone: 'accent' }, '全局 ' + visible.global.length),
+        h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setShowScope(!showScope) } },
+          showScope ? '收起' : '展开')),
+    },
+      showScope
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '9px' } },
+            h(VisibleBlock, { title: '本项目（来自其他会话）', icon: 'folder', items: visible.project }),
+            h(VisibleBlock, { title: '全局', icon: 'globe', items: visible.global }))
+        : null))
 
-        showAdvanced
-          ? h('div', { style: S.section },
-              h('div', { style: S.sectionRow },
-                h('label', { style: S.check },
-                  h('input', { type: 'checkbox', checked: autoCapture, onChange: function (e) { setAutoCapture(e.target.checked) } }),
-                  '自动提炼这个会话'
-                ),
-                h('span', { style: S.spacer }),
-                h('button', { style: S.btn, onClick: save }, '保存')
-              ),
-              h('div', { style: S.hint }, '关闭后 sweeper 和回填都会跳过这个会话；已有的记忆保留。'),
+  const paneAutomation = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+    h(Card, { title: '自动提炼', hint: '后台每 45 秒扫描最近会话，把结束的对话轮次提炼成会话级记忆。' },
+      h(SettingRow, {
+        title: '自动提炼这个会话', icon: 'sparkles',
+        hint: '关闭后 sweeper 与回填都会跳过它；已有记忆保留。',
+      }, h(Toggle, { checked: autoCapture, onChange: setAutoCapture })),
+      h(SettingRow, {
+        title: '每轮自动记一条工作笔记', icon: 'bot',
+        hint: '不额外调用模型，笔记内容是每轮提问的前 80 字，写进「助手笔记」。',
+      }, h(Toggle, { checked: autoAgentNote, onChange: toggleAutoNote })),
+      h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+        h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession, onClick: save }, '保存'))),
+    h(Card, { title: '会话删除后', hint: '检测到会话被删除或归档时，如何处理它的会话级记忆。' },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+        [
+          { value: 'delete', label: '删除会话级记忆（保留已提升的）' },
+          { value: 'delete-all', label: '全部删除（含已提升为项目级的）' },
+          { value: 'promote', label: '自动提升为项目级（保留知识）' },
+          { value: 'keep', label: '保留不动（只隐藏会话）' },
+        ].map(function (option) {
+          const on = policy === option.value
+          return h('button', {
+            key: option.value, type: 'button', className: 'mem0-row',
+            onClick: function () { changePolicy(option.value) },
+            style: {
+              display: 'flex', alignItems: 'center', gap: '9px', padding: '8px 11px',
+              borderRadius: '9px', cursor: 'pointer', fontFamily: 'inherit', textAlign: 'left',
+              border: '1px solid ' + (on ? T.accentLine : T.border),
+              background: on ? T.accentSoft : T.surface, color: 'inherit', fontSize: '12px',
+            },
+          },
+            h('span', {
+              style: {
+                width: '14px', height: '14px', borderRadius: '50%', flex: 'none',
+                border: '1.5px solid ' + (on ? T.accent : T.borderStrong),
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+              },
+            }, on ? h('span', { style: { width: '6px', height: '6px', borderRadius: '50%', background: T.accent } }) : null),
+            option.label)
+        }))),
+    h(Card, {
+      title: '回填',
+      hint: '把所有历史会话里尚未处理的轮次提炼成记忆，后台运行，可随时停止。',
+      actions: props.backfill.state === 'running'
+        ? h(Chip, { tone: 'warn' }, '运行中')
+        : h(Chip, { tone: 'neutral' }, '空闲'),
+    },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '9px', flexWrap: 'wrap' } },
+        h('span', { style: S.hint, flex: 1 }, props.backfill.state === 'running'
+          ? '已处理 ' + (props.backfill.doneSessions || 0) + '/' + (props.backfill.sessions || '?') + ' 个会话 · 提炼 ' + (props.backfill.turns || 0) + ' 轮'
+          : '上次未在回填；开始后会在后台继续，关闭此窗口不影响。'),
+        props.backfill.state === 'running'
+          ? h(Button, { kind: 'danger', icon: 'x', onClick: props.onStop }, '停止回填')
+          : h(Button, { icon: 'refresh', onClick: props.onStart }, '开始全量回填'))),
+    h(Card, {
+      title: '清理',
+      hint: '按上面的策略处理已删除 / 已归档会话留下的记忆。',
+      actions: h(Button, { icon: 'broom', onClick: runGc }, gcNotice || '立即清理'),
+    }))
 
-              h('div', { style: S.sectionRow },
-                h('label', { style: S.check },
-                  h('input', { type: 'checkbox', checked: autoAgentNote, onChange: function (e) { toggleAutoNote(e.target.checked) } }),
-                  '每轮自动记一条工作笔记（写在「关于它自己」）'
-                )
-              ),
-              h('div', { style: S.hint }, '不额外调用 LLM，笔记内容是每轮提问的前 80 字。'),
-
-              h('div', { style: S.divider }),
-
-              h('div', { style: S.sectionRow },
-                h('span', { style: S.sectionTitle }, '会话删除后'),
-                h('select', {
-                  style: Object.assign({}, S.select, { maxWidth: '260px' }),
-                  value: policy,
-                  onChange: function (e) { changePolicy(e.target.value) },
-                },
-                  h('option', { value: 'delete' }, '删除会话级记忆（保留已提升的）'),
-                  h('option', { value: 'delete-all' }, '全部删除（含已提升为项目的）'),
-                  h('option', { value: 'promote' }, '自动提升为项目级（保留知识）'),
-                  h('option', { value: 'keep' }, '保留不动（只隐藏会话）')
-                )
-              ),
-              h('div', { style: S.hint }, '检测到会话被删除/归档后，按这个策略处理它的会话级记忆。'),
-
-              h('div', { style: S.divider }),
-
-              h('div', { style: S.sectionRow },
-                h('span', { style: S.sectionTitle }, '存储后端'),
-                h('span', { style: S.muted }, storage
-                  ? (wikiActive
-                    ? 'Markdown 记忆库 · 全文检索，无需向量化 · ' + ((storage.stats || {}).total || 0) + ' 条'
-                    : 'mem0 · Qdrant 向量库 · 语义检索')
-                  : '读取中…'),
-                h('span', { style: S.spacer }),
-                h('button', {
-                  style: Object.assign({}, S.btn, wikiActive ? {} : S.btnPrimary),
-                  onClick: function () { switchStorage('wiki') },
-                }, 'Markdown 记忆库'),
-                h('button', {
-                  style: Object.assign({}, S.btn, wikiActive ? S.btnPrimary : {}),
-                  onClick: function () { switchStorage('mem0') },
-                }, 'mem0 向量库')
-              ),
-              h('div', { style: S.hint }, wikiActive
-                ? '每条记忆是一个 Markdown 文件，可以直接用编辑器打开、用 git 管理；检索走 SQLite FTS5 全文索引，中文按子串匹配，不需要 embedding 接口。'
-                : 'mem0 后端把记忆写进本地 Qdrant，写入和检索都要调用一次 embedding 接口，需要下面「向量化」可用。'),
-              wikiActive
-                ? h('div', { style: S.sectionRow },
-                    h('span', { style: Object.assign({}, S.hint, { flex: 1 }) }, storage && storage.vault ? '目录：' + storage.vault : ''),
-                    (storage && storage.migration && storage.migration.migrated)
-                      ? h('span', { style: S.muted }, '已从 mem0 迁移 ' + storage.migration.migrated + ' 条')
-                      : null,
-                    h('button', { style: S.btn, disabled: migrating, onClick: runMigrate }, migrating ? '迁移中…' : '从 mem0 导入记忆')
-                  )
+  const paneStorage = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+    h(Card, { title: '存储后端', hint: '两种后端提供同一套记忆工具与面板，可以随时切换，无需重启。' },
+      h(Segmented, {
+        value: wikiActive ? 'wiki' : 'mem0',
+        onChange: switchStorage,
+        style: { width: '100%' },
+        options: [
+          { value: 'wiki', label: 'Markdown 记忆库', icon: 'file' },
+          { value: 'mem0', label: 'mem0 向量库', icon: 'database' },
+        ],
+      }),
+      h('div', {
+        style: {
+          display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '7px',
+        },
+      },
+        h('div', { style: { padding: '9px 11px', borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken } },
+          h('div', { style: { fontSize: '11.5px', fontWeight: 600, marginBottom: '3px', display: 'flex', alignItems: 'center', gap: '5px' } },
+            h(Icon, { name: 'search', size: 11 }), '检索方式'),
+          h('div', { style: S.hint }, wikiActive ? 'SQLite FTS5 全文索引 + 双链图谱，中文按子串匹配' : 'embedding + 余弦相似度召回')),
+        h('div', { style: { padding: '9px 11px', borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken } },
+          h('div', { style: { fontSize: '11.5px', fontWeight: 600, marginBottom: '3px', display: 'flex', alignItems: 'center', gap: '5px' } },
+            h(Icon, { name: 'cpu', size: 11 }), '依赖'),
+          h('div', { style: S.hint }, wikiActive ? '不需要 embedding 接口；记忆就是 Markdown 文件' : '需要可用的向量化接口，见「向量化」'))),
+      wikiActive
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+              h(Icon, { name: 'folder', size: 11, style: { color: T.faint } }),
+              h('span', { style: Object.assign({}, S.mono, { flex: 1, minWidth: 0, color: T.dim, wordBreak: 'break-all' }) }, storage && storage.vault ? storage.vault : ''),
+              (storage && storage.migration && storage.migration.migrated)
+                ? h(Chip, { tone: 'neutral' }, '已迁移 ' + storage.migration.migrated + ' 条')
                 : null,
-              storageMsg ? h('div', { style: S.hint }, storageMsg) : null,
+              h(Button, { size: 'sm', icon: 'rotate', disabled: migrating, onClick: runMigrate }, migrating ? '迁移中…' : '从 mem0 导入')))
+        : null,
+      storageMsg ? h('div', { style: S.hint }, storageMsg) : null,
+      storage && storage.deps && storage.deps.status && storage.deps.status !== 'idle' && storage.deps.status !== 'ready'
+        ? h(ErrorBox, null, '依赖状态：' + storage.deps.status + (storage.deps.error ? ' · ' + storage.deps.error : ''))
+        : null),
+    h(Card, {
+      title: '向量化（Embedding）',
+      hint: '仅 mem0 后端需要：写入与检索前都要先调用一次 embedding 接口。',
+      actions: h('div', { style: { display: 'flex', gap: '5px', alignItems: 'center' } },
+        embed === null
+          ? h(Chip, { tone: 'neutral' }, '检测中…')
+          : (embed.ok
+            ? h(Chip, { tone: 'success' }, '已就绪')
+            : h(Chip, { tone: wikiActive ? 'neutral' : 'danger' }, wikiActive ? '本后端不需要' : '不可用')),
+        h(Button, { kind: 'ghost', size: 'xs', icon: 'refresh', onClick: loadEmbed }, '重新检测'),
+        h(Button, { kind: 'ghost', size: 'xs', icon: 'sliders', onClick: function () { setShowEmbedForm(!showEmbedForm) } },
+          showEmbedForm ? '收起' : '手动配置')),
+    },
+      embed && embed.ok
+        ? (function () {
+            const working = (embed.candidates || []).filter(function (c) { return c.ok })[0] || {}
+            return h('div', { style: S.hint }, '当前使用 ' + (working.provider || '未知来源') + ' · ' + embed.model + ' · ' + (working.dims || '?') + ' 维')
+          })()
+        : null,
+      embed && !embed.ok
+        ? h('div', { style: S.hint }, '当前对话网关不提供 /v1/embeddings。可指向一个支持它的地址，例如本地 Ollama：http://127.0.0.1:11434/v1，模型 bge-m3；维度必须与记忆库一致。')
+        : null,
+      (showEmbedForm || (embed && !embed.ok && !wikiActive))
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('input', {
+              style: Object.assign({}, S.input, { height: '32px', width: '100%' }),
+              value: embedBase, placeholder: '接口地址，如 http://127.0.0.1:11434/v1',
+              onChange: function (e) { setEmbedBase(e.target.value) },
+            }),
+            h('div', { style: { display: 'flex', gap: '6px' } },
+              h('input', {
+                style: Object.assign({}, S.input, { height: '32px' }),
+                value: embedModel, placeholder: '模型名，如 bge-m3',
+                onChange: function (e) { setEmbedModel(e.target.value) },
+              }),
+              h('input', {
+                style: Object.assign({}, S.input, { height: '32px' }), type: 'password',
+                value: embedKey, placeholder: 'API Key（留空则用 DSH 已保存的凭据）',
+                onChange: function (e) { setEmbedKey(e.target.value) },
+              })),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
+              h('span', { style: Object.assign({}, S.hint, { flex: 1 }) }, embedMsg),
+              h(Button, { icon: 'check', onClick: saveEmbed }, '保存并生效')))
+        : (embedMsg ? h('div', { style: S.hint }, embedMsg) : null)))
 
-              h('div', { style: S.divider }),
+  const paneGlobal = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+    h(Card, {
+      title: '全局默认人设',
+      hint: '所有新会话都会带上；项目级（<项目>/.dsh/persona.md）与会话级人设叠加在它之上。',
+      actions: h(Chip, { tone: globalPersona.trim() ? 'accent' : 'neutral' }, globalPersona.trim() ? '已设置' : '未设置'),
+    },
+      h(Textarea, {
+        value: globalPersona, style: { minHeight: '120px' },
+        placeholder: '跨项目通用的人设与说话方式…',
+        onChange: function (e) { setGlobalPersona(e.target.value) },
+      }),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
+        notice ? h('span', { style: S.notice }, h(Icon, { name: 'check', size: 11 }), notice) : h('span', null),
+        h('span', { style: S.spacer }),
+        h(Button, { kind: 'primary', icon: 'check', onClick: saveGlobal }, '保存全局人设'))),
+    h(Card, { title: '人设的层级', hint: '三层按顺序叠加，越靠后越具体。' },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+        [
+          { icon: 'globe', name: '全局', path: '%DSH_HOME%\\mem0\\persona.global.md' },
+          { icon: 'folder', name: '项目', path: '<项目>\\.dsh\\persona.md' },
+          { icon: 'message', name: '会话', path: '%DSH_HOME%\\mem0\\persona\\<session-id>.md' },
+          { icon: 'sliders', name: '会话指令', path: '%DSH_HOME%\\mem0\\instructions\\<session-id>.md' },
+        ].map(function (item) {
+          return h('div', { key: item.name, style: { display: 'flex', alignItems: 'center', gap: '7px', padding: '4px 0' } },
+            h(Icon, { name: item.icon, size: 11, style: { color: T.faint } }),
+            h('span', { style: { fontSize: '11.5px', fontWeight: 550, width: '56px', flex: 'none' } }, item.name),
+            h('span', { style: Object.assign({}, S.mono, { color: T.dim, wordBreak: 'break-all' }) }, item.path))
+        }))))
 
-              h('div', { style: S.sectionRow },
-                h('span', { style: S.sectionTitle }, '向量化（Embedding）'),
-                h('span', { style: S.muted }, embed === null
-                  ? '检测中…'
-                  : (embed.ok
-                    ? '已就绪 · ' + ((function () { const w = (embed.candidates || []).filter(function (c) { return c.ok })[0] || {}; return (w.provider || '') + ' · ' + embed.model + ' · ' + (w.dims || '?') + ' 维' })())
-                    : (wikiActive ? '当前后端不需要（仅 mem0 使用）' : '不可用，记忆无法写入'))),
-                h('span', { style: S.spacer }),
-                h('button', { style: S.btn, onClick: function () { setShowEmbedForm(!showEmbedForm) } }, showEmbedForm ? '收起' : '修改'),
-                h('button', { style: S.btn, onClick: loadEmbed }, '重新检测')
-              ),
-              embed && (!embed.ok || showEmbedForm)
-                ? h('div', { style: S.section },
-                    h('div', { style: S.hint }, '记忆写入前必须先做向量化。当前对话网关不提供 /v1/embeddings，请填一个支持它的地址（例如本地 Ollama：http://127.0.0.1:11434/v1，模型 bge-m3）。'),
-                    h('input', {
-                      style: S.input, value: embedBase, placeholder: '接口地址，如 http://127.0.0.1:11434/v1',
-                      onChange: function (e) { setEmbedBase(e.target.value) },
-                    }),
-                    h('input', {
-                      style: S.input, value: embedModel, placeholder: '模型名，如 bge-m3',
-                      onChange: function (e) { setEmbedModel(e.target.value) },
-                    }),
-                    h('input', {
-                      style: S.input, type: 'password', value: embedKey, placeholder: 'API Key（留空则用 DSH 已保存的凭据）',
-                      onChange: function (e) { setEmbedKey(e.target.value) },
-                    }),
-                    h('div', { style: S.sectionRow },
-                      h('span', { style: S.hint }, embedMsg),
-                      h('span', { style: S.spacer }),
-                      h('button', { style: S.btn, onClick: saveEmbed }, '保存并生效')
-                    )
-                  )
-                : (embedMsg ? h('div', { style: S.hint }, embedMsg) : null),
+  const panes = { assistant: paneAssistant, memories: paneMemories, automation: paneAutomation, storage: paneStorage, global: paneGlobal }
+  const paneTitles = {
+    assistant: { icon: 'sparkles', title: '会话助理', hint: '为这个会话定制人设、指令与专属记忆' },
+    memories: { icon: 'layers', title: '会话记忆', hint: '这个会话的记忆与它可见的其他记忆' },
+    automation: { icon: 'rotate', title: '自动化', hint: '自动提炼、会话删除策略、回填与清理' },
+    storage: { icon: 'server', title: '存储与依赖', hint: '记忆存在哪儿，以及检索需要什么' },
+    global: { icon: 'globe', title: '全局人设', hint: '所有项目共享的默认人设' },
+  }
+  const items = [
+    { key: 'assistant', icon: 'sparkles', label: '会话助理' },
+    { key: 'memories', icon: 'layers', label: '会话记忆', badge: memories.length },
+    { key: 'automation', icon: 'rotate', label: '自动化' },
+    { key: 'storage', icon: 'server', label: '存储与依赖' },
+    { key: 'global', icon: 'globe', label: '全局人设' },
+  ]
+  const current = paneTitles[tab] || paneTitles.assistant
 
-              h('div', { style: S.divider }),
-
-              h('div', { style: S.sectionRow },
-                h('span', { style: S.sectionTitle }, '清理'),
-                h('span', { style: S.hint }, '已删除/归档会话的会话级记忆'),
-                h('span', { style: S.spacer }),
-                h('button', { style: S.btn, onClick: runGc }, gcNotice || '立即清理')
-              ),
-
-              h('div', { style: S.divider }),
-
-              h('div', { style: S.sectionRow },
-                h('span', { style: S.sectionTitle }, '同步'),
-                h('span', { style: S.muted }, props.backfill.state === 'running'
-                  ? '回填中 · ' + (props.backfill.doneSessions || 0) + '/' + (props.backfill.sessions || '?') + ' 会话 · ' + (props.backfill.turns || 0) + ' 轮'
-                  : '未在回填'),
-                h('span', { style: S.spacer }),
-                props.backfill.state === 'running'
-                  ? h('button', { style: Object.assign({}, S.btn, S.danger), onClick: props.onStop }, '停止')
-                  : h('button', { style: S.btn, onClick: props.onStart }, '开始全量回填')
-              ),
-              h('div', { style: S.hint }, '把所有历史会话里未处理的轮次提炼成记忆，后台运行，可随时停止。'),
-
-              h('div', { style: S.divider }),
-
-              h('div', { style: S.sectionRow, cursor: 'pointer', onClick: function () { setShowGlobal(!showGlobal) } },
-                h('span', { style: S.sectionTitle }, '全局默认人设'),
-                h('span', { style: S.hint }, '所有新会话都会带上'),
-                h('span', { style: S.spacer }),
-                h('span', { style: S.hint }, showGlobal ? '收起' : '展开')
-              ),
-              showGlobal
-                ? h('div', { style: S.section },
-                    h('textarea', {
-                      style: S.textarea, value: globalPersona, placeholder: '跨项目通用的人设…',
-                      onChange: function (e) { setGlobalPersona(e.target.value) },
-                    }),
-                    h('div', { style: S.sectionRow },
-                      h('span', { style: S.spacer }),
-                      h('button', { style: S.btn, onClick: saveGlobal }, '保存全局人设')
-                    )
-                  )
-                : null
-            )
-          : null
-      )
-    )
+  // Escape belongs to the drawer while it is open - the modal shell defers to
+  // whatever was opened last, so one key closes one layer.
+  return h(Modal, {
+    title: '记忆设置', icon: 'gear', label: '记忆设置',
+    style: { width: 'min(880px, 96vw)', height: 'min(660px, 90vh)' },
+    escape: !drawerRow,
+    onClose: props.onClose,
+  },
+      h('div', { style: { display: 'flex', flex: 1, minHeight: 0 } },
+        h('div', {
+          className: 'mem0-scroll',
+          style: {
+            width: '184px', flex: 'none', padding: '10px 8px', display: 'flex', flexDirection: 'column', gap: '2px',
+            borderRight: '1px solid ' + T.border, background: T.sunken, overflowY: 'auto',
+          },
+        },
+          items.map(function (item) {
+            return h(NavItem, {
+              key: item.key, active: tab === item.key, icon: item.icon, label: item.label, badge: item.badge,
+              onClick: function () { setTab(item.key) },
+            })
+          }),
+          h('div', { style: { flex: 1, minHeight: '10px' } }),
+          h('div', { style: Object.assign({}, S.hint, { padding: '0 8px 2px', fontSize: '10.5px', color: T.faint }) },
+            wikiActive ? 'Markdown 记忆库' : 'mem0 向量库')),
+        h('div', { className: 'mem0-scroll', style: { flex: 1, minWidth: 0, overflowY: 'auto', padding: '14px 16px 18px' } },
+          h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '8px', marginBottom: '12px' } },
+            h(Icon, { name: current.icon, size: 13, style: { color: T.accent, marginTop: '3px' } }),
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '1px' } },
+              h('div', { style: { fontSize: '14px', fontWeight: 650, letterSpacing: '-0.01em' } }, current.title),
+              h('div', { style: S.hint }, current.hint))),
+          panes[tab] || paneAssistant)),
+    // A sibling of the settings modal, not a child: it is its own dialog with
+    // its own Escape and focus handling, and it is rendered after the settings
+    // modal so it stacks above it.
+    drawerRow
+      ? h(MemoryDrawer, {
+          row: drawerRow,
+          onClose: function () { setDrawerRow(null) },
+          onChanged: function () {
+            loadMemories(session)
+            if (props.onSaved) props.onSaved()
+          },
+        })
+      : null
   )
 }
+
+
 
 /**
  * Raw conversation viewer. Two modes: provenance for one memory (the turn it
@@ -1220,62 +2075,67 @@ function TranscriptView(props) {
   useEffect(function () { load('') }, [load])
 
   const turnCard = function (turn) {
-    return h('div', { key: turn.id || turn.turn, style: Object.assign({}, S.gcard, { marginBottom: '10px' }) },
+    const message = function (icon, name, body, tint) {
+      return h('div', { style: { display: 'flex', gap: '7px', alignItems: 'flex-start' } },
+        h('span', {
+          style: {
+            width: '18px', height: '18px', borderRadius: '6px', flex: 'none', marginTop: '1px',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            background: tint, color: T.dim,
+          },
+        }, h(Icon, { name: icon, size: 10 })),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 } },
+          h('span', { style: { fontSize: '10.5px', fontWeight: 600, color: T.faint } }, name),
+          h('div', { style: Object.assign({}, S.text, { fontSize: '12.3px', whiteSpace: 'pre-wrap' }) }, body || '（空）')))
+    }
+    return h('div', { key: turn.id || turn.turn, style: Object.assign({}, S.gcard, { marginBottom: '8px', gap: '9px' }) },
       h('div', { style: S.meta },
-        h('span', { style: S.pill }, '第 ' + turn.turn + ' 轮'),
-        turn.project ? h('span', { style: S.pill }, turn.project) : null,
+        h(Chip, { tone: 'neutral' }, '第 ' + turn.turn + ' 轮'),
+        turn.project ? h(Chip, { tone: 'success' }, turn.project) : null,
         h('span', null, String(turn.created_at || '').slice(0, 19)),
         h('span', { style: S.spacer }),
-        h('span', { style: S.muted }, '来自 ' + (turn.source || '对话'))
-      ),
-      h('div', { style: Object.assign({}, S.text, { fontSize: '12.5px' }) },
-        h('strong', null, '👤 用户：'), ' ' + String(turn.user || '（空）')),
-      h('div', { style: Object.assign({}, S.text, { fontSize: '12.5px', opacity: 0.85 }) },
-        h('strong', null, '🤖 助手：'), ' ' + String(turn.assistant || '（空）'))
-    )
+        h('span', null, sourceLabel(turn.source))),
+      message('user', '用户', String(turn.user || ''), T.accentSoft),
+      message('bot', '助手', String(turn.assistant || ''), T.sunken))
   }
 
-  return h('div', { style: S.overlay, onClick: function (e) { if (e.target === e.currentTarget) props.onClose() } },
-    h('div', { style: S.modal },
-      h('div', { style: S.modalHead },
-        h('h3', { style: S.modalTitle }, props.memoryId ? '这条记忆的原始对话' : '原始对话'),
-        h('span', { style: S.spacer }),
-        h('button', { style: S.btn, onClick: props.onClose }, '关闭')
-      ),
-      h('div', { style: S.modalBody },
+  return h(Modal, {
+    title: props.memoryId ? '这条记忆的原始对话' : '原始对话',
+    icon: 'history', label: '原始对话', onClose: props.onClose,
+  },
         memory
           ? h('div', { style: S.section },
-              h('div', { style: S.sectionTitle }, memory.memory),
+              h('div', { style: Object.assign({}, S.text, { fontSize: '13px', fontWeight: 550 }) }, memory.memory),
               h('div', { style: S.meta },
-                h('span', { style: S.pill }, memory.metadata.scope),
-                memory.metadata.project ? h('span', { style: S.pill }, memory.metadata.project) : null,
-                h('span', null, '来源 ' + (memory.metadata.source || '手动')),
-                String(memory.created_at || '') ? h('span', null, String(memory.created_at).slice(0, 19)) : null
-              )
-            )
+                h(ScopeChip, { scope: memory.metadata.scope }),
+                memory.metadata.project ? h(Chip, { tone: 'neutral', icon: 'folder' }, memory.metadata.project) : null,
+                h('span', null, '来源 ' + sourceLabel(memory.metadata.source)),
+                String(memory.created_at || '') ? h('span', null, String(memory.created_at).slice(0, 19)) : null),
+              h('div', { style: S.divider }))
           : null,
         props.memoryId
           ? null
           : h('div', { style: S.sectionRow },
-              h('input', {
-                style: S.input, value: query, placeholder: '🔍 搜索原始对话…',
-                onChange: function (e) { setQuery(e.target.value) },
-                onKeyDown: function (e) { if (e.key === 'Enter') load(query) },
-              }),
-              h('button', { style: S.btn, onClick: function () { load(query) } }, '搜索')
-            ),
-        error ? h('div', { style: { fontSize: '12px', color: C.red } }, error) : null,
+              h('div', { style: S.searchWrap },
+                h('span', { style: S.searchIcon }, h(Icon, { name: 'search', size: 12 })),
+                h('input', {
+                  style: S.search, value: query, placeholder: '搜索原始对话…',
+                  onChange: function (e) { setQuery(e.target.value) },
+                  onKeyDown: function (e) { if (e.key === 'Enter') load(query) },
+                })),
+              h(Button, { icon: 'search', onClick: function () { load(query) } }, '搜索')),
+        error ? h(ErrorBox, null, error) : null,
         loading ? h('div', { style: S.empty }, '加载中…') : null,
         (!loading && !error && turns.length === 0)
-          ? h('div', { style: S.empty },
-              props.memoryId
-                ? '这条记忆没有关联的原始对话（手动写入或不是从对话提炼的）'
-                : '还没有索引到对话。开启自动提炼后，每轮结束会记录一条。')
+          ? h(EmptyState, {
+              icon: 'history', title: '还没有可回看的对话',
+              hint: props.memoryId
+                ? '这条记忆没有关联的原始对话（手动写入，或不是从对话提炼的）。'
+                : '开启自动提炼后，每轮对话结束都会索引一条，可按关键词搜索。',
+            })
           : null,
         turns.map(turnCard)
       )
-    )
-  )
 }
 
 /**
@@ -1288,6 +2148,11 @@ function PageView(props) {
   const [graph, setGraph] = useState(null)
   const [health, setHealth] = useState(null)
   const [error, setError] = useState('')
+  const [copied, setCopied] = useState(false)
+  const [queries, setQueries] = useState([])
+  const [cache, setCache] = useState(null)
+
+  useEscape(props.onClose)
 
   useEffect(function () {
     setPage(null)
@@ -1306,8 +2171,6 @@ function PageView(props) {
     })
   }, [props.id])
 
-  const [queries, setQueries] = useState([])
-  const [cache, setCache] = useState(null)
   useEffect(function () {
     get('/queries?limit=10').then(function (res) {
       if (res && res.ok) setQueries(res.results || [])
@@ -1317,96 +2180,99 @@ function PageView(props) {
     })
   }, [])
 
-  return h('div', { style: S.overlay, onClick: function (e) { if (e.target === e.currentTarget) props.onClose() } },
-    h('div', { style: S.modal },
-      h('div', { style: S.modalHead },
-        h('h3', { style: S.modalTitle }, '记忆页面'),
-        h('span', { style: S.hint }, page ? String(page.path || '').split(/[\\/]/).slice(-3).join(' / ') : ''),
-        h('span', { style: S.spacer }),
-        h('button', { style: S.btn, onClick: props.onClose }, '关闭')
-      ),
-      h('div', { style: S.modalBody },
-        error ? h('div', { style: { fontSize: '12px', color: C.red } }, error) : null,
+  const meta = (page && page.page && page.page.metadata) || {}
+  const relativePath = page ? String(page.path || '').split(/[\\/]/).slice(-3).join(' / ') : ''
+
+  return h(Modal, {
+    title: '记忆页面', icon: 'file', label: '记忆页面', onClose: props.onClose,
+    headExtra: relativePath
+      ? h('span', { style: Object.assign({}, S.mono, { color: T.faint, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }) }, relativePath)
+      : null,
+  },
+        error ? h(ErrorBox, null, error) : null,
         page && page.page
           ? h('div', { style: S.section },
-              h('div', { style: S.sectionTitle }, page.page.memory),
+              h('div', { style: Object.assign({}, S.text, { fontSize: '13px', fontWeight: 550 }) }, page.page.memory),
               h('div', { style: S.meta },
-                h('span', { style: S.pill }, page.page.metadata.scope),
-                page.page.metadata.project ? h('span', { style: S.pill }, page.page.metadata.project) : null,
-                h('span', { style: S.pill }, page.page.metadata.about === 'agent' ? '助手笔记' : '关于我'),
-                h('span', null, String(page.page.created_at || '').slice(0, 19))
-              )
-            )
+                h(ScopeChip, { scope: meta.scope }),
+                meta.project ? h(Chip, { tone: 'neutral', icon: 'folder' }, meta.project) : null,
+                h(Chip, { tone: meta.about === 'agent' ? 'neutral' : 'accent' }, meta.about === 'agent' ? '助手笔记' : '关于我'),
+                h('span', null, String(page.page.created_at || '').slice(0, 19))))
           : null,
         page && page.markdown
           ? h('div', { style: S.section },
-              h('div', { style: S.sectionTitle }, 'Markdown 原文'),
+              h(SectionHead, {
+                title: 'Markdown 原文',
+                hint: '记忆就是文件，可以直接用编辑器或 git 管理',
+                actions: h(Button, {
+                  kind: 'ghost', size: 'xs', icon: copied ? 'check' : 'copy',
+                  onClick: function () {
+                    try { navigator.clipboard.writeText(page.markdown); setCopied(true) } catch (e) { void e }
+                  },
+                }, copied ? '已复制' : '复制原文'),
+              }),
               h('pre', {
+                className: 'mem0-scroll',
                 style: Object.assign({}, S.editor, {
                   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-                  fontSize: '11.5px', whiteSpace: 'pre-wrap', minHeight: '140px', margin: 0,
+                  fontSize: '11.5px', whiteSpace: 'pre-wrap', minHeight: '132px', margin: 0,
+                  maxHeight: '260px', overflowY: 'auto',
                 }),
-              }, page.markdown),
-              h('div', { style: S.sectionRow },
-                h('span', { style: S.spacer }),
-                h('button', {
-                  style: S.btn,
-                  onClick: function () { try { navigator.clipboard.writeText(page.markdown) } catch (error) { void error } },
-                }, '复制原文')
-              )
-            )
+              }, page.markdown))
           : null,
         graph
           ? h('div', { style: S.section },
-              h('div', { style: S.sectionTitle }, '链接'),
-              h('div', { style: S.hint }, (graph.links || []).length
-                ? '此页面指向：' + graph.links.join('、')
-                : '此页面没有 [[双链]]。在记忆正文里写 [[目标]] 就能把两条记忆连起来。'),
-              h('div', { style: S.hint }, (graph.backlinks || []).length
-                ? '被这些记忆引用：'
-                : '还没有其他记忆引用它。'),
-              (graph.backlinks || []).map(function (item) {
-                return h('div', { style: S.memRow, key: item.id },
-                  h('span', { style: Object.assign({}, S.dot, { background: C.blue, marginTop: '6px' }) }),
-                  h('span', { style: Object.assign({}, S.text, { fontSize: '12.5px', flex: 1 }) }, item.memory)
-                )
-              })
-            )
+              h(SectionHead, { title: '链接', hint: '在正文里写 [[目标]] 就能把两条记忆连起来' }),
+              (graph.links || []).length
+                ? h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
+                    graph.links.map(function (link) { return h(Chip, { key: link, tone: 'accent' }, h(Icon, { name: 'link', size: 9 }), link) }))
+                : h('div', { style: S.hint }, '这条记忆没有指向别的记忆。'),
+              (graph.deadLinks || []).length
+                ? h('div', { style: S.hint }, '断链（找不到目标）：' + graph.deadLinks.join('、'))
+                : null,
+              (graph.backlinks || []).length
+                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                    h('div', { style: S.hint }, '被这些记忆引用：'),
+                    graph.backlinks.map(function (item) {
+                      return h('div', { style: S.memRow, key: item.id },
+                        h(Icon, { name: 'link', size: 10, style: { marginTop: '4px', color: T.accent } }),
+                        h('span', { style: Object.assign({}, S.text, { fontSize: '12px', flex: 1 }) }, item.memory))
+                    }))
+                : h('div', { style: S.hint }, '还没有其他记忆引用它。'))
           : null,
         health
           ? h('div', { style: S.section },
-              h('div', { style: S.sectionTitle }, '记忆库健康'),
-              h('div', { style: S.hint },
-                (health.total || 0) + ' 个页面 · 有效链接 ' + (health.edges || 0) +
-                ' 条 · 断链 ' + (health.deadLinks || []).length +
-                ' 处 · 孤立页面 ' + (health.orphans || []).length + ' 个'),
+              h(SectionHead, { title: '记忆库健康', hint: '断链与孤立页面都来自已解析的链接边表' }),
+              h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '6px' } },
+                [
+                  { label: '页面', value: health.total || 0, tone: T.text },
+                  { label: '有效链接', value: health.edges || 0, tone: T.success },
+                  { label: '断链', value: (health.deadLinks || []).length, tone: (health.deadLinks || []).length ? T.danger : T.text },
+                  { label: '孤立页面', value: (health.orphans || []).length, tone: T.text },
+                ].map(function (cell) {
+                  return h('div', { key: cell.label, style: { padding: '7px 9px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border } },
+                    h('div', { style: { fontSize: '15px', fontWeight: 650, color: cell.tone, fontVariantNumeric: 'tabular-nums' } }, String(cell.value)),
+                    h('div', { style: { fontSize: '10.5px', color: T.dim } }, cell.label))
+                })),
               (health.deadLinks || []).length
                 ? h('div', { style: S.hint }, '断链目标：' + health.deadLinks.map(function (d) { return d.target }).join('、'))
                 : null,
               cache
                 ? h('div', { style: S.hint },
-                    '检索缓存 ' + cache.size + '/' + cache.maxsize + ' 条 · 命中率 ' +
-                    (Math.round((cache.hitRate || 0) * 100)) + '%')
-                : null
-            )
+                    '检索缓存 ' + cache.size + '/' + cache.maxsize + ' 条 · 命中率 ' + Math.round((cache.hitRate || 0) * 100) + '%')
+                : null)
           : null,
         queries && queries.length
           ? h('div', { style: S.section },
-              h('div', { style: S.sectionTitle }, '保存的问答'),
+              h(SectionHead, { title: '保存的问答', hint: '保存下来的提问与回答，可追溯到依据的记忆' }),
               queries.map(function (item) {
                 return h('div', { style: S.memRow, key: item.id },
-                  h('span', { style: Object.assign({}, S.dot, { background: C.amber, marginTop: '6px' }) }),
+                  h(Icon, { name: 'sparkles', size: 10, style: { marginTop: '4px', color: T.warn } }),
                   h('div', { style: { flex: 1, minWidth: 0 } },
-                    h('div', { style: S.text }, item.question),
-                    h('div', { style: S.meta }, String(item.created_at || '').slice(0, 19))
-                  )
-                )
-              })
-            )
-          : null
-      )
-    )
-  )
+                    h('div', { style: Object.assign({}, S.text, { fontSize: '12px' }) }, item.question),
+                    h('div', { style: S.meta }, String(item.created_at || '').slice(0, 19))))
+              }))
+          : null)
 }
 
 function MemoryPanel() {
@@ -1415,6 +2281,7 @@ function MemoryPanel() {
   const [scope, setScope] = useState('all')
   const [project, setProject] = useState('')
   const [pending, setPending] = useState('')
+  const [menuFor, setMenuFor] = useState('')
   const [editingId, setEditingId] = useState('')
   const [draft, setDraft] = useState('')
   const [loading, setLoading] = useState(false)
@@ -1434,9 +2301,11 @@ function MemoryPanel() {
   const [storage, setStorage] = useState(null)
   const [pageFor, setPageFor] = useState('')
   const [transcriptFor, setTranscriptFor] = useState(null)
+  const [drawerRow, setDrawerRow] = useState(null)
   const initialized = useRef(false)
   const deletedSet = useRef(new Set())
   const pendingPatches = useRef(new Map())
+  const rootRef = useRef(null)
 
   const retries = useRef(0)
 
@@ -1447,6 +2316,29 @@ function MemoryPanel() {
   }, [])
 
   useEffect(function () { loadStorage() }, [loadStorage])
+
+  // Escape drops the selection before anything else reacts to it, and a click
+  // anywhere outside the open row menu closes that menu.
+  useEscape(function () {
+    if (Object.keys(selected).length) { setSelected({}); return }
+    if (menuFor) setMenuFor('')
+  })
+
+  useEffect(function () {
+    if (!menuFor) return undefined
+    // Only a click inside the panel closes the menu. Closing on any document
+    // click fired for clicks in the modal layer too - such a click closed the
+    // menu and then had to be made again, and it also unmounted the menu
+    // between a press and its release.
+    const onDown = function (event) {
+      const root = rootRef.current
+      if (root && event && event.target && typeof root.contains === 'function' && root.contains(event.target)) {
+        setMenuFor('')
+      }
+    }
+    document.addEventListener('mousedown', onDown)
+    return function () { document.removeEventListener('mousedown', onDown) }
+  }, [menuFor])
 
   const wikiActive = !!(storage && storage.backend === 'wiki')
 
@@ -1560,6 +2452,20 @@ function MemoryPanel() {
     }, 3000)
     return function () { clearInterval(timer) }
   }, [backfill.state, load])
+
+  // Cmd/Ctrl+K focuses search; it is the one shortcut people try in a list
+  // they intend to filter.
+  useEffect(function () {
+    const onKey = function (event) {
+      if ((event.metaKey || event.ctrlKey) && String(event.key).toLowerCase() === 'k') {
+        event.preventDefault()
+        const input = rootRef.current && rootRef.current.querySelector('input[data-mem0-search]')
+        if (input) input.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return function () { window.removeEventListener('keydown', onKey) }
+  }, [])
 
   const startBackfill = useCallback(function () {
     post('/backfill', {}).then(function () {
@@ -1858,6 +2764,7 @@ function MemoryPanel() {
     if (!editingId) return
     const currentId = editingId
     const currentDraft = draft
+    if (!currentDraft.trim()) return
     pendingPatches.current.set(currentId, { patch: { memory: currentDraft }, expire: Date.now() + 60000 })
     setRows(function (prev) {
       return prev.map(function (r) { return r.id === currentId ? Object.assign({}, r, { memory: currentDraft }) : r })
@@ -1878,42 +2785,52 @@ function MemoryPanel() {
   }, [editingId, draft, load])
 
   const rowProps = {
-    pending: pending, editingId: editingId, draft: draft, query: query,
+    pending: pending, menuFor: menuFor, onMenu: setMenuFor, query: query,
     selected: selected, onSelect: toggleSelect, onAbout: toggleAbout,
     onRemove: remove, onPromote: promote, onEdit: startEdit,
-    onDraft: setDraft, onCancel: function () { setEditingId(''); setDraft('') }, onSave: saveEdit,
     onPage: wikiActive ? function (id) { setPageFor(id) } : null,
     onTranscript: wikiActive ? function (id) { setTranscriptFor(id) } : null,
   }
 
-  const tab = function (id, label, count) {
+  const tab = function (id, icon, label, count) {
+    const on = scope === id
     return h('button', {
-      key: id,
-      style: scope === id ? Object.assign({}, S.tab, S.tabOn) : S.tab,
+      key: id, type: 'button', className: 'mem0-btn',
+      style: on ? Object.assign({}, S.tab, S.tabOn) : S.tab,
       onClick: function () { setScope(id) },
-    }, label + ' ' + count)
+    },
+      h(Icon, { name: icon, size: 12 }),
+      label,
+      h('span', {
+        style: {
+          fontSize: '10px', fontWeight: 600, minWidth: '15px', height: '15px', padding: '0 4px',
+          borderRadius: '999px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+          background: on ? T.accentSoft : T.sunken, color: on ? T.accent : T.faint,
+          fontVariantNumeric: 'tabular-nums',
+        },
+      }, String(count)))
   }
 
   const chevron = function (isOpenNow) {
-    return h('span', { style: Object.assign({}, S.chevron, { transform: isOpenNow ? 'rotate(90deg)' : 'none' }) }, '▶')
+    return h('span', { style: Object.assign({}, S.chevron, { transform: isOpenNow ? 'rotate(90deg)' : 'none' }) },
+      h(Icon, { name: 'chevron', size: 11, stroke: 2 }))
   }
 
-  const globalOpen = isOpen('global', true)
+  const selectedCount = Object.keys(selected).length
+
+  // --- memory sections -----------------------------------------------------
   const globalSection = tree.globals.length
-    ? h('div', null,
-        h('div', { style: S.groupHead, onClick: function () { toggle('global', true) } },
-          chevron(globalOpen),
-          h('span', { style: Object.assign({}, S.dot, { background: C.blue }) }),
+    ? h('div', { key: 'global' },
+        h('div', { className: 'mem0-ghostrow', style: S.groupHead, onClick: function () { toggle('global', true) } },
+          chevron(isOpen('global', true)),
+          h(Icon, { name: 'globe', size: 12, style: { color: T.accent } }),
           h('span', { style: S.groupName }, '全局'),
-          h('span', { style: S.pill }, tree.globals.length + ' 条'),
-          h('span', { style: S.muted }, '所有项目都可见')
-        ),
-        globalOpen ? h('div', { style: S.grid },
-          tree.globals.map(function (row) {
-            return h(GlobalCard, Object.assign({ key: row.id, row: row }, rowProps))
-          })
-        ) : null
-      )
+          h(Chip, { tone: 'accent' }, tree.globals.length + ' 条'),
+          h('span', { style: S.spacer }),
+          h('span', { style: S.muted }, '所有项目都可见')),
+        isOpen('global', true) ? h('div', { style: S.grid },
+          tree.globals.map(function (row) { return h(MemoryRow, Object.assign({ key: row.id, row: row }, rowProps)) })
+        ) : null)
     : null
 
   const projectSections = tree.projects.map(function (p) {
@@ -1922,37 +2839,33 @@ function MemoryPanel() {
     const levelKey = 'pl:' + p.name
     const levelOpen = isOpen(levelKey, true)
     return h('div', { key: p.name },
-      h('div', { style: S.groupHead, onClick: function () { toggle(key, false) } },
+      h('div', { className: 'mem0-ghostrow', style: S.groupHead, onClick: function () { toggle(key, false) } },
         chevron(projectOpen),
-        h('span', { style: Object.assign({}, S.dot, { background: C.green }) }),
+        h(Icon, { name: 'folder', size: 12, style: { color: T.success } }),
         h('span', { style: S.groupName }, p.name),
-        h('span', { style: S.pill }, p.count + ' 条'),
+        h(Chip, { tone: 'success' }, p.count + ' 条'),
         h('span', { style: S.muted }, p.sessionList.length + ' 个会话 · ' + p.level.length + ' 条项目级'),
         h('span', { style: S.spacer }),
-        h('button', {
-          style: Object.assign({}, S.tiny, { padding: '2px 8px', fontSize: '11px', opacity: 0.9 }),
-          title: '配置此项目下属会话的人设与记忆',
+        h(Button, {
+          kind: 'ghost', size: 'xs', icon: 'gear', title: '配置此项目下属会话的人设与记忆',
           onClick: function (e) {
             e.stopPropagation()
             const targetId = (p.sessionList[0] || {}).id || ''
             setSettingsFor(targetId)
             setShowSettings(true)
-          }
-        }, '配置')
-      ),
+          },
+        }, '配置')),
       projectOpen ? h('div', { style: S.card },
         p.level.length
           ? h('div', null,
-              h('div', { style: S.subHead, onClick: function () { toggle(levelKey, true) } },
+              h('div', { className: 'mem0-ghostrow', style: Object.assign({}, S.subHead, { borderTop: 'none' }), onClick: function () { toggle(levelKey, true) } },
                 chevron(levelOpen),
-                h('span', { style: Object.assign({}, S.dot, { background: C.green }) }),
+                h(Icon, { name: 'layers', size: 11 }),
                 h('span', null, '项目级'),
-                h('span', { style: S.pill }, p.level.length + ' 条')
-              ),
+                h(Chip, { tone: 'neutral' }, p.level.length + ' 条')),
               levelOpen ? p.level.map(function (row) {
-                return h(Row, Object.assign({ key: row.id, row: row }, rowProps))
-              }) : null
-            )
+                return h(MemoryRow, Object.assign({ key: row.id, row: row }, rowProps))
+              }) : null)
           : null,
         p.sessionList.map(function (session) {
           const sk = 's:' + p.name + ':' + session.id
@@ -1961,150 +2874,162 @@ function MemoryPanel() {
           const hasPersona = Boolean(sessionMeta.personaHint && sessionMeta.personaHint.trim())
           const isCurrent = session.id === currentSession || sessionMeta.live
           return h('div', { key: session.id },
-            h('div', { style: S.subHead, onClick: function () { toggle(sk, false) } },
+            h('div', { className: 'mem0-ghostrow', style: Object.assign({}, S.subHead, p.level.length ? {} : { borderTop: 'none' }), onClick: function () { toggle(sk, false) } },
               chevron(sessionOpen),
-              h('span', { style: Object.assign({}, S.dot, { background: isCurrent ? C.green : C.amber }) }),
-              isCurrent ? h('span', { style: { width: 6, height: 6, borderRadius: '50%', background: C.green, flex: 'none', boxShadow: '0 0 6px ' + C.green }, title: '当前活跃会话' }) : null,
-              h('span', { style: { fontSize: '12.5px', fontWeight: 560 } }, titles[session.id] || ('会话 ' + session.id.replace('session-', '').slice(0, 8))),
-              h('span', { style: Object.assign({}, S.mono, { opacity: 0.4 }) }, titles[session.id] ? session.id.replace('session-', '').slice(0, 8) : ''),
-              hasPersona
-                ? h('span', {
-                    style: Object.assign({}, S.pill, {
-                      background: C.blueLight, color: C.blue, borderColor: C.blueBorder, fontSize: '10px', padding: '1px 6px',
-                    }),
-                    title: '已配置助理人设：' + sessionMeta.personaHint,
-                  }, '🎭 已设人设')
-                : null,
-              h('span', { style: S.pill }, session.items.length + ' 条'),
+              h(Icon, { name: 'message', size: 11, style: { color: isCurrent ? T.success : T.faint } }),
+              h('span', { style: { fontSize: '12px', fontWeight: 560, color: T.textSoft, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                titles[session.id] || ('会话 ' + session.id.replace('session-', '').slice(0, 8))),
+              titles[session.id] ? h('span', { style: Object.assign({}, S.mono, { color: T.faint }) }, session.id.replace('session-', '').slice(0, 8)) : null,
+              hasPersona ? h(Chip, { tone: 'accent', title: '已配置助理人设：' + sessionMeta.personaHint }, h(Icon, { name: 'sparkles', size: 9 }), '已设人设') : null,
+              isCurrent ? h(Chip, { tone: 'success' }, '当前') : null,
+              h(Chip, { tone: 'neutral' }, session.items.length + ' 条'),
               h('span', { style: S.spacer }),
-              h('button', {
-                style: Object.assign({}, S.tiny, {
-                  padding: '2px 8px', fontSize: '11px', opacity: 0.9, fontWeight: 550,
-                  color: hasPersona ? C.blue : 'inherit',
-                  borderColor: hasPersona ? C.blueBorder : C.borderStrong,
-                  background: hasPersona ? C.blueLight : 'rgba(128, 128, 128, 0.04)',
-                }),
-                title: '配置此会话的人设、指令与记忆',
+              h(Button, {
+                kind: 'ghost', size: 'xs', icon: 'gear', title: '配置此会话的人设、指令与记忆',
                 onClick: function (e) {
                   e.stopPropagation()
                   setSettingsFor(session.id)
                   setShowSettings(true)
-                }
-              }, '配置')
-            ),
+                },
+              }, '配置')),
             sessionOpen ? session.items.map(function (row) {
-              return h(Row, Object.assign({ key: row.id, row: row }, rowProps))
-            }) : null
-          )
+              return h(MemoryRow, Object.assign({ key: row.id, row: row }, rowProps))
+            }) : null)
         })
-      ) : null
-    )
+      ) : null)
   })
 
-  const total = counts.all || 1
-  const bar = h('div', { style: S.bar },
-    h('div', { style: Object.assign({ width: (counts.global / total * 100) + '%' }, S.segB) }),
-    h('div', { style: Object.assign({ width: (counts.project / total * 100) + '%' }, S.segG) }),
-    h('div', { style: Object.assign({ width: (counts.session / total * 100) + '%' }, S.segA) })
-  )
+  // --- header --------------------------------------------------------------
+  const assistsLabel = totalConfiguredAssists + ' 个定制助理'
 
-  return h('div', { style: S.root },
+  return h('div', { ref: rootRef, style: S.root, className: 'mem0-root' },
+    StyleSheet(),
     h('div', { style: S.head },
       h('div', { style: S.titleRow },
-        h('h2', { style: S.title }, '长期记忆'),
-        h('span', { style: S.summary }, counts.all + ' 条记忆 · ' + sessions.length + ' 个助理'),
-        h('span', { style: S.spacer }),
-        backfill.state === 'running'
-          ? h('button', { style: Object.assign({}, S.btn, S.danger), onClick: stopBackfill }, '停止回填')
-          : h('button', { style: S.btn, onClick: startBackfill }, '全量回填'),
+        h('h2', { style: S.title },
+          h(Icon, { name: 'database', size: 16, style: { color: T.accent } }),
+          '长期记忆'),
         storage
-          ? h('span', {
-              style: Object.assign({}, S.pill, wikiActive
-                ? { color: C.green, borderColor: 'rgba(16, 185, 129, 0.35)', background: C.greenLight }
-                : { color: C.blue, borderColor: C.blueBorder, background: C.blueLight }),
-              title: wikiActive ? 'Markdown 记忆库（全文检索，无需向量化）' : 'mem0 向量库（语义检索）',
-            }, wikiActive ? 'wiki · 全文' : 'mem0 · 向量')
+          ? h(Chip, {
+              tone: wikiActive ? 'success' : 'accent',
+              title: wikiActive ? 'Markdown 记忆库：全文检索，不需要 embedding 接口' : 'mem0 向量库：语义检索',
+            }, h(Icon, { name: wikiActive ? 'file' : 'database', size: 9 }), wikiActive ? 'Markdown' : 'mem0')
           : null,
-        wikiActive
-          ? h('button', { style: S.btn, title: '查看原始对话记录', onClick: function () { setTranscriptFor('') } }, '原始对话')
-          : null,
-        scope === 'all' ? h('button', { style: S.btn, onClick: function () { expandAll(allKeys) } }, '全部展开') : null,
-        scope === 'all' ? h('button', { style: S.btn, onClick: function () { collapseAll(allKeys) } }, '全部折叠') : null,
-        h('button', { style: S.btn, onClick: load, disabled: loading }, loading ? '加载中…' : '刷新'),
-        h('button', { style: Object.assign({}, S.btn, { background: C.blueLight, borderColor: C.blueBorder, color: C.blue, fontWeight: 550 }), onClick: function () { setShowAdd(true) } }, '+ 新建'),
-        h('button', { style: S.btn, onClick: function () { setSettingsFor(''); setShowSettings(true) }, title: '设置' }, '⚙')
-      ),
-      bar,
-      backfill.state === 'running'
-        ? h('div', { style: { fontSize: '11.5px', color: C.amber } },
-            '正在回填：' + (backfill.doneSessions || 0) + '/' + (backfill.sessions || '?') + ' 个会话 · 已提炼 ' + (backfill.turns || 0) + ' 轮')
-        : null,
-      h('div', { style: S.tabs },
-        tab('all', '📚 全部记忆', counts.all),
-        tab('assist', '🤖 会话助理', totalConfiguredAssists)
-      ),
+        h('span', { style: S.spacer }),
+        h(Button, { kind: 'ghost', size: 'sm', icon: 'refresh', title: '刷新', disabled: loading, onClick: function () { load() } }),
+        h(Button, {
+          kind: 'ghost', size: 'sm', icon: 'gear', title: '设置',
+          onClick: function () { setSettingsFor(''); setShowSettings(true) },
+        })),
+      h('div', { style: S.statRow },
+        h(StatCard, { value: counts.all, label: '全部记忆', icon: 'layers', color: T.text, onClick: function () { setAbout('all'); setProject('') } }),
+        h(StatCard, { value: counts.project, label: '项目级', icon: 'folder', color: T.success, onClick: function () { setAbout('all') } }),
+        h(StatCard, { value: counts.session, label: '会话级', icon: 'message', color: T.warn, onClick: function () { setAbout('agent') } })),
       h('div', { style: S.filters },
-        h('input', { style: S.input, value: query, placeholder: scope === 'assist' ? '🔍 搜索助理名称或人设…' : '🔍 搜索记忆内容…', onChange: function (e) { setQuery(e.target.value) } }),
-        scope === 'all' ? h('select', { style: S.select, value: about, onChange: function (e) { setAbout(e.target.value) } },
-          h('option', { value: 'all' }, '全部归属'),
-          h('option', { value: 'user' }, '👤 关于我'),
-          h('option', { value: 'agent' }, '🤖 助手笔记')
-        ) : null,
-        h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) } },
+        h('div', { style: S.searchWrap },
+          h('span', { style: S.searchIcon }, h(Icon, { name: 'search', size: 12 })),
+          h('input', {
+            'data-mem0-search': '1',
+            style: S.search,
+            value: query,
+            placeholder: scope === 'assist' ? '搜索助理名称或人设…' : '搜索记忆内容…（Ctrl + K）',
+            onChange: function (e) { setQuery(e.target.value) },
+          }),
+          query
+            ? h('button', { type: 'button', style: S.clearSearch, title: '清除搜索', onClick: function () { setQuery('') } },
+                h(Icon, { name: 'x', size: 11 }))
+            : null),
+        scope === 'all'
+          ? h('select', { style: S.select, value: about, onChange: function (e) { setAbout(e.target.value) }, title: '按归属筛选' },
+              h('option', { value: 'all' }, '全部归属'),
+              h('option', { value: 'user' }, '关于我'),
+              h('option', { value: 'agent' }, '助手笔记'))
+          : null,
+        h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) }, title: '按项目筛选' },
           h('option', { value: '' }, '全部项目'),
-          projectNames.map(function (name) { return h('option', { key: name, value: name }, name) })
-        )
-      )
-    ),
-    h('div', { style: S.body },
-      Object.keys(selected).length
+          projectNames.map(function (name) { return h('option', { key: name, value: name }, name) }))),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+        h('div', { style: S.tabs },
+          tab('all', 'layers', '全部记忆', counts.all),
+          tab('assist', 'sparkles', '会话助理', totalConfiguredAssists)),
+        h('span', { style: Object.assign({}, S.hint, { flex: 1, minWidth: 0 }) },
+          scope === 'all' ? assistsLabel : '只列已定制人设的会话'),
+        scope === 'all'
+          ? h(Button, { kind: 'ghost', size: 'xs', onClick: function () { expandAll(allKeys) } }, '全部展开')
+          : null,
+        scope === 'all'
+          ? h(Button, { kind: 'ghost', size: 'xs', onClick: function () { collapseAll(allKeys) } }, '全部折叠')
+          : null,
+        h(Button, { kind: 'primary', size: 'sm', icon: 'plus', onClick: function () { setShowAdd(true) } }, '新建')),
+      backfill.state === 'running'
+        ? h('div', {
+            style: {
+              display: 'flex', alignItems: 'center', gap: '7px', padding: '6px 10px',
+              borderRadius: '8px', background: T.warnSoft, fontSize: '11.5px', color: T.warn,
+            },
+          },
+            h(Icon, { name: 'rotate', size: 11 }),
+            h('span', { style: { flex: 1 } },
+              '正在回填：' + (backfill.doneSessions || 0) + '/' + (backfill.sessions || '?') + ' 个会话 · 已提炼 ' + (backfill.turns || 0) + ' 轮'),
+            h(Button, { kind: 'ghost', size: 'xs', onClick: stopBackfill }, '停止'))
+        : null),
+
+    h('div', { className: 'mem0-scroll', style: S.body },
+      selectedCount
         ? h('div', { style: S.selBar },
-            h('span', null, '已选 ' + Object.keys(selected).length + ' 条'),
-            h('button', { style: S.tiny, onClick: function () { runBatch('project') } }, '提升为项目级'),
-            h('button', { style: S.tiny, onClick: function () { runBatch('global') } }, '提升为全局'),
-            h('button', { style: Object.assign({}, S.tiny, S.danger), onClick: function () { runBatch('delete') } }, '删除'),
+            h(Icon, { name: 'check', size: 12 }),
+            h('span', null, '已选 ' + selectedCount + ' 条'),
             h('span', { style: S.spacer }),
-            h('button', { style: S.tiny, onClick: clearSelection }, '取消选择')
-          )
+            h(Button, { kind: 'ghost', size: 'xs', icon: 'arrowUp', onClick: function () { runBatch('project') } }, '提升为项目级'),
+            h(Button, { kind: 'ghost', size: 'xs', icon: 'arrowUp', onClick: function () { runBatch('global') } }, '提升为全局'),
+            h(Button, { kind: 'danger', size: 'xs', icon: 'trash', onClick: function () { runBatch('delete') } }, '删除'),
+            h(Button, { kind: 'ghost', size: 'xs', onClick: clearSelection }, '取消'))
         : null,
-      error ? h('div', { style: { fontSize: '12px', color: C.red, padding: '8px 0' } }, error) : null,
+      error ? h(ErrorBox, null, error) : null,
       (loading && rows.length === 0) ? h('div', { style: S.empty }, '加载中…') : null,
       (!loading && scope === 'all' && filtered.length === 0)
-        ? h('div', { style: S.empty }, '没有匹配的记忆')
+        ? h(EmptyState, {
+            icon: rows.length ? 'search' : 'sparkles',
+            title: rows.length ? '没有匹配的记忆' : '还没有任何记忆',
+            hint: rows.length ? '换个关键词，或把筛选条件改成「全部归属 / 全部项目」。' : '对话会被自动提炼成记忆；也可以点右上角「新建」手动记一条。',
+            action: rows.length
+              ? h(Button, { size: 'sm', icon: 'refresh', onClick: function () { setQuery(''); setAbout('all'); setProject('') } }, '清除筛选')
+              : h(Button, { kind: 'primary', size: 'sm', icon: 'plus', onClick: function () { setShowAdd(true) } }, '新建记忆'),
+          })
         : null,
       (!loading && scope === 'assist' && assistCards.length === 0)
-        ? h('div', { style: S.empty },
-            totalConfiguredAssists === 0
-              ? '暂无定制助理（仅设置了「人设」的会话才作为助理展示；可在设置 ⚙ 中为会话配置人设）'
-              : '没有匹配的助理'
-          )
+        ? h(EmptyState, {
+            icon: 'sparkles', title: '暂无定制助理',
+            hint: totalConfiguredAssists === 0
+              ? '只有设置了「人设」的会话才会作为助理出现在这里；可以在 ⚙ 设置里为会话配置人设。'
+              : '没有匹配的助理',
+            action: h(Button, { size: 'sm', icon: 'gear', onClick: function () { setSettingsFor(''); setShowSettings(true) } }, '去设置人设'),
+          })
         : null,
-      scope === 'assist' ? h(AssistView, {
-        cards: assistCards, titles: titles,
-        project: project,
-        currentSession: currentSession,
-        onConfigure: function (id) { setSettingsFor(id); setShowSettings(true) },
-      }) : null,
+      scope === 'assist'
+        ? h(AssistView, {
+            cards: assistCards, titles: titles, project: project, currentSession: currentSession,
+            onConfigure: function (id) { setSettingsFor(id); setShowSettings(true) },
+          })
+        : null,
       scope === 'all' ? globalSection : null,
-      scope === 'all' ? projectSections : null
-    ),
+      scope === 'all' ? projectSections : null),
+
     showAdd ? h(AddDialog, {
       projects: projectNames, onClose: function () { setShowAdd(false) },
-      onSaved: load, onError: setAddError,
-      currentSession: currentSession,
+      onSaved: load, onError: setAddError, currentSession: currentSession,
     }) : null,
     showSettings ? h(Settings, {
       sessions: sessions, titles: titles, backfill: backfill, initialSession: settingsFor,
-      onStart: startBackfill, onStop: stopBackfill,
-      onSaved: load,
+      onStart: startBackfill, onStop: stopBackfill, onSaved: load,
       onClose: function () { setShowSettings(false) },
     }) : null,
     pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') } }) : null,
     transcriptFor !== null
-      ? h(TranscriptView, {
-          memoryId: transcriptFor || '',
-          onClose: function () { setTranscriptFor(null) },
-        })
+      ? h(TranscriptView, { memoryId: transcriptFor || '', onClose: function () { setTranscriptFor(null) } })
+      : null,
+    drawerRow
+      ? h(MemoryDrawer, { row: drawerRow, onClose: function () { setDrawerRow(null) }, onChanged: load })
       : null
   )
 }
@@ -2114,6 +3039,15 @@ exports.inject = ['slots', 'locale']
 // Exported for the payload tests: the scope rules must be verified as code,
 // not by grepping the bundle.
 exports.buildAddPayload = buildAddPayload
+// Exported for the render smoke test (.tmp-ui/ssr-check.mjs): every view is
+// rendered with the real react-dom/server so a broken prop list fails the
+// build instead of failing the user.
+Object.assign(exports, {
+  StyleSheet: StyleSheet, AddDialog: AddDialog, Settings: Settings,
+  TranscriptView: TranscriptView, PageView: PageView, MemoryPanel: MemoryPanel,
+  MemoryRow: MemoryRow, MemoryDrawer: MemoryDrawer, Button: Button, Segmented: Segmented,
+  SessionsView: SessionsView, AssistView: AssistView, Modal: Modal,
+})
 
 exports.apply = function apply(ctx) {
   ctx.effect(function () { return ctx.locale.register(NS, DICT) }, 'dsh-mem0: locale')
