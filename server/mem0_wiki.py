@@ -1514,33 +1514,124 @@ def _maybe_store_vector(conn: sqlite3.Connection, memory_id: str, body: str) -> 
         return False
 
 
-def _semantic_hits(conn: sqlite3.Connection, query: str, where: str, params: list, limit: int) -> list[dict]:
-    """4th retrieval stream: cosine similarity over vectors table."""
+def vector_stats() -> dict:
+    """Return counts of total memories vs vectorized rows in index.db."""
+    sync_index()
+    conn = _connect()
     try:
+        total = int(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
+        vectorized = int(conn.execute(
+            "SELECT COUNT(DISTINCT v.id) FROM vectors v JOIN memories m ON m.id = v.id"
+        ).fetchone()[0])
+        row = conn.execute("SELECT model FROM vectors LIMIT 1").fetchone()
+        model = str(row["model"] or "") if row else ""
+    finally:
+        conn.close()
+    return {
+        "total": total,
+        "vectorized": vectorized,
+        "missing": max(0, total - vectorized),
+        "model": model,
+    }
+
+
+def backfill_vectors(limit: int = 0, batch_size: int = 24, progress_cb=None, cancel_event=None) -> dict:
+    """Explicitly backfill missing embeddings into the vectors sidecar table."""
+    sync_index()
+    try:
+        import dsh_llm
+        saved = dsh_llm.saved_embed_config()
+        target_model = str(saved.get("model") or os.environ.get("MEM0_EMBED_MODEL") or "bge-m3")
+    except Exception:
+        target_model = str(os.environ.get("MEM0_EMBED_MODEL") or "bge-m3")
+
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT m.id, m.body FROM memories m "
+            "LEFT JOIN vectors v ON v.id = m.id AND v.model = ? "
+            "WHERE v.id IS NULL ORDER BY m.updated_at DESC, m.created_at DESC",
+            (target_model,),
+        ).fetchall()
+        items = [{"id": str(r["id"]), "body": str(r["body"] or "")} for r in rows if str(r["body"] or "").strip()]
+    finally:
+        conn.close()
+
+    total_missing = len(items)
+    if limit and int(limit) > 0:
+        items = items[:int(limit)]
+    bs = max(1, min(int(batch_size or 24), 64))
+    processed = 0
+    embedded = 0
+    failed = 0
+    used_model = target_model
+    stopped = False
+
+    for idx in range(0, len(items), bs):
+        if cancel_event is not None and cancel_event.is_set():
+            stopped = True
+            break
+        chunk = items[idx:idx + bs]
+        res = _embed_texts([c["body"][:2000] for c in chunk])
+        processed += len(chunk)
+        if res is None:
+            failed += len(chunk)
+        else:
+            b_model, b_vecs = res
+            used_model = b_model
+            if len(b_vecs) == len(chunk):
+                with _WRITE_LOCK, _file_lock(_db_path()):
+                    wconn = _connect()
+                    try:
+                        for c, vec in zip(chunk, b_vecs):
+                            wconn.execute(
+                                "INSERT INTO vectors (id, model, dims, vec) VALUES (?, ?, ?, ?) "
+                                "ON CONFLICT(id) DO UPDATE SET model=excluded.model, dims=excluded.dims, vec=excluded.vec",
+                                (c["id"], b_model, len(vec), _pack_vec(vec)),
+                            )
+                        wconn.commit()
+                        embedded += len(chunk)
+                    finally:
+                        wconn.close()
+            else:
+                failed += len(chunk)
+        if callable(progress_cb):
+            try:
+                progress_cb({
+                    "total": len(items),
+                    "total_missing": total_missing,
+                    "processed": processed,
+                    "embedded": embedded,
+                    "failed": failed,
+                    "model": used_model,
+                })
+            except Exception:
+                pass
+
+    return {
+        "ok": True,
+        "total_missing": total_missing,
+        "processed": processed,
+        "embedded": embedded,
+        "failed": failed,
+        "stopped": stopped,
+        "model": used_model,
+        "stats": vector_stats(),
+    }
+
+
+def _semantic_hits(conn: sqlite3.Connection, query: str, where: str, params: list, limit: int) -> list[dict]:
+    """4th retrieval stream: cosine similarity over pre-computed vectors table (never blocks query with backfill)."""
+    try:
+        has_any = conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone()
+        if not has_any:
+            return []
         res = _embed_texts([query])
         if res is None:
             return []
         model, q_vecs = res
         q_vec = q_vecs[0]
         q_dims = len(q_vec)
-        missing_rows = conn.execute(
-            "SELECT m.id, m.body FROM memories m "
-            "LEFT JOIN vectors v ON v.id = m.id AND v.model = ? AND v.dims = ? "
-            "WHERE v.id IS NULL AND " + where + " LIMIT 24",
-            [model, q_dims] + params,
-        ).fetchall()
-        if missing_rows:
-            batch_res = _embed_texts([str(r["body"] or "") for r in missing_rows])
-            if batch_res is not None:
-                b_model, b_vecs = batch_res
-                if b_model == model and len(b_vecs) == len(missing_rows):
-                    for row, vec in zip(missing_rows, b_vecs):
-                        conn.execute(
-                            "INSERT INTO vectors (id, model, dims, vec) VALUES (?, ?, ?, ?) "
-                            "ON CONFLICT(id) DO UPDATE SET model=excluded.model, dims=excluded.dims, vec=excluded.vec",
-                            (str(row["id"]), model, len(vec), _pack_vec(vec)),
-                        )
-                    conn.commit()
         scored = []
         for row in conn.execute(
             "SELECT m.*, v.vec FROM memories m JOIN vectors v ON v.id = m.id "
@@ -2848,7 +2939,7 @@ def _parse_json_obj(text: str) -> dict | None:
     return None
 
 
-def _call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 400) -> dict | None:
+def _call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 4096, timeout: float = 35.0) -> dict | None:
     try:
         import dsh_llm
         cfg = (dsh_llm.llm_config() or {}).get("config") or {}
@@ -2857,21 +2948,25 @@ def _call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 400) 
             return None
         base_url = str(cfg.get("openai_base_url") or "").strip() or None
         model = str(cfg.get("model") or "gpt-4o-mini").strip()
+        # Reasoning/thinking models (e.g. gemini-4-neon, DeepSeek-R1, o1/o3) spend max_tokens
+        # on internal reasoning before emitting content; a low cap causes finish_reason='length'
+        # with content=None. Keep a safe floor >= 4096.
+        eff_max_tokens = max(int(max_tokens or 0), int(cfg.get("max_tokens") or 0), 4096)
         _ensure_pylibs()
         from openai import OpenAI
-        client = OpenAI(api_key=api_key, base_url=base_url, timeout=15.0)
+        client = OpenAI(api_key=api_key, base_url=base_url, timeout=float(timeout or 35.0))
         msgs = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
         try:
             resp = client.chat.completions.create(
-                model=model, messages=msgs, temperature=0.1, max_tokens=max_tokens,
+                model=model, messages=msgs, temperature=0.1, max_tokens=eff_max_tokens,
                 response_format={"type": "json_object"},
             )
         except Exception:
             resp = client.chat.completions.create(
-                model=model, messages=msgs, temperature=0.1, max_tokens=max_tokens,
+                model=model, messages=msgs, temperature=0.1, max_tokens=eff_max_tokens,
             )
         content = resp.choices[0].message.content or ""
         return _parse_json_obj(content)
@@ -2879,10 +2974,13 @@ def _call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 400) 
         return None
 
 
-def enrich_memories(project: str = "", limit: int = 50, yes: bool = False) -> dict:
-    """Backfill missing tags (and summarize over-long auto-capture logs) with LLM."""
+def enrich_memories(project: str = "", limit: int = 50, yes: bool = False,
+                    batch_size: int = 6, workers: int = 3,
+                    progress_cb=None, cancel_event=None) -> dict:
+    """Backfill missing tags (and summarize over-long auto-capture logs) with batched concurrent LLM calls."""
     sync_index()
-    limit_n = max(1, int(limit or 50))
+    raw_limit = 50 if limit is None else int(limit)
+    limit_n = raw_limit if raw_limit > 0 else 0  # 0 means all matching candidates
     conn = _connect()
     try:
         clauses, params = [], []
@@ -2898,7 +2996,7 @@ def enrich_memories(project: str = "", limit: int = 50, yes: bool = False) -> di
     finally:
         conn.close()
 
-    candidates = []
+    all_candidates = []
     for r in rows:
         tags = [t for t in str(r["tags"] or "").split(",") if t.strip()]
         body = str(r["body"] or "")
@@ -2906,7 +3004,7 @@ def enrich_memories(project: str = "", limit: int = 50, yes: bool = False) -> di
         needs_tags = len(tags) == 0
         can_summarize = (source in _AUTO_LOG_SOURCES and len(body) > 300 and "<details><summary>原文</summary>" not in body)
         if needs_tags or can_summarize:
-            candidates.append({
+            all_candidates.append({
                 "id": str(r["id"]),
                 "project": str(r["project"] or ""),
                 "source": source,
@@ -2915,8 +3013,9 @@ def enrich_memories(project: str = "", limit: int = 50, yes: bool = False) -> di
                 "needs_tags": needs_tags,
                 "can_summarize": can_summarize,
             })
-        if len(candidates) >= limit_n:
-            break
+
+    total_candidates = len(all_candidates)
+    candidates = all_candidates[:limit_n] if limit_n > 0 else all_candidates
 
     sample = [{
         "id": c["id"],
@@ -2930,6 +3029,7 @@ def enrich_memories(project: str = "", limit: int = 50, yes: bool = False) -> di
     if not yes:
         return {
             "ok": True,
+            "total_candidates": total_candidates,
             "processed": len(candidates),
             "updated": 0,
             "skipped": 0,
@@ -2937,22 +3037,60 @@ def enrich_memories(project: str = "", limit: int = 50, yes: bool = False) -> di
             "sample": sample,
         }
 
-    updated = 0
-    skipped = 0
-    sys_prompt = (
+    single_sys_prompt = (
         "你是记忆库整理助手。为输入的单条记忆提取 1-3 个简短中文或英文标签（tags）。"
         "仅当请求明确要求摘要时，才在 summary 字段给出 1-2 句简体中文精炼摘要；否则 summary 留空字符串。"
         "严格返回 JSON：{\"tags\": [\"...\"], \"summary\": \"\"}"
     )
-    for c in candidates:
+    batch_sys_prompt = (
+        "你是记忆库整理助手。下面以 JSON 数组提供多条待整理记忆，请为每一条提取 1-3 个简短中文或英文主题标签（tags）。"
+        "仅当该条 need_summary 为 true 时，在 summary 字段给出 1-2 句简体中文精炼摘要（保留关键技术名/路径/结论）；"
+        "当 need_summary 为 false 时，summary 必须留空字符串。"
+        "严格返回 JSON：{\"items\": [{\"id\": \"...\", \"tags\": [\"...\"], \"summary\": \"\"}]}"
+    )
+
+    def _enrich_single(c: dict) -> dict | None:
         user_prompt = (
             f"是否需要摘要: {'是' if c['can_summarize'] else '否'}\n"
             f"记忆内容:\n{c['body'][:2000]}"
         )
-        data = _call_llm_json(sys_prompt, user_prompt, max_tokens=300)
-        if not data:
-            skipped += 1
-            continue
+        data = _call_llm_json(single_sys_prompt, user_prompt, max_tokens=4096, timeout=30.0)
+        if not isinstance(data, dict):
+            return None
+        return {"tags": data.get("tags"), "summary": data.get("summary")}
+
+    def _process_chunk(chunk: list[dict]) -> list[tuple[dict, dict | None]]:
+        if cancel_event is not None and cancel_event.is_set():
+            return []
+        if len(chunk) == 1:
+            return [(chunk[0], _enrich_single(chunk[0]))]
+        payload = [{
+            "id": c["id"],
+            "need_summary": bool(c["can_summarize"]),
+            "text": c["body"][:1400],
+        } for c in chunk]
+        batch_prompt = json.dumps(payload, ensure_ascii=False)
+        max_tok = max(4096, min(8192, len(chunk) * 600))
+        data = _call_llm_json(batch_sys_prompt, batch_prompt, max_tokens=max_tok, timeout=50.0)
+        by_id: dict[str, dict] = {}
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            for item in data["items"]:
+                if isinstance(item, dict) and item.get("id"):
+                    by_id[str(item["id"])] = item
+        results: list[tuple[dict, dict | None]] = []
+        for c in chunk:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            entry = by_id.get(c["id"])
+            if entry is None:
+                # Graceful fallback to single-item call if batch missed an item or returned legacy single schema.
+                entry = _enrich_single(c)
+            results.append((c, entry))
+        return results
+
+    def _apply_one(c: dict, data: dict | None) -> bool:
+        if not isinstance(data, dict):
+            return False
         new_tags = _normalize_tags(data.get("tags"))[:3]
         summary = str(data.get("summary") or "").strip() if c["can_summarize"] else ""
         patch: dict = {}
@@ -2962,21 +3100,81 @@ def enrich_memories(project: str = "", limit: int = 50, yes: bool = False) -> di
         if c["can_summarize"] and summary and len(summary) < len(c["body"]):
             new_text = summary + "\n\n<details><summary>原文</summary>\n\n" + c["body"] + "\n\n</details>"
         if not patch and new_text is None:
-            skipped += 1
-            continue
+            return False
         try:
             stored = update_memory(c["id"], text=new_text, patch=patch or None)
-            if stored is not None:
-                updated += 1
-            else:
-                skipped += 1
+            return stored is not None
         except Exception:
-            skipped += 1
+            return False
+
+    bs = max(1, min(int(batch_size or 6), 12))
+    wk = max(1, min(int(workers or 3), 6))
+    chunks = [candidates[i:i + bs] for i in range(0, len(candidates), bs)]
+    updated = 0
+    skipped = 0
+    done_count = 0
+    stopped = False
+
+    def _emit_progress():
+        if callable(progress_cb):
+            try:
+                progress_cb({
+                    "total": len(candidates),
+                    "total_candidates": total_candidates,
+                    "processed": done_count,
+                    "updated": updated,
+                    "skipped": skipped,
+                })
+            except Exception:
+                pass
+
+    _emit_progress()
+    if wk == 1 or len(chunks) <= 1:
+        for chunk in chunks:
+            if cancel_event is not None and cancel_event.is_set():
+                stopped = True
+                break
+            for c, entry in _process_chunk(chunk):
+                done_count += 1
+                if _apply_one(c, entry):
+                    updated += 1
+                else:
+                    skipped += 1
+            _emit_progress()
+    else:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        # Submit in bounded waves so cancel_event takes effect quickly without queuing hundreds of chunks.
+        wave_size = wk * 2
+        for w_start in range(0, len(chunks), wave_size):
+            if cancel_event is not None and cancel_event.is_set():
+                stopped = True
+                break
+            wave = chunks[w_start:w_start + wave_size]
+            with ThreadPoolExecutor(max_workers=wk) as pool:
+                futs = [pool.submit(_process_chunk, ch) for ch in wave]
+                for fut in as_completed(futs):
+                    try:
+                        pairs = fut.result()
+                    except Exception:
+                        pairs = []
+                    for c, entry in pairs:
+                        done_count += 1
+                        if _apply_one(c, entry):
+                            updated += 1
+                        else:
+                            skipped += 1
+                    _emit_progress()
+            if cancel_event is not None and cancel_event.is_set():
+                stopped = True
+                break
+
     return {
         "ok": True,
-        "processed": len(candidates),
+        "total_candidates": total_candidates,
+        "processed": done_count,
         "updated": updated,
         "skipped": skipped,
+        "stopped": stopped,
         "dry_run": False,
         "sample": sample,
     }

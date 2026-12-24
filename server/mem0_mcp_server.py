@@ -379,10 +379,19 @@ def _ask_http_release_lock() -> None:
         port_file = os.path.join(data_dir(), "http-port.txt")
         with open(port_file, "r", encoding="utf-8") as fh:
             port = int(fh.read().strip())
+        headers = {"content-type": "application/json"}
+        token_file = os.path.join(data_dir(), "http-token.txt")
+        try:
+            with open(token_file, "r", encoding="utf-8") as tfh:
+                tok = tfh.read().strip()
+                if tok:
+                    headers["X-Mem0-Token"] = tok
+        except OSError:
+            pass
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/admin/release",
             data=b"{}",
-            headers={"content-type": "application/json"},
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=1.5) as resp:
@@ -1107,19 +1116,21 @@ def _distill_turn_to_facts(messages) -> list[dict] | None:
     try:
         _activate_pylibs()
         from openai import OpenAI
-        client = OpenAI(api_key=api_key, base_url=base_url, timeout=15.0)
+        # Keep max_tokens >= 4096 so thinking/reasoning models do not exhaust the budget before emitting JSON.
+        eff_max_tokens = max(int(cfg.get("max_tokens") or 0), 4096)
+        client = OpenAI(api_key=api_key, base_url=base_url, timeout=25.0)
         req_msgs = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": turn_text[:4500]},
         ]
         try:
             resp = client.chat.completions.create(
-                model=model, messages=req_msgs, temperature=0.1, max_tokens=512,
+                model=model, messages=req_msgs, temperature=0.1, max_tokens=eff_max_tokens,
                 response_format={"type": "json_object"},
             )
         except Exception:
             resp = client.chat.completions.create(
-                model=model, messages=req_msgs, temperature=0.1, max_tokens=512,
+                model=model, messages=req_msgs, temperature=0.1, max_tokens=eff_max_tokens,
             )
         raw = resp.choices[0].message.content or ""
     except Exception:
@@ -1794,7 +1805,62 @@ def recall_context(query: str, token_budget: int = 800, scope: str = "auto",
     return block or "（没有找到相关记忆）"
 
 
-def _format_capped_block(header: str, items: list[dict], max_chars: int) -> tuple[str, list[str]]:
+_DETAILS_BLOCK_RE = re.compile(r"<details\b[^>]*>[\s\S]*?</details>", re.IGNORECASE)
+_GENERIC_QUERY_EXACT = {
+    "继续", "好的", "收到", "明白", "谢谢", "感谢", "开始", "开始吧", "可以", "没问题", "行", "嗯",
+    "ok", "okay", "yes", "no", "thanks", "continue", "go ahead", "sure", "done",
+}
+_GENERIC_QUERY_STRIP_RE = re.compile(
+    r"(现在的代码|当前代码|目前代码|这个项目|还有什么|有什么|怎么样|怎么看|评价一下|你觉得|建议吗|建议|可以吗|吗|呢|吧|啊|的|了|呢|嘛|[\s\.,!?;:'\"()（）【】\[\]，。！？、：；—\-])"
+)
+
+
+def _strip_details_for_recall(text: str) -> str:
+    raw = _DETAILS_BLOCK_RE.sub("", str(text or ""))
+    return " ".join(raw.split()).strip()
+
+
+def _is_generic_recall_query(query: str) -> bool:
+    q = str(query or "").strip()
+    if not q:
+        return True
+    low = q.lower().strip(" .,!?;:，。！？；：")
+    if low in _GENERIC_QUERY_EXACT:
+        return True
+    # Strip generic conversational filler; if almost nothing concrete remains, skip auto recall.
+    rem = _GENERIC_QUERY_STRIP_RE.sub("", low)
+    return len(rem) < 2
+
+
+def _is_recent_own_session_log(item: dict, sid: str, max_age_sec: float = 600.0) -> bool:
+    if not sid:
+        return False
+    meta = item.get("metadata") or {}
+    item_sid = str(meta.get("session_id") or meta.get("session") or "")
+    if str(meta.get("scope") or "") != "session" or item_sid != sid:
+        return False
+    src = str(meta.get("source") or "")
+    if src not in ("autosave", "sweep", "backfill"):
+        return False
+    body = str(item.get("memory") or "").lstrip()
+    # Raw turn logs from the active session within the recent window are already in LLM context.
+    ts_raw = str(
+        item.get("updated_at") or item.get("created_at")
+        or meta.get("updated_at") or meta.get("created_at") or ""
+    ).strip()
+    if ts_raw:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                ts = time.mktime(time.strptime(ts_raw[:19], fmt))
+                if abs(time.time() - ts) <= max_age_sec:
+                    return True
+                break
+            except (ValueError, OverflowError):
+                continue
+    return body.startswith("**用户**：") and len(body) > 240
+
+
+def _format_capped_block(header: str, items: list[dict], max_chars: int, max_item_chars: int = 0) -> tuple[str, list[str]]:
     if not items:
         return "", []
     lines: list[str] = []
@@ -1805,18 +1871,19 @@ def _format_capped_block(header: str, items: list[dict], max_chars: int) -> tupl
         meta = item.get("metadata") or {}
         sc = str(meta.get("scope") or "")
         sc_label = {"global": "全局", "project": "项目", "session": "本会话"}.get(sc, sc or "记忆")
-        body = " ".join(str(item.get("memory") or "").split())
+        body = _strip_details_for_recall(item.get("memory") or "")
         if not body:
             continue
+        if max_item_chars > 0 and len(body) > max_item_chars:
+            body = body[:max_item_chars - 1].rstrip() + "…"
         line = f"- [{sc_label}] {body}"
         sep = 1 if lines else 0
         if cur_len + sep + len(line) > max_chars:
-            if not lines:
-                avail = max_chars - cur_len - 1
-                if avail >= 12:
-                    lines.append(line[:avail] + "…")
-                    if mid:
-                        ids.append(mid)
+            avail = max_chars - cur_len - sep - 1
+            if (not lines and avail >= 12) or (lines and avail >= 40):
+                lines.append(line[:avail].rstrip() + "…")
+                if mid:
+                    ids.append(mid)
             break
         lines.append(line)
         if mid:
@@ -1841,7 +1908,7 @@ def snapshot_context(session: str = "", project: str = "") -> dict:
             p_doc = json.loads(list_all(limit=6, scope="project", session=_sid, project=proj))
             p_rows = (p_doc.get("result") or {}).get("results") or []
         rows = g_rows[:8] + p_rows[:6]
-    text, ids = _format_capped_block("[memory snapshot]\n", rows, 900)
+    text, ids = _format_capped_block("[memory snapshot]\n", rows, 900, max_item_chars=140)
     return {"ok": True, "text": text, "ids": ids}
 
 
@@ -1869,7 +1936,7 @@ def recall_step_context(query: str, session: str = "", project: str = "",
                         exclude_ids: list[str] | None = None, limit: int = 4) -> dict:
     """Pre-step lightweight recall: scope=auto, remember=False, 600-char hard cap."""
     q = str(query or "").strip()
-    if not q:
+    if not q or _is_generic_recall_query(q):
         return {"ok": True, "text": "", "ids": []}
     sid = current_session(session)
     proj = current_project(project)
@@ -1889,19 +1956,210 @@ def recall_step_context(query: str, session: str = "", project: str = "",
         rid = str(r.get("id") or "")
         if rid and rid in exclude:
             continue
+        if _is_recent_own_session_log(r, sid):
+            continue
         if _is_low_recall_score(r, top_score):
             continue
         filtered.append(r)
         if len(filtered) >= req_limit:
             break
-    text, ids = _format_capped_block("[recalled memories]\n", filtered, 600)
+    text, ids = _format_capped_block("[recalled memories]\n", filtered, 600, max_item_chars=160)
     return {"ok": True, "text": text, "ids": ids}
 
 
-def wiki_enrich(project: str = "", limit: int = 50, yes: bool = False) -> dict:
+def wiki_enrich(project: str = "", limit: int = 50, yes: bool = False, batch_size: int = 6, workers: int = 3) -> dict:
     if storage_backend() != "wiki":
         return {"ok": False, "error": "仅 Markdown wiki 后端支持 enrich"}
-    return _wiki().enrich_memories(project=project, limit=limit, yes=yes)
+    return _wiki().enrich_memories(project=project, limit=limit, yes=yes, batch_size=batch_size, workers=workers)
+
+
+_ENRICH_LOCK = threading.Lock()
+_ENRICH_CANCEL = threading.Event()
+_ENRICH_STATE: dict = {
+    "running": False,
+    "done": False,
+    "stopped": False,
+    "total": 0,
+    "total_candidates": 0,
+    "processed": 0,
+    "updated": 0,
+    "skipped": 0,
+    "error": "",
+    "started_at": 0.0,
+    "finished_at": 0.0,
+}
+
+
+def enrich_job_status() -> dict:
+    with _ENRICH_LOCK:
+        return {"ok": True, **dict(_ENRICH_STATE)}
+
+
+def stop_enrich_job() -> dict:
+    _ENRICH_CANCEL.set()
+    with _ENRICH_LOCK:
+        return {"ok": True, "stopping": bool(_ENRICH_STATE.get("running")), **dict(_ENRICH_STATE)}
+
+
+def start_enrich_job(project: str = "", limit: int = 0, batch_size: int = 6, workers: int = 3, on_done=None) -> dict:
+    if storage_backend() != "wiki":
+        return {"ok": False, "error": "仅 Markdown wiki 后端支持 enrich"}
+    with _ENRICH_LOCK:
+        if _ENRICH_STATE.get("running"):
+            return {"ok": True, "already_running": True, **dict(_ENRICH_STATE)}
+        _ENRICH_CANCEL.clear()
+        _ENRICH_STATE.update({
+            "running": True,
+            "done": False,
+            "stopped": False,
+            "total": 0,
+            "total_candidates": 0,
+            "processed": 0,
+            "updated": 0,
+            "skipped": 0,
+            "error": "",
+            "started_at": time.time(),
+            "finished_at": 0.0,
+        })
+        snap = dict(_ENRICH_STATE)
+
+    def _on_progress(prog: dict) -> None:
+        with _ENRICH_LOCK:
+            for k in ("total", "total_candidates", "processed", "updated", "skipped"):
+                if k in prog:
+                    _ENRICH_STATE[k] = int(prog[k])
+
+    def _runner() -> None:
+        try:
+            res = _wiki().enrich_memories(
+                project=project,
+                limit=limit,
+                yes=True,
+                batch_size=batch_size,
+                workers=workers,
+                progress_cb=_on_progress,
+                cancel_event=_ENRICH_CANCEL,
+            )
+            with _ENRICH_LOCK:
+                _ENRICH_STATE.update({
+                    "running": False,
+                    "done": not bool(res.get("stopped")),
+                    "stopped": bool(res.get("stopped")),
+                    "total_candidates": int(res.get("total_candidates") or _ENRICH_STATE.get("total_candidates") or 0),
+                    "processed": int(res.get("processed") or 0),
+                    "updated": int(res.get("updated") or 0),
+                    "skipped": int(res.get("skipped") or 0),
+                    "error": "" if res.get("ok") else str(res.get("error") or "enrich failed"),
+                    "finished_at": time.time(),
+                })
+            if callable(on_done):
+                try:
+                    on_done()
+                except Exception:
+                    pass
+        except Exception as exc:
+            with _ENRICH_LOCK:
+                _ENRICH_STATE.update({
+                    "running": False,
+                    "done": False,
+                    "error": type(exc).__name__ + ": " + str(exc),
+                    "finished_at": time.time(),
+                })
+
+    threading.Thread(target=_runner, daemon=True, name="mem0-wiki-enrich").start()
+    return {"ok": True, **snap}
+
+
+_VEC_LOCK = threading.Lock()
+_VEC_CANCEL = threading.Event()
+_VEC_STATE: dict = {
+    "running": False,
+    "done": False,
+    "stopped": False,
+    "total": 0,
+    "total_missing": 0,
+    "processed": 0,
+    "embedded": 0,
+    "failed": 0,
+    "model": "",
+    "error": "",
+    "started_at": 0.0,
+    "finished_at": 0.0,
+}
+
+
+def vector_backfill_status() -> dict:
+    stats = _wiki().vector_stats() if storage_backend() == "wiki" else {"total": 0, "vectorized": 0, "missing": 0, "model": ""}
+    with _VEC_LOCK:
+        return {"ok": True, "stats": stats, **dict(_VEC_STATE)}
+
+
+def start_vector_backfill(limit: int = 0, batch_size: int = 24, sync: bool = False) -> dict:
+    if storage_backend() != "wiki":
+        return {"ok": False, "error": "仅 Markdown wiki 后端支持向量补齐"}
+    if sync:
+        res = _wiki().backfill_vectors(limit=limit, batch_size=batch_size)
+        return res
+    with _VEC_LOCK:
+        if _VEC_STATE.get("running"):
+            return {"ok": True, "already_running": True, "stats": _wiki().vector_stats(), **dict(_VEC_STATE)}
+        _VEC_CANCEL.clear()
+        _VEC_STATE.update({
+            "running": True,
+            "done": False,
+            "stopped": False,
+            "total": 0,
+            "total_missing": 0,
+            "processed": 0,
+            "embedded": 0,
+            "failed": 0,
+            "model": "",
+            "error": "",
+            "started_at": time.time(),
+            "finished_at": 0.0,
+        })
+        snap = dict(_VEC_STATE)
+
+    def _on_progress(prog: dict) -> None:
+        with _VEC_LOCK:
+            for k in ("total", "total_missing", "processed", "embedded", "failed"):
+                if k in prog:
+                    _VEC_STATE[k] = int(prog[k])
+            if prog.get("model"):
+                _VEC_STATE["model"] = str(prog["model"])
+
+    def _runner() -> None:
+        try:
+            res = _wiki().backfill_vectors(
+                limit=limit,
+                batch_size=batch_size,
+                progress_cb=_on_progress,
+                cancel_event=_VEC_CANCEL,
+            )
+            with _VEC_LOCK:
+                _VEC_STATE.update({
+                    "running": False,
+                    "done": not bool(res.get("stopped")),
+                    "stopped": bool(res.get("stopped")),
+                    "total_missing": int(res.get("total_missing") or 0),
+                    "processed": int(res.get("processed") or 0),
+                    "embedded": int(res.get("embedded") or 0),
+                    "failed": int(res.get("failed") or 0),
+                    "model": str(res.get("model") or ""),
+                    "error": "" if res.get("ok") else str(res.get("error") or "backfill failed"),
+                    "finished_at": time.time(),
+                })
+        except Exception as exc:
+            with _VEC_LOCK:
+                _VEC_STATE.update({
+                    "running": False,
+                    "done": False,
+                    "error": type(exc).__name__ + ": " + str(exc),
+                    "finished_at": time.time(),
+                })
+
+    threading.Thread(target=_runner, daemon=True, name="mem0-wiki-vec-backfill").start()
+    return {"ok": True, "stats": _wiki().vector_stats(), **snap}
 
 
 def wiki_compact(days: int = 30, yes: bool = False) -> dict:
@@ -2182,6 +2440,12 @@ def _start_http_api() -> int:
             except OSError:
                 pass
 
+        def _authorized(self) -> bool:
+            import hmac
+            supplied = str(self.headers.get("X-Mem0-Token") or "").strip()
+            expected = _instance_token()
+            return bool(supplied) and hmac.compare_digest(supplied, expected)
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             params = parse_qs(parsed.query)
@@ -2189,6 +2453,8 @@ def _start_http_api() -> int:
             try:
                 if parsed.path == "/health":
                     return self._send(200, _health_payload())
+                if not self._authorized():
+                    return self._send(401, {"ok": False, "error": "unauthorized"})
                 if parsed.path == "/storage":
                     return self._send(200, {
                         "ok": True,
@@ -2196,9 +2462,14 @@ def _start_http_api() -> int:
                         "hybridVector": hybrid_vector_enabled(),
                         "vault": _wiki()._root() if storage_backend() == "wiki" else "",
                         "migration": _storage_settings().get("migration") or {},
+                        "vectorStats": _wiki().vector_stats() if storage_backend() == "wiki" else {},
                     })
                 if parsed.path == "/wiki/health":
                     return self._send(200, wiki_health())
+                if parsed.path == "/wiki/enrich/status":
+                    return self._send(200, enrich_job_status())
+                if parsed.path == "/wiki/vectors/status":
+                    return self._send(200, vector_backfill_status())
                 if parsed.path == "/wiki/page":
                     return self._send(200, wiki_page((params.get("id") or [""])[0]))
                 if parsed.path == "/wiki/graph":
@@ -2261,6 +2532,8 @@ def _start_http_api() -> int:
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
+            if not self._authorized():
+                return self._send(401, {"ok": False, "error": "unauthorized"})
             try:
                 length = int(self.headers.get("content-length", 0))
                 body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
@@ -2293,13 +2566,39 @@ def _start_http_api() -> int:
                     cli._invalidate_panel_cache()
                     return self._send(200, synced)
                 if parsed.path == "/wiki/enrich":
+                    raw_lim = payload.get("limit")
+                    lim_val = 50 if raw_lim is None else int(raw_lim)
                     out = wiki_enrich(
                         project=str(payload.get("project") or ""),
-                        limit=int(payload.get("limit") or 50),
+                        limit=lim_val,
                         yes=bool(payload.get("yes")),
+                        batch_size=int(payload.get("batch_size") or 6),
+                        workers=int(payload.get("workers") or 3),
                     )
                     if out.get("ok") and out.get("updated"):
                         cli._invalidate_panel_cache()
+                    return self._send(200, out)
+                if parsed.path == "/wiki/enrich/start":
+                    raw_lim = payload.get("limit")
+                    lim_val = 0 if raw_lim is None else int(raw_lim)
+                    out = start_enrich_job(
+                        project=str(payload.get("project") or ""),
+                        limit=lim_val,
+                        batch_size=int(payload.get("batch_size") or 6),
+                        workers=int(payload.get("workers") or 3),
+                        on_done=cli._invalidate_panel_cache,
+                    )
+                    return self._send(200, out)
+                if parsed.path == "/wiki/enrich/stop":
+                    return self._send(200, stop_enrich_job())
+                if parsed.path == "/wiki/vectors/backfill":
+                    raw_lim = payload.get("limit")
+                    lim_val = 0 if raw_lim is None else int(raw_lim)
+                    out = start_vector_backfill(
+                        limit=lim_val,
+                        batch_size=int(payload.get("batch_size") or 24),
+                        sync=bool(payload.get("sync")),
+                    )
                     return self._send(200, out)
                 if parsed.path == "/wiki/compact":
                     days_val = 30 if payload.get("days") is None else int(payload.get("days"))
@@ -2560,6 +2859,8 @@ def _start_http_api() -> int:
             os.makedirs(data_dir(), exist_ok=True)
             with open(os.path.join(data_dir(), "http-port.txt"), "w", encoding="utf-8") as fh:
                 fh.write(str(base + offset))
+            with open(os.path.join(data_dir(), "http-token.txt"), "w", encoding="utf-8") as tfh:
+                tfh.write(_instance_token())
         except OSError as exc:
             sys.stderr.write("dsh-mem0: failed to write http-port.txt: " + str(exc) + "\n")
         return base + offset

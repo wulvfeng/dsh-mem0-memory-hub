@@ -45,10 +45,19 @@ def _release_server_lock() -> None:
         port_file = os.path.join(data_dir(), "http-port.txt")
         with open(port_file, "r", encoding="utf-8") as fh:
             port = int(fh.read().strip())
+        headers = {"content-type": "application/json"}
+        token_file = os.path.join(data_dir(), "http-token.txt")
+        try:
+            with open(token_file, "r", encoding="utf-8") as tfh:
+                tok = tfh.read().strip()
+                if tok:
+                    headers["X-Mem0-Token"] = tok
+        except OSError:
+            pass
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/admin/release",
             data=b"{}",
-            headers={"content-type": "application/json"},
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=2.0) as resp:

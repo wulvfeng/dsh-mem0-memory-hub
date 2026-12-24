@@ -17,7 +17,7 @@ const http = require('node:http')
 
 /** Issue one request and resolve `{ ok, doc }`; never rejects. */
 function requestOnce(options) {
-  const { port, method, path, body, timeoutMs } = options
+  const { port, method, path, body, timeoutMs, token } = options
   return new Promise((resolve) => {
     let settled = false
     const finish = (value) => {
@@ -27,6 +27,9 @@ function requestOnce(options) {
     }
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8')
     const headers = {}
+    if (token) {
+      headers['X-Mem0-Token'] = String(token)
+    }
     if (payload) {
       headers['content-type'] = 'application/json; charset=utf-8'
       headers['content-length'] = payload.length
@@ -82,8 +85,14 @@ function requestOnce(options) {
  */
 async function requestWithRecovery(options) {
   const {
-    ensure, recover, port: knownPort, method, path, body, timeoutMs,
+    ensure, recover, port: knownPort, method, path, body, timeoutMs, getToken, token,
   } = options
+  const resolveToken = () => {
+    if (typeof getToken === 'function') {
+      try { return String(getToken() || '') } catch (e) { return '' }
+    }
+    return token ? String(token) : ''
+  }
 
   const firstPort = knownPort || (ensure ? await ensure() : 0)
   if (!firstPort && recover) {
@@ -92,23 +101,25 @@ async function requestWithRecovery(options) {
     // always fails and only the second one succeeds.
     const recoveredPort = await recover(0)
     if (recoveredPort) {
-      const result = await requestOnce({ port: recoveredPort, method, path, body, timeoutMs })
+      const result = await requestOnce({ port: recoveredPort, method, path, body, timeoutMs, token: resolveToken() })
       return Object.assign(result, { recovered: true, port: recoveredPort })
     }
     return { ok: false, error: 'service unavailable' }
   }
   if (!firstPort) return { ok: false, error: 'service unavailable' }
 
-  const first = await requestOnce({ port: firstPort, method, path, body, timeoutMs })
-  // Any HTTP answer means the process is alive: hand it back untouched.
-  if (first.ok) return first
+  const first = await requestOnce({ port: firstPort, method, path, body, timeoutMs, token: resolveToken() })
+  // Any non-401 HTTP answer means the process is alive and authorized: hand it back untouched.
+  // A 401 indicates our token is stale (e.g. port restarted with a fresh token), so recover once.
+  if (first.ok && first.status !== 401) return first
   if (!recover) return first
 
   const nextPort = await recover(firstPort)
   if (!nextPort) {
+    if (first.ok) return first
     return { ok: false, error: 'service unavailable after recovery', firstError: first.error }
   }
-  const second = await requestOnce({ port: nextPort, method, path, body, timeoutMs })
+  const second = await requestOnce({ port: nextPort, method, path, body, timeoutMs, token: resolveToken() })
   return Object.assign(second, { recovered: true, port: nextPort })
 }
 

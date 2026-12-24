@@ -161,7 +161,9 @@ def main() -> int:
 
     def get(path):
         try:
-            with urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path), timeout=5) as resp:
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path),
+                                         headers={"X-Mem0-Token": srv._instance_token()})
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
@@ -169,12 +171,20 @@ def main() -> int:
     def post(path, payload):
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=data,
-                                     headers={"content-type": "application/json"}, method="POST")
+                                     headers={"content-type": "application/json", "X-Mem0-Token": srv._instance_token()}, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
+
+    # Verify unauthorized request without X-Mem0-Token is rejected with 401.
+    unauth_status = 0
+    try:
+        urllib.request.urlopen("http://127.0.0.1:%d/list" % port, timeout=5)
+    except urllib.error.HTTPError as err:
+        unauth_status = err.code
+    check("GET /list without token returns 401", unauth_status == 401, unauth_status)
 
     storage = get("/storage")
     check("GET /storage reports wiki", storage.get("backend") == "wiki", storage)

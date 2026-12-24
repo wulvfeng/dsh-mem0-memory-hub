@@ -1644,9 +1644,12 @@ function Settings(props) {
   const [preStepRecall, setPreStepRecall] = useState(true)
   const [enrichBusy, setEnrichBusy] = useState(false)
   const [enrichResult, setEnrichResult] = useState(null)
+  const [enrichJob, setEnrichJob] = useState(null)
   const [compactBusy, setCompactBusy] = useState(false)
   const [compactResult, setCompactResult] = useState(null)
   const [hybridBusy, setHybridBusy] = useState(false)
+  const [vecJob, setVecJob] = useState(null)
+  const [vecBusy, setVecBusy] = useState(false)
   const [embed, setEmbed] = useState(null)
   const [embedBase, setEmbedBase] = useState('')
   const [embedModel, setEmbedModel] = useState('bge-m3')
@@ -2014,7 +2017,7 @@ function Settings(props) {
     if (enrichBusy) return
     setEnrichBusy(true)
     setActionError('')
-    post('/wiki/enrich', { limit: 50, yes: Boolean(yes) }).then(function (res) {
+    post('/wiki/enrich', { limit: yes ? 50 : 2000, yes: Boolean(yes) }).then(function (res) {
       setEnrichBusy(false)
       if (!res || !res.ok) {
         setActionError((yes ? '批量补标签失败：' : '预览补标签失败：') + errorText(res, '请稍后重试'))
@@ -2024,6 +2027,77 @@ function Settings(props) {
       if (yes && props.onSaved) props.onSaved()
     })
   }, [enrichBusy, props])
+
+  const loadEnrichStatus = useCallback(function () {
+    return get('/wiki/enrich/status').then(function (res) {
+      if (res && res.ok) setEnrichJob(res)
+      return res
+    })
+  }, [])
+
+  const startEnrichAll = useCallback(function () {
+    if (enrichBusy || (enrichJob && enrichJob.running)) return
+    setActionError('')
+    post('/wiki/enrich/start', { limit: 0 }).then(function (res) {
+      if (!res || !res.ok) {
+        setActionError('启动全量整理失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      setEnrichJob(res)
+    })
+  }, [enrichBusy, enrichJob])
+
+  const stopEnrichAll = useCallback(function () {
+    post('/wiki/enrich/stop', {}).then(function (res) {
+      if (res && res.ok) setEnrichJob(res)
+    })
+  }, [])
+
+  const loadVecStatus = useCallback(function () {
+    return get('/wiki/vectors/status').then(function (res) {
+      if (res && res.ok) setVecJob(res)
+      return res
+    })
+  }, [])
+
+  const startVecBackfill = useCallback(function () {
+    if (vecBusy || (vecJob && vecJob.running)) return
+    setVecBusy(true)
+    setActionError('')
+    post('/wiki/vectors/backfill', { limit: 0 }).then(function (res) {
+      setVecBusy(false)
+      if (!res || !res.ok) {
+        setActionError('启动向量补全失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      setVecJob(res)
+    })
+  }, [vecBusy, vecJob])
+
+  useEffect(function () {
+    loadEnrichStatus()
+    loadVecStatus()
+  }, [loadEnrichStatus, loadVecStatus])
+
+  useEffect(function () {
+    if (!enrichJob || !enrichJob.running) return
+    const timer = setInterval(function () {
+      loadEnrichStatus().then(function (res) {
+        if (res && res.ok && !res.running && props.onSaved) props.onSaved()
+      })
+    }, 1500)
+    return function () { clearInterval(timer) }
+  }, [enrichJob && enrichJob.running, loadEnrichStatus, props])
+
+  useEffect(function () {
+    if (!vecJob || !vecJob.running) return
+    const timer = setInterval(function () {
+      loadVecStatus().then(function (res) {
+        if (res && res.ok && !res.running) loadStorage()
+      })
+    }, 1500)
+    return function () { clearInterval(timer) }
+  }, [vecJob && vecJob.running, loadVecStatus, loadStorage])
 
   const runCompact = useCallback(function (yes) {
     if (compactBusy) return
@@ -2325,13 +2399,24 @@ function Settings(props) {
     },
       h(SettingRow, {
         title: '批量补标签', icon: 'link',
-        hint: enrichResult
-          ? (enrichResult.dry_run ? '预览：' : '已完成：') + '扫描 ' + (enrichResult.processed || 0) + ' 条 · 待/已更新 ' + (enrichResult.updated || 0) + ' 条 · 跳过 ' + (enrichResult.skipped || 0) + ' 条'
-          : '扫描缺少标签的历史记忆并补全主题 tags。',
+        hint: (enrichJob && enrichJob.running)
+          ? '后台整理中：' + (enrichJob.processed || 0) + ' / ' + (enrichJob.total || enrichJob.total_candidates || '…') + ' 条 · 已更新 ' + (enrichJob.updated || 0) + ' · 跳过 ' + (enrichJob.skipped || 0)
+          : (enrichJob && (enrichJob.done || enrichJob.stopped) && enrichJob.finished_at)
+            ? (enrichJob.stopped ? '已停止：' : '后台已完成：') + '处理 ' + (enrichJob.processed || 0) + ' 条 · 已更新 ' + (enrichJob.updated || 0) + ' · 跳过 ' + (enrichJob.skipped || 0)
+            : enrichResult
+              ? (enrichResult.dry_run ? '预览：' : '已完成：') + '扫描 ' + (enrichResult.processed || 0) + ' 条' + (enrichResult.total_candidates ? '（全库待整理 ' + enrichResult.total_candidates + ' 条）' : '') + ' · 待/已更新 ' + (enrichResult.updated || 0) + ' 条 · 跳过 ' + (enrichResult.skipped || 0) + ' 条'
+              : '扫描缺少标签的历史记忆并补全主题 tags，并对超长流水账前置摘要（保留原文）。',
       },
         h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
-          h(Button, { size: 'sm', disabled: enrichBusy, onClick: function () { runEnrich(false) } }, enrichBusy ? '处理中…' : '预览补标签'),
-          h(Button, { kind: 'primary', size: 'sm', icon: 'check', disabled: enrichBusy, onClick: function () { runEnrich(true) } }, '确认执行'))),
+          h(Button, { size: 'sm', disabled: enrichBusy || Boolean(enrichJob && enrichJob.running), onClick: function () { runEnrich(false) } }, enrichBusy ? '处理中…' : '预览补标签'),
+          h(Button, { kind: 'primary', size: 'sm', icon: 'check', disabled: enrichBusy || Boolean(enrichJob && enrichJob.running), onClick: function () { runEnrich(true) } }, '确认执行'),
+          (enrichJob && enrichJob.running)
+            ? h(Button, { kind: 'danger', size: 'sm', icon: 'x', onClick: stopEnrichAll }, '停止整理')
+            : h(Button, { size: 'sm', icon: 'sparkles', disabled: enrichBusy, onClick: startEnrichAll }, '后台全量整理'))),
+      (enrichJob && enrichJob.running && enrichJob.total > 0)
+        ? h('div', { style: { height: '5px', borderRadius: '999px', background: T.sunken, overflow: 'hidden', border: '1px solid ' + T.border } },
+            h('div', { style: { width: Math.min(100, Math.round((enrichJob.processed || 0) * 100 / Math.max(1, enrichJob.total))) + '%', height: '100%', background: T.accent, transition: 'width .25s ease' } }))
+        : null,
       (enrichResult && Array.isArray(enrichResult.sample) && enrichResult.sample.length)
         ? h('div', { style: Object.assign({}, S.hint, { padding: '7px 10px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border }) },
             '样例：' + enrichResult.sample.slice(0, 3).map(function (s) { return typeof s === 'string' ? s : (s.title || s.id || JSON.stringify(s)) }).join('；'))
@@ -2385,12 +2470,22 @@ function Settings(props) {
               h(Button, { size: 'sm', icon: 'rotate', disabled: migrating, onClick: runMigrate }, migrating ? '迁移中…' : '从 mem0 导入')),
             h(SettingRow, {
               title: '混合向量检索（hybridVector，需可用 embedding）', icon: 'sparkles',
-              hint: '在 wiki FTS5 全文检索的基础上叠加语义向量召回，提升模糊语义命中率。',
-            }, h(Toggle, {
-              checked: Boolean(storage && storage.hybridVector),
-              disabled: hybridBusy || !(storage && storage.backend),
-              onChange: toggleHybridVector,
-            })))
+              hint: (function () {
+                const vs = (vecJob && vecJob.stats) || (storage && storage.vectorStats) || null
+                const base = '在 wiki FTS5 全文检索的基础上叠加语义向量召回（查询路径不阻塞补算）。'
+                if (vecJob && vecJob.running) return '向量补全中：' + (vecJob.processed || 0) + ' / ' + (vecJob.total || vecJob.total_missing || '…') + ' · 成功 ' + (vecJob.embedded || 0)
+                if (vs && vs.total > 0) return base + ' 已向量化 ' + (vs.vectorized || 0) + ' / ' + vs.total + ' 条。'
+                return base
+              })(),
+            }, h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+              (storage && storage.hybridVector)
+                ? h(Button, { size: 'xs', icon: 'refresh', disabled: vecBusy || Boolean(vecJob && vecJob.running), onClick: startVecBackfill }, (vecJob && vecJob.running) ? '补全中…' : '补全向量')
+                : null,
+              h(Toggle, {
+                checked: Boolean(storage && storage.hybridVector),
+                disabled: hybridBusy || !(storage && storage.backend),
+                onChange: toggleHybridVector,
+              }))))
         : null,
       storageMsg ? h('div', { style: S.hint }, storageMsg) : null,
       storage && storage.deps && storage.deps.status && storage.deps.status !== 'idle' && storage.deps.status !== 'ready'

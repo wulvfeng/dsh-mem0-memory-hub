@@ -280,15 +280,35 @@ def test_http_endpoints_and_search():
     check("http server started for upgrade tests", port > 0, port)
 
     def get(path):
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                     headers={"X-Mem0-Token": srv._instance_token()})
+        with urllib.request.urlopen(req, timeout=5) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def post(path, payload):
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
-                                     headers={"content-type": "application/json"}, method="POST")
+                                     headers={"content-type": "application/json", "X-Mem0-Token": srv._instance_token()}, method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    # Verify X-Mem0-Token auth on protected GET/POST endpoints while /health stays open.
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as hresp:
+        hdoc = json.loads(hresp.read().decode("utf-8"))
+    check("GET /health stays accessible without token", hdoc.get("ok") is True and bool(hdoc.get("token")), hdoc)
+    unauth_get = 0
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/storage", timeout=5)
+    except urllib.error.HTTPError as err:
+        unauth_get = err.code
+    unauth_post = 0
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{port}/tools/recall_step", data=b"{}",
+            headers={"content-type": "application/json"}, method="POST"), timeout=5)
+    except urllib.error.HTTPError as err:
+        unauth_post = err.code
+    check("protected GET/POST reject missing X-Mem0-Token with 401", unauth_get == 401 and unauth_post == 401, (unauth_get, unauth_post))
 
     # Empty snapshot check
     shutil.rmtree(VAULT, ignore_errors=True)
@@ -342,6 +362,23 @@ def test_http_endpoints_and_search():
     step2 = post("/tools/recall_step", {"query": "gateway", "project": "projX", "session": "sess-x", "exclude_ids": [added_id]})
     check("recall_step filters exclude_ids", added_id not in step2.get("ids", []), step2)
 
+    # P0-1: per-item length cap, <details> stripping, generic query filter, and own-session autosave echo suppression
+    generic_step = post("/tools/recall_step", {"query": "现在的代码，你还有什么建议吗？", "project": "projX", "session": "sess-x"})
+    check("recall_step skips generic filler query", generic_step.get("ok") and generic_step.get("text") == "", generic_step)
+    long_details_id = wiki.write_memory(
+        "摘要：项目构建使用 esbuild 与 pytest。\n\n<details><summary>原文</summary>\n\n" + ("冗余原始对话内容 " * 80) + "\n\n</details>",
+        "project", "projX", "", "user", source="sweep")["id"]
+    long_2_id = wiki.write_memory("esbuild 打包第二条超长记录 " + ("细节内容" * 90), "project", "projX", "", "user")["id"]
+    echo_id = wiki.write_memory("**用户**：关于 esbuild 的最新本轮流水账记录", "session", "projX", "sess-x", "user", source="autosave")["id"]
+    step_fmt = post("/tools/recall_step", {"query": "esbuild", "project": "projX", "session": "sess-x", "limit": 4})
+    check("recall_step strips <details>, caps each item to fit multiple memories, and skips recent own autosave echo",
+          step_fmt.get("ok") and "<details" not in step_fmt.get("text", "")
+          and "冗余原始对话内容" not in step_fmt.get("text", "")
+          and long_details_id in step_fmt.get("ids", [])
+          and long_2_id in step_fmt.get("ids", [])
+          and echo_id not in step_fmt.get("ids", [])
+          and len(step_fmt.get("text", "")) <= 600, step_fmt)
+
     # /tools/recall & /tools/transcript
     rec = post("/tools/recall", {"query": "gateway", "project": "projX", "session": "sess-x"})
     check("POST /tools/recall returns context", rec.get("ok") and "gateway" in rec.get("context", ""), rec)
@@ -384,17 +421,36 @@ def test_http_endpoints_and_search():
 
     os.environ["MEM0_EMBED_BASE_URL"] = "http://127.0.0.1:9/v1"
     os.environ["MEM0_EMBED_API_KEY"] = "test-emb"
-    prev_emb = _install_fake_openai(embed_handler=lambda kw: [_fake_vec(x) for x in kw["input"]])
+    emb_calls = []
+    def _tracked_embed(kw):
+        emb_calls.append(len(kw["input"]))
+        return [_fake_vec(x) for x in kw["input"]]
+    prev_emb = _install_fake_openai(embed_handler=_tracked_embed)
     try:
         vec_mem = wiki.write_memory("后端持久化使用 PostgreSQL 16", "project", "projX", "", "user")
+        # Also add an unvectorized memory by temporarily disabling hybridVector so we can verify
+        # query-path _semantic_hits does NOT synchronously backfill missing vectors.
+        post("/storage", {"hybridVector": False})
+        unvec_mem = wiki.write_memory("关系型数据库索引调优指南", "project", "projX", "", "user")
+        post("/storage", {"hybridVector": True})
         conn = wiki._connect()
         vrow = conn.execute("SELECT dims, model FROM vectors WHERE id = ?", (vec_mem["id"],)).fetchone()
         conn.close()
         check("hybridVector stores vector in vectors table", vrow is not None and vrow["dims"] == 4, dict(vrow) if vrow else None)
         # Query using semantic synonym not present in body ('关系型存储')
+        emb_calls.clear()
         shits = wiki.search("关系型数据库引擎", "auto", "projX", "sess-x", remember=False)
         check("hybrid search fuses 4th semantic stream",
               any(h["id"] == vec_mem["id"] and "semantic" in (h.get("via") or []) for h in shits), shits[:3])
+        check("query path embeds query only without synchronous missing-vector backfill",
+              emb_calls == [1], emb_calls)
+        # Explicit backfill endpoint populates the missing vector
+        bf = post("/wiki/vectors/backfill", {"limit": 50, "sync": True})
+        check("POST /wiki/vectors/backfill embeds missing memories",
+              bf.get("ok") and bf.get("embedded", 0) >= 1 and (bf.get("stats") or {}).get("missing") == 0, bf)
+        vst = get("/wiki/vectors/status")
+        check("GET /wiki/vectors/status reports full coverage",
+              vst.get("ok") and (vst.get("stats") or {}).get("vectorized", 0) >= 2 and (vst.get("stats") or {}).get("missing") == 0, vst)
     finally:
         _restore_openai(prev_emb)
 
@@ -446,6 +502,41 @@ def test_enrich_compact_and_file_lock(port, post):
               "总结：确定了缓存失效与重试策略" in sweep_after["body"] and "<details><summary>原文</summary>" in sweep_after["body"], sweep_after["body"][:120])
     finally:
         _restore_openai(prev)
+        os.environ.pop("MEM0_LLM_API_KEY", None)
+        os.environ.pop("MEM0_LLM_BASE_URL", None)
+
+    # P0-2: Batched JSON prompt + async /wiki/enrich/start + /wiki/enrich/status
+    b1 = wiki.write_memory("批量整理测试条一：使用 pnpm workspace 管理依赖", "project", "p2", "", "user", source="manual")
+    b2 = wiki.write_memory("批量整理测试条二：部署前必须运行全量测试", "project", "p2", "", "user", source="manual")
+    os.environ["MEM0_LLM_API_KEY"] = "test-key"
+    os.environ["MEM0_LLM_BASE_URL"] = "http://127.0.0.1:9/v1"
+    batch_calls = []
+    def _batch_chat(kw):
+        batch_calls.append(kw["messages"][1]["content"])
+        items = json.loads(kw["messages"][1]["content"])
+        return json.dumps({"items": [{"id": it["id"], "tags": ["批量", "测试"], "summary": ""} for it in items]}, ensure_ascii=False)
+    prev_b = _install_fake_openai(chat_handler=_batch_chat)
+    try:
+        started = post("/wiki/enrich/start", {"project": "p2", "limit": 0, "batch_size": 6, "workers": 2})
+        check("POST /wiki/enrich/start launches background job", started.get("ok") is True, started)
+        # Poll until done
+        st_final = {}
+        for _ in range(40):
+            time.sleep(0.05)
+            with urllib.request.urlopen(urllib.request.Request(
+                f"http://127.0.0.1:{port}/wiki/enrich/status",
+                headers={"X-Mem0-Token": srv._instance_token()}), timeout=5) as r:
+                st_final = json.loads(r.read().decode("utf-8"))
+            if not st_final.get("running"):
+                break
+        check("async enrich job completes in 1 batched LLM call",
+              st_final.get("done") is True and st_final.get("updated") == 2 and len(batch_calls) == 1,
+              (st_final, len(batch_calls)))
+        check("batched enrich persisted tags",
+              wiki.read_memory(b1["id"])["meta"].get("tags") == ["批量", "测试"]
+              and wiki.read_memory(b2["id"])["meta"].get("tags") == ["批量", "测试"])
+    finally:
+        _restore_openai(prev_b)
         os.environ.pop("MEM0_LLM_API_KEY", None)
         os.environ.pop("MEM0_LLM_BASE_URL", None)
 

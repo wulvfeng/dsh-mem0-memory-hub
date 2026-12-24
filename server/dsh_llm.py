@@ -101,7 +101,7 @@ def migrate_legacy_data_dir(root: str = "", target_dir: str = "") -> dict:
     if os.path.isfile(marker) or os.path.isfile(node_marker) or _has_populated_store(dest):
         return {"ok": True, "skipped": True, "reason": "target already initialized"}
 
-    skip_names = {"http-port.txt"}
+    skip_names = {"http-port.txt", "http-token.txt"}
     copied = 0
     os.makedirs(dest, exist_ok=True)
     for dirpath, dirnames, filenames in os.walk(legacy):

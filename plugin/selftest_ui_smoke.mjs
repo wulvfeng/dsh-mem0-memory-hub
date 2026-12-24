@@ -260,7 +260,22 @@ globalThis.fetch = async (url, init = {}) => {
   if (path.startsWith('/session-config')) return reply({ ok: true, session: 'sess-ui-1', persona: 'helper', instructions: '', autoCapture: true })
   if (path.startsWith('/list')) return reply({ ok: true, results: [{ id: 'm1', memory: 'test memory', scope: 'project', about: 'user', project: 'demo', created_at: '2026-12-24' }] })
   if (path === '/wiki/enrich' && method === 'POST') {
-    return reply({ ok: true, processed: 12, updated: 5, skipped: 7, dry_run: !body.yes, sample: ['sample-1'] })
+    return reply({ ok: true, total_candidates: 12, processed: 12, updated: 5, skipped: 7, dry_run: !body.yes, sample: ['sample-1'] })
+  }
+  if (path === '/wiki/enrich/status' && method === 'GET') {
+    return reply({ ok: true, running: false, done: false, stopped: false, total: 0, processed: 0, updated: 0, skipped: 0 })
+  }
+  if (path === '/wiki/enrich/start' && method === 'POST') {
+    return reply({ ok: true, running: true, done: false, stopped: false, total: 12, processed: 0, updated: 0, skipped: 0 })
+  }
+  if (path === '/wiki/enrich/stop' && method === 'POST') {
+    return reply({ ok: true, running: false, done: false, stopped: true, total: 12, processed: 3, updated: 3, skipped: 0 })
+  }
+  if (path === '/wiki/vectors/status' && method === 'GET') {
+    return reply({ ok: true, running: false, done: false, stats: { total: 12, vectorized: 2, missing: 10, model: 'bge-m3' } })
+  }
+  if (path === '/wiki/vectors/backfill' && method === 'POST') {
+    return reply({ ok: true, running: true, done: false, total: 10, processed: 0, embedded: 0, stats: { total: 12, vectorized: 2, missing: 10, model: 'bge-m3' } })
   }
   if (path === '/wiki/compact' && method === 'POST') {
     return reply({ ok: true, matched: 9, compacted: body.yes ? 9 : 0, archived_id: body.yes ? 'arch-01' : '', dry_run: !body.yes, sample: ['old turn'] })

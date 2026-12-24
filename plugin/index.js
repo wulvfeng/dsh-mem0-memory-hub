@@ -100,7 +100,7 @@ function canPythonWriteDir(pythonPath, dir) {
 }
 
 function shouldSkipLegacyEntry(name) {
-  return name === '.lock' || name.endsWith('.lock') || name.endsWith('.tmp') || name === 'http-port.txt'
+  return name === '.lock' || name.endsWith('.lock') || name.endsWith('.tmp') || name === 'http-port.txt' || name === 'http-token.txt'
 }
 
 function copyDirSafe(srcDir, dstDir) {
@@ -256,6 +256,15 @@ export function apply(ctx, config = {}) {
   let serviceBackoffAt = 0
   const SERVICE_BACKOFF_MS = 5000
   const PORT_FILE = join(dataDir, 'http-port.txt')
+  const TOKEN_FILE = join(dataDir, 'http-token.txt')
+  function currentServiceToken() {
+    if (serviceToken) return serviceToken
+    try {
+      const t = readFileSync(TOKEN_FILE, 'utf8').trim()
+      if (t) return t
+    } catch (error) { void error }
+    return ''
+  }
   const portState = service.createPortState({
     portFile: PORT_FILE,
     cooldownMs: SERVICE_BACKOFF_MS,
@@ -472,6 +481,7 @@ export function apply(ctx, config = {}) {
       method: 'POST',
       body: payload || {},
       timeoutMs: 30000,
+      getToken: currentServiceToken,
       ensure: function () { return ensureReady() },
       recover: function (stalePort) { return recoverService(stalePort) },
     }).then(function (result) {
@@ -888,6 +898,7 @@ export function apply(ctx, config = {}) {
       path: path,
       method: 'GET',
       timeoutMs: timeoutMs || 20000,
+      getToken: currentServiceToken,
       ensure: function () { return ensureReady() },
       recover: function (stalePort) { return recoverService(stalePort) },
     }).then(function (result) {
@@ -904,6 +915,7 @@ export function apply(ctx, config = {}) {
       method: 'POST',
       body: data || {},
       timeoutMs: timeoutMs || 20000,
+      getToken: currentServiceToken,
       ensure: function () { return ensureReady() },
       recover: function (stalePort) { return recoverService(stalePort) },
     }).then(function (result) {
@@ -2080,9 +2092,45 @@ export function apply(ctx, config = {}) {
             const payload = { yes: body.yes === true }
             if (body.project) payload.project = String(body.project)
             if (body.limit !== undefined) payload.limit = Math.floor(Number(body.limit))
+            if (body.batch_size !== undefined && Number.isFinite(Number(body.batch_size))) payload.batch_size = Math.floor(Number(body.batch_size))
+            if (body.workers !== undefined && Number.isFinite(Number(body.workers))) payload.workers = Math.floor(Number(body.workers))
             const data = await httpJsonPostAll('/wiki/enrich', payload, 120000)
             if (data && data.ok && !data.dry_run) invalidatePanel()
             return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki enrich failed' })
+          }
+          if (path === '/wiki/enrich/start' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const payload = {}
+            if (typeof body.project === 'string' && body.project) payload.project = body.project
+            if (body.limit !== undefined && Number.isFinite(Number(body.limit)) && Number(body.limit) >= 0) payload.limit = Math.floor(Number(body.limit))
+            if (body.batch_size !== undefined && Number.isFinite(Number(body.batch_size))) payload.batch_size = Math.floor(Number(body.batch_size))
+            if (body.workers !== undefined && Number.isFinite(Number(body.workers))) payload.workers = Math.floor(Number(body.workers))
+            const data = await httpJsonPostAll('/wiki/enrich/start', payload, 15000)
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki enrich start failed' })
+          }
+          if (path === '/wiki/enrich/status') {
+            const data = await httpJsonAll('/wiki/enrich/status', 15000)
+            if (data && data.ok && data.done) invalidatePanel()
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'wiki enrich status unavailable' })
+          }
+          if (path === '/wiki/enrich/stop' && req.method === 'POST') {
+            const data = await httpJsonPostAll('/wiki/enrich/stop', {}, 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'wiki enrich stop failed' })
+          }
+          if (path === '/wiki/vectors/backfill' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const payload = {}
+            if (body.limit !== undefined && Number.isFinite(Number(body.limit)) && Number(body.limit) >= 0) payload.limit = Math.floor(Number(body.limit))
+            if (body.batch_size !== undefined && Number.isFinite(Number(body.batch_size))) payload.batch_size = Math.floor(Number(body.batch_size))
+            if (body.sync === true) payload.sync = true
+            const data = await httpJsonPostAll('/wiki/vectors/backfill', payload, body.sync === true ? 120000 : 15000)
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'vector backfill failed' })
+          }
+          if (path === '/wiki/vectors/status') {
+            const data = await httpJsonAll('/wiki/vectors/status', 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'vector status unavailable' })
           }
           if (path === '/wiki/compact' && req.method === 'POST') {
             const body = await readBody(req)
