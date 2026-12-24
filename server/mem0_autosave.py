@@ -24,13 +24,41 @@ sys.path.insert(0, HERE)
 
 import mem0_mcp_server as mem  # noqa: E402
 
+try:
+    from mem0_wiki import _file_lock  # noqa: E402
+except Exception:
+    @contextlib.contextmanager
+    def _file_lock(_path: str, timeout: float = 10.0):
+        yield
+
 # Distiller writes may merge/rewrite; `add_auto` puts curated (project/global)
 # memories back if the inference step removed them.
 _add_auto = getattr(mem, "add_auto", mem.add)
 
-STATE_DIR = os.path.join(ROOT, "data", "autosave")
-STATE_PATH = os.path.join(STATE_DIR, "state.json")
-LOG_PATH = os.path.join(STATE_DIR, "autosave.log")
+_DEFAULT_STATE_DIR = os.path.join(ROOT, "data", "autosave")
+_DEFAULT_STATE_PATH = os.path.join(_DEFAULT_STATE_DIR, "state.json")
+_DEFAULT_LOG_PATH = os.path.join(_DEFAULT_STATE_DIR, "autosave.log")
+STATE_DIR = _DEFAULT_STATE_DIR
+STATE_PATH = _DEFAULT_STATE_PATH
+LOG_PATH = _DEFAULT_LOG_PATH
+
+
+def _state_dir() -> str:
+    if os.path.abspath(STATE_DIR) != os.path.abspath(_DEFAULT_STATE_DIR):
+        return STATE_DIR
+    return os.path.join(mem.data_dir(), "autosave")
+
+
+def _state_path() -> str:
+    if os.path.abspath(STATE_PATH) != os.path.abspath(_DEFAULT_STATE_PATH):
+        return STATE_PATH
+    return os.path.join(_state_dir(), "state.json")
+
+
+def _log_path() -> str:
+    if os.path.abspath(LOG_PATH) != os.path.abspath(_DEFAULT_LOG_PATH):
+        return LOG_PATH
+    return os.path.join(_state_dir(), "autosave.log")
 
 USER_MAX = 1500
 _FAILED_TURN_BACKOFF: dict[tuple[str, int], float] = {}
@@ -44,8 +72,8 @@ ASSISTANT_MAX = 3000
 
 def _log(message: str) -> None:
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        os.makedirs(_state_dir(), exist_ok=True)
+        with open(_log_path(), "a", encoding="utf-8") as fh:
             fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n")
     except OSError:
         pass
@@ -143,25 +171,30 @@ def extract_turns(events, after_seq: int, include_open: bool = False):
 
 
 def load_state():
+    path = _state_path()
     try:
-        with open(STATE_PATH, "r", encoding="utf-8") as fh:
-            return json.load(fh)
+        with _file_lock(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
     except (OSError, ValueError):
         return {}
 
 
 def save_state(state) -> None:
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE_PATH)
+    path = _state_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with _file_lock(path):
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
 
 
 def _lock(session: str):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(session or "unknown"))[:80] or "unknown"
-    path = os.path.join(STATE_DIR, "lock-" + safe + ".txt")
-    os.makedirs(STATE_DIR, exist_ok=True)
+    sdir = _state_dir()
+    path = os.path.join(sdir, "lock-" + safe + ".txt")
+    os.makedirs(sdir, exist_ok=True)
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
@@ -264,7 +297,7 @@ def _record_turn_index(session: str, project: str, turn, user: str, assistant: s
 
 def maybe_collect_garbage(interval: int = 120) -> None:
     """Drop memories of sessions the user deleted or archived."""
-    gc_dir = os.environ.get("MEM0_STATE_DIR") or os.path.join(mem.ROOT, "data")
+    gc_dir = mem.data_dir()
     path = os.path.join(gc_dir, "gc.json")
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -372,20 +405,23 @@ def _record_title(session: str, events):
                 title = value.strip()
     if not title:
         return
-    target = os.path.join(os.path.dirname(STATE_DIR), "titles.json")
+    base = os.path.dirname(STATE_DIR) if os.path.abspath(STATE_DIR) != os.path.abspath(_DEFAULT_STATE_DIR) else mem.data_dir()
+    target = os.path.join(base, "titles.json")
     try:
-        with open(target, "r", encoding="utf-8") as fh:
-            data = json.load(fh) or {}
-    except (OSError, ValueError):
-        data = {}
-    if data.get(session) == title:
-        return
-    data[session] = title
-    try:
-        tmp = target + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False)
-        os.replace(tmp, target)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with _file_lock(target):
+            try:
+                with open(target, "r", encoding="utf-8") as fh:
+                    data = json.load(fh) or {}
+            except (OSError, ValueError):
+                data = {}
+            if data.get(session) == title:
+                return
+            data[session] = title
+            tmp = f"{target}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            os.replace(tmp, target)
     except OSError:
         pass
 
@@ -420,7 +456,7 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                 candidates.append((modified, session, path))
     candidates.sort(reverse=True)
 
-    status_path = os.path.join(STATE_DIR, "backfill.json")
+    status_path = os.path.join(_state_dir(), "backfill.json")
     backfill_running = False
     try:
         with open(status_path, "r", encoding="utf-8") as fh:

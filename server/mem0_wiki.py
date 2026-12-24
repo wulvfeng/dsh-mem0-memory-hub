@@ -26,17 +26,22 @@ next query rebuilds it from the Markdown files.
 
 from __future__ import annotations
 
+import array
+import contextlib
 import hashlib
+import json
 import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
+_DEFAULT_ROOT = os.path.dirname(HERE)
+ROOT = _DEFAULT_ROOT
 
 SCOPES = ("session", "project", "global")
 ABOUTS = ("user", "agent")
@@ -46,18 +51,91 @@ META_ORDER = ("id", "scope", "project", "session", "about", "turn", "created_at"
 
 
 _WRITE_LOCK = threading.RLock()
+_FILE_LOCK_LOCAL = threading.local()
 
 
 # --------------------------------------------------------------------------
 # paths and ids
 # --------------------------------------------------------------------------
 
+def data_dir() -> str:
+    """Unified writable state/data directory (respects env and ROOT overrides)."""
+    state_dir = str(os.environ.get("MEM0_STATE_DIR") or "").strip()
+    if state_dir:
+        return os.path.abspath(state_dir)
+    data_env = str(os.environ.get("MEM0_DATA_DIR") or "").strip()
+    if data_env:
+        return os.path.abspath(data_env)
+    if os.path.abspath(ROOT) != os.path.abspath(_DEFAULT_ROOT):
+        return os.path.join(os.path.abspath(ROOT), "data")
+    srv = sys.modules.get("mem0_mcp_server")
+    if srv is not None and callable(getattr(srv, "data_dir", None)):
+        return srv.data_dir()
+    import dsh_llm
+    return dsh_llm.resolve_data_dir(ROOT)
+
+
 def _root() -> str:
     """Vault directory; MEM0_WIKI_DIR wins so a test can use a temp vault."""
     value = os.environ.get("MEM0_WIKI_DIR", "")
     if value:
         return os.path.abspath(value)
-    return os.path.join(ROOT, "data", "wiki")
+    return os.path.join(data_dir(), "wiki")
+
+
+@contextlib.contextmanager
+def _file_lock(path: str, timeout: float = 10.0):
+    """Cross-process advisory file lock via msvcrt.locking (Windows) / fcntl.flock (POSIX)."""
+    lock_path = os.path.abspath(str(path) + ".lock")
+    key = os.path.normcase(lock_path)
+    held = getattr(_FILE_LOCK_LOCAL, "held", None)
+    if held is None:
+        held = set()
+        _FILE_LOCK_LOCAL.held = held
+    if key in held:
+        yield
+        return
+    parent = os.path.dirname(lock_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    locked = False
+    held.add(key)
+    try:
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("file lock timeout: " + lock_path)
+                time.sleep(0.02)
+        yield
+    finally:
+        held.discard(key)
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 def _safe_segment(value: str, fallback: str = "_") -> str:
@@ -417,6 +495,16 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         )
     conn.execute("CREATE INDEX IF NOT EXISTS turns_session ON turns(session)")
     conn.execute("CREATE INDEX IF NOT EXISTS turns_created ON turns(created_at)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS vectors (
+            id    TEXT PRIMARY KEY,
+            model TEXT NOT NULL DEFAULT '',
+            dims  INTEGER NOT NULL DEFAULT 0,
+            vec   BLOB NOT NULL
+        )
+        """
+    )
     conn.commit()
 
 
@@ -601,7 +689,7 @@ def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: f
     tags = _normalize_tags(meta.get("tags"))
     tag_text = ",".join(tags)
     previous = conn.execute(
-        "SELECT scope, project, session FROM memories WHERE id = ?", (memory_id,)
+        "SELECT scope, project, session, body FROM memories WHERE id = ?", (memory_id,)
     ).fetchone()
     conn.execute(
         """
@@ -640,6 +728,8 @@ def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: f
         new_identity = (scope, str(meta.get("project") or ""), str(meta.get("session") or ""))
         if old_identity != new_identity:
             conn.execute("UPDATE links SET target = NULL WHERE target = ?", (memory_id,))
+        if str(previous["body"] or "") != body:
+            conn.execute("DELETE FROM vectors WHERE id = ?", (memory_id,))
     conn.execute("DELETE FROM memories_fts WHERE rowid = (SELECT rowid FROM memories WHERE id = ?)", (memory_id,))
     conn.execute(
         "INSERT INTO memories_fts (rowid, body, project, session, tags) "
@@ -722,7 +812,7 @@ def sync_index(force: bool = False) -> dict:
 
 
 def _sync_index_inner(force: bool = False) -> dict:
-    with _WRITE_LOCK:
+    with _WRITE_LOCK, _file_lock(_db_path()):
         conn = _connect()
         try:
 
@@ -743,6 +833,7 @@ def _sync_index_inner(force: bool = False) -> dict:
                     memory_id = str(row["id"])
                     conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
                     conn.execute("DELETE FROM links WHERE src = ?", (memory_id,))
+                    conn.execute("DELETE FROM vectors WHERE id = ?", (memory_id,))
                     # Edges pointing at the removed memory become dead links again,
                     # exactly as if delete_memory() had been used.
                     conn.execute("UPDATE links SET target = NULL WHERE target = ?", (memory_id,))
@@ -772,10 +863,12 @@ def _sync_index_inner(force: bool = False) -> dict:
                     if old_id != file_id:
                         conn.execute("DELETE FROM memories WHERE id = ?", (old_id,))
                         conn.execute("DELETE FROM links WHERE src = ?", (old_id,))
+                        conn.execute("DELETE FROM vectors WHERE id = ?", (old_id,))
                         conn.execute("UPDATE links SET target = NULL WHERE target = ?", (old_id,))
                 if not str(body).strip():
                     conn.execute("DELETE FROM memories WHERE id = ?", (file_id,))
                     conn.execute("DELETE FROM links WHERE src = ?", (file_id,))
+                    conn.execute("DELETE FROM vectors WHERE id = ?", (file_id,))
                     # Incoming edges must go back to being dangling too.
                     conn.execute("UPDATE links SET target = NULL WHERE target = ?", (file_id,))
                     continue
@@ -819,17 +912,18 @@ def _atomic_write(path: str, text: str) -> None:
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    tmp = path + "." + str(os.getpid()) + "." + uuid.uuid4().hex[:8] + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-    except BaseException:
+    with _file_lock(path):
+        tmp = path + "." + str(os.getpid()) + "." + uuid.uuid4().hex[:8] + ".tmp"
         try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def _check_scope(scope: str, project: str, session: str) -> str:
@@ -896,13 +990,15 @@ def write_memory(text: str, scope: str, project: str, session: str, about: str,
     if scope == "global":
         meta["project"] = ""
     directory = _dir_for(scope, str(meta.get("project") or ""), session)
-    with _WRITE_LOCK:
+    with _WRITE_LOCK, _file_lock(_db_path()):
         path = os.path.join(directory, meta["id"] + ".md")
         _atomic_write(path, render_markdown(meta, body))
         conn = _connect()
         try:
             _upsert(conn, meta, body, path, os.path.getmtime(path))
             relink_all(conn)
+            if hybrid_vector_enabled():
+                _maybe_store_vector(conn, meta["id"], body)
             conn.commit()
         finally:
             conn.close()
@@ -926,7 +1022,7 @@ def read_memory(memory_id: str) -> dict | None:
 
 def update_memory(memory_id: str, text: str | None = None, patch: dict | None = None) -> dict | None:
     """Edit a memory in place. Changing scope moves the file between buckets."""
-    with _WRITE_LOCK:
+    with _WRITE_LOCK, _file_lock(_db_path()):
         current = read_memory(memory_id)
         if current is None:
             return None
@@ -981,6 +1077,8 @@ def update_memory(memory_id: str, text: str | None = None, patch: dict | None = 
             # _upsert updates the row in place, preserving strength/last_hit.
             _upsert(conn, meta, body, new_path, os.path.getmtime(new_path))
             relink_all(conn)
+            if hybrid_vector_enabled() and text is not None:
+                _maybe_store_vector(conn, str(meta["id"]), body)
             conn.commit()
         finally:
             conn.close()
@@ -989,7 +1087,7 @@ def update_memory(memory_id: str, text: str | None = None, patch: dict | None = 
 
 
 def delete_memory(memory_id: str) -> bool:
-    with _WRITE_LOCK:
+    with _WRITE_LOCK, _file_lock(_db_path()):
         path = _find_path(memory_id)
         if not path:
             return False
@@ -1002,6 +1100,7 @@ def delete_memory(memory_id: str) -> bool:
             conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             conn.execute("DELETE FROM memories_fts WHERE rowid NOT IN (SELECT rowid FROM memories)")
             conn.execute("DELETE FROM links WHERE src = ?", (memory_id,))
+            conn.execute("DELETE FROM vectors WHERE id = ?", (memory_id,))
             conn.execute("UPDATE links SET target = NULL WHERE target = ?", (memory_id,))
             conn.commit()
         finally:
@@ -1260,8 +1359,205 @@ def _neighborhood(conn: sqlite3.Connection, memory_id: str, hops: int = 2) -> di
     return out
 
 
+_SYNONYM_GROUPS = (
+    ("网关", "代理", "gateway", "endpoint", "proxy", "baseurl"),
+    ("偏好", "习惯", "喜欢", "倾向", "preference", "prefer"),
+    ("桌面", "desktop"),
+    ("配置", "设置", "config", "settings", "setting"),
+    ("构建", "打包", "编译", "build", "pack", "bundle"),
+    ("发布", "发版", "上线", "部署", "release", "deploy"),
+    ("测试", "单测", "回归", "自测", "test", "selftest", "unittest"),
+    ("记忆", "笔记", "备忘", "memory", "memo", "note"),
+    ("会话", "对话", "聊天", "session", "chat", "conversation"),
+    ("项目", "工程", "仓库", "project", "repo"),
+    ("存储", "数据库", "向量", "storage", "database", "vector", "qdrant"),
+    ("模型", "大模型", "model", "llm"),
+    ("插件", "扩展", "plugin", "extension"),
+    ("目录", "路径", "文件夹", "directory", "path", "folder"),
+    ("密钥", "凭证", "token", "key", "apikey", "credential"),
+)
+
+
+def _expand_query_terms(query: str) -> list[str]:
+    """Expand query terms with bilingual (CN/EN) domain synonyms."""
+    q_str = str(query or "").strip()
+    q_low = q_str.lower()
+    base = _query_terms(q_str)
+    if not base and len(q_str) >= 2:
+        base = [q_str]
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in base:
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(tok)
+    for group in _SYNONYM_GROUPS:
+        matched = False
+        for alias in group:
+            if _CJK_RE.search(alias):
+                if alias in q_low:
+                    matched = True
+                    break
+            else:
+                if re.search(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", q_low):
+                    matched = True
+                    break
+        if matched:
+            for alias in group:
+                if alias not in seen:
+                    seen.add(alias)
+                    out.append(alias)
+    return out
+
+
+def hybrid_vector_enabled() -> bool:
+    """True when optional wiki vector sidecar search is enabled."""
+    env = str(os.environ.get("MEM0_HYBRID_VECTOR", "") or "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    srv = sys.modules.get("mem0_mcp_server")
+    if srv is not None and callable(getattr(srv, "hybrid_vector_enabled", None)):
+        try:
+            return bool(srv.hybrid_vector_enabled())
+        except Exception:
+            pass
+    try:
+        with open(os.path.join(data_dir(), "storage.json"), "r", encoding="utf-8") as fh:
+            doc = json.load(fh) or {}
+        if isinstance(doc, dict):
+            return bool(doc.get("hybridVector", False))
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _ensure_pylibs() -> None:
+    pylibs = os.path.join(_DEFAULT_ROOT, "pylibs")
+    if pylibs not in sys.path:
+        sys.path.insert(1, pylibs)
+
+
+def _pack_vec(vec: list[float]) -> bytes:
+    arr = array.array("f", [float(x) for x in vec])
+    return arr.tobytes()
+
+
+def _unpack_vec(blob: bytes) -> list[float]:
+    arr = array.array("f")
+    arr.frombytes(blob)
+    return list(arr)
+
+
+def _cosine_sim(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    denom = math.sqrt(na) * math.sqrt(nb)
+    return (dot / denom) if denom > 1e-12 else 0.0
+
+
+def _embed_texts(texts: list[str]) -> tuple[str, list[list[float]]] | None:
+    """Embed texts using configured DSH embedder candidates; returns None on any error."""
+    clean = [str(t or "").replace("\n", " ").strip() for t in (texts or [])]
+    if not clean or any(not t for t in clean):
+        return None
+    try:
+        import dsh_llm
+        saved = dsh_llm.saved_embed_config()
+        model = str(saved.get("model") or os.environ.get("MEM0_EMBED_MODEL") or "bge-m3")
+        candidates = dsh_llm.embedder_candidates(model)
+        if not candidates:
+            return None
+        _ensure_pylibs()
+        from openai import OpenAI
+    except Exception:
+        return None
+    for _pkey, base_url, api_key in candidates:
+        if not base_url:
+            continue
+        try:
+            client = OpenAI(api_key=api_key or "none", base_url=base_url, timeout=6.0)
+            resp = client.embeddings.create(model=model, input=clean, encoding_format="float")
+            data = sorted(resp.data, key=lambda x: getattr(x, "index", 0))
+            vecs = [[float(v) for v in item.embedding] for item in data]
+            if len(vecs) == len(clean) and all(len(v) > 0 for v in vecs):
+                return model, vecs
+        except Exception:
+            continue
+    return None
+
+
+def _maybe_store_vector(conn: sqlite3.Connection, memory_id: str, body: str) -> bool:
+    """Best-effort vector write into index.db; silently degrades on error."""
+    try:
+        res = _embed_texts([body])
+        if res is None:
+            return False
+        model, vecs = res
+        vec = vecs[0]
+        conn.execute(
+            "INSERT INTO vectors (id, model, dims, vec) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET model=excluded.model, dims=excluded.dims, vec=excluded.vec",
+            (str(memory_id), model, len(vec), _pack_vec(vec)),
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _semantic_hits(conn: sqlite3.Connection, query: str, where: str, params: list, limit: int) -> list[dict]:
+    """4th retrieval stream: cosine similarity over vectors table."""
+    try:
+        res = _embed_texts([query])
+        if res is None:
+            return []
+        model, q_vecs = res
+        q_vec = q_vecs[0]
+        q_dims = len(q_vec)
+        missing_rows = conn.execute(
+            "SELECT m.id, m.body FROM memories m "
+            "LEFT JOIN vectors v ON v.id = m.id AND v.model = ? AND v.dims = ? "
+            "WHERE v.id IS NULL AND " + where + " LIMIT 24",
+            [model, q_dims] + params,
+        ).fetchall()
+        if missing_rows:
+            batch_res = _embed_texts([str(r["body"] or "") for r in missing_rows])
+            if batch_res is not None:
+                b_model, b_vecs = batch_res
+                if b_model == model and len(b_vecs) == len(missing_rows):
+                    for row, vec in zip(missing_rows, b_vecs):
+                        conn.execute(
+                            "INSERT INTO vectors (id, model, dims, vec) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(id) DO UPDATE SET model=excluded.model, dims=excluded.dims, vec=excluded.vec",
+                            (str(row["id"]), model, len(vec), _pack_vec(vec)),
+                        )
+                    conn.commit()
+        scored = []
+        for row in conn.execute(
+            "SELECT m.*, v.vec FROM memories m JOIN vectors v ON v.id = m.id "
+            "WHERE v.model = ? AND v.dims = ? AND " + where,
+            [model, q_dims] + params,
+        ):
+            sim = _cosine_sim(q_vec, _unpack_vec(row["vec"]))
+            if sim > 0.0:
+                scored.append((sim, row))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [_row_to_result(row, sim) for sim, row in scored[:limit]]
+    except Exception:
+        return []
+
+
 def _keyword_hits(conn: sqlite3.Connection, query: str, where: str, params: list, limit: int) -> list[dict]:
-    """FTS5 trigram first, per-term substring LIKE for short CJK tokens."""
+    """FTS5 trigram first, expanded-term substring LIKE + tag weighting."""
     rows_by_id: dict[str, object] = {}
     scores: dict[str, float] = {}
     match = _fts_query(query)
@@ -1280,20 +1576,38 @@ def _keyword_hits(conn: sqlite3.Connection, query: str, where: str, params: list
     # A trigram index cannot answer a two-character CJK term (or a short
     # Latin token), so punctuation/space-separated Chinese queries such as
     # "用户，偏好" returned nothing on memories older than the temporal window.
-    # Run an escaped substring LIKE per term and merge with the FTS rows.
+    # Run an escaped substring LIKE per expanded term and boost tag matches.
+    orig_set = {t.lower() for t in _query_terms(query)}
+    tag_boosted_orig: set[str] = set()
+    tag_boosted_syn: set[str] = set()
     seen_terms = set()
-    for raw in _query_terms(query):
+    for raw in _expand_query_terms(query):
         token = raw.lower()
         if token in seen_terms:
             continue
         seen_terms.add(token)
+        is_orig = (token in orig_set) or (not orig_set)
+        body_score = 0.5 if is_orig else 0.35
+        tag_bonus = 0.45 if is_orig else 0.25
         pattern = _like_pattern(token)
         for row in conn.execute(
             "SELECT * FROM memories WHERE lower(body) LIKE ? ESCAPE '\\' AND " + where + " LIMIT ?",
             [pattern] + params + [limit],
         ):
             rows_by_id.setdefault(row["id"], row)
-            scores[row["id"]] = max(scores.get(row["id"], 0.0), 0.5)
+            scores[row["id"]] = max(scores.get(row["id"], 0.0), body_score)
+        for row in conn.execute(
+            "SELECT * FROM memories WHERE lower(tags) LIKE ? ESCAPE '\\' AND " + where + " LIMIT ?",
+            [pattern] + params + [limit],
+        ):
+            rid = row["id"]
+            rows_by_id.setdefault(rid, row)
+            if is_orig and rid not in tag_boosted_orig:
+                tag_boosted_orig.add(rid)
+                scores[rid] = scores.get(rid, 0.0) + tag_bonus
+            elif not is_orig and rid not in tag_boosted_orig and rid not in tag_boosted_syn:
+                tag_boosted_syn.add(rid)
+                scores[rid] = scores.get(rid, 0.0) + tag_bonus
     if not rows_by_id:
         needle = str(query or "").strip()
         if needle:
@@ -1388,8 +1702,9 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
     filters = _filters_for(scope, project, session, foreign_project)
     if not filters:
         return []
+    use_hybrid = hybrid_vector_enabled()
     cache_key = ("search", str(query), scope, project or "", session or "", int(limit),
-                 about or "", bool(foreign_project), bool(remember))
+                 about or "", bool(foreign_project), bool(remember), use_hybrid)
     cached = _SEARCH_CACHE.get(cache_key)
     if cached is not None:
         _CACHE_HITS["count"] += 1
@@ -1426,12 +1741,16 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
                     graph.append(_row_to_result(row, 3.0 * weight))
 
         temporal = _temporal_hits(conn, query, where, params, pool)
+        semantic: list[dict] = _semantic_hits(conn, query, where, params, pool) if use_hybrid else []
 
-        if len([lst for lst in (keyword, graph, temporal) if lst]) > 1:
-            merged = rrf_fusion([("keyword", keyword), ("graph", graph), ("temporal", temporal)])
+        streams = [("keyword", keyword), ("graph", graph), ("temporal", temporal)]
+        if semantic:
+            streams.append(("semantic", semantic))
+        if len([lst for _n, lst in streams if lst]) > 1:
+            merged = rrf_fusion(streams)
         else:
             merged = []
-            for name, lst in (("keyword", keyword), ("graph", graph), ("temporal", temporal)):
+            for name, lst in streams:
                 for item in lst:
                     merged.append(dict(item, via=[name]))
 
@@ -1959,7 +2278,7 @@ def record_turn(session: str, project: str, turn: int, user_text: str, assistant
     if not user_text and not assistant:
         return False
     key_turn = int(turn or 0)
-    with _WRITE_LOCK:
+    with _WRITE_LOCK, _file_lock(_db_path()):
         conn = _connect()
         try:
             conn.execute(
@@ -2112,7 +2431,7 @@ def drop_turns_for_sessions(sessions: list[str]) -> int:
     if not ids:
         return 0
     marks = ",".join("?" * len(ids))
-    with _WRITE_LOCK:
+    with _WRITE_LOCK, _file_lock(_db_path()):
         conn = _connect()
         try:
             removed = conn.execute(
@@ -2128,7 +2447,7 @@ def drop_turns_for_sessions(sessions: list[str]) -> int:
 
 def prune_turns(keep_sessions: set | None = None, before: str = "") -> int:
     """Drop transcript rows for deleted sessions or older than a date."""
-    with _WRITE_LOCK:
+    with _WRITE_LOCK, _file_lock(_db_path()):
         conn = _connect()
         try:
             removed = 0
@@ -2398,7 +2717,7 @@ def record_recall(ids: list[str]) -> int:
     if not ids:
         return 0
     now = time.time()
-    with _WRITE_LOCK:
+    with _WRITE_LOCK, _file_lock(_db_path()):
         conn = _connect()
         try:
             for memory_id in ids:
@@ -2476,3 +2795,309 @@ def assemble(results: list[dict], token_budget: int = 800) -> str:
     if not lines:
         return ""
     return header + "\n".join(lines) + footer.replace("*来自本地记忆库*", "*来自本地记忆库，约 " + str(used) + " tokens*")
+
+
+def top_snapshot(project: str = "", global_limit: int = 8, project_limit: int = 6) -> list[dict]:
+    """Strongest global + current project memories for session-start snapshot."""
+    sync_index()
+    conn = _connect()
+    try:
+        g_rows = conn.execute(
+            "SELECT * FROM memories WHERE scope = 'global' "
+            "ORDER BY strength DESC, updated_at DESC, created_at DESC LIMIT ?",
+            (max(0, int(global_limit)),),
+        ).fetchall()
+        p_rows = []
+        if project:
+            p_rows = conn.execute(
+                "SELECT * FROM memories WHERE scope = 'project' AND project = ? "
+                "ORDER BY strength DESC, updated_at DESC, created_at DESC LIMIT ?",
+                (str(project), max(0, int(project_limit))),
+            ).fetchall()
+    finally:
+        conn.close()
+    return [_row_to_result(r) for r in list(g_rows) + list(p_rows)]
+
+
+# --------------------------------------------------------------------------
+# maintenance: enrich & compact
+# --------------------------------------------------------------------------
+
+_AUTO_LOG_SOURCES = ("autosave", "sweep", "backfill")
+
+
+def _parse_json_obj(text: str) -> dict | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        pass
+    m = re.search(r"\{[\s\S]*\}", raw)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 400) -> dict | None:
+    try:
+        import dsh_llm
+        cfg = (dsh_llm.llm_config() or {}).get("config") or {}
+        api_key = str(cfg.get("api_key") or "").strip()
+        if not api_key:
+            return None
+        base_url = str(cfg.get("openai_base_url") or "").strip() or None
+        model = str(cfg.get("model") or "gpt-4o-mini").strip()
+        _ensure_pylibs()
+        from openai import OpenAI
+        client = OpenAI(api_key=api_key, base_url=base_url, timeout=15.0)
+        msgs = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        try:
+            resp = client.chat.completions.create(
+                model=model, messages=msgs, temperature=0.1, max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+            )
+        except Exception:
+            resp = client.chat.completions.create(
+                model=model, messages=msgs, temperature=0.1, max_tokens=max_tokens,
+            )
+        content = resp.choices[0].message.content or ""
+        return _parse_json_obj(content)
+    except Exception:
+        return None
+
+
+def enrich_memories(project: str = "", limit: int = 50, yes: bool = False) -> dict:
+    """Backfill missing tags (and summarize over-long auto-capture logs) with LLM."""
+    sync_index()
+    limit_n = max(1, int(limit or 50))
+    conn = _connect()
+    try:
+        clauses, params = [], []
+        if project:
+            clauses.append("project = ?")
+            params.append(str(project))
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = conn.execute(
+            "SELECT id, scope, project, session, about, body, source, tags, updated_at, created_at "
+            "FROM memories " + where + " ORDER BY updated_at DESC, created_at DESC",
+            params,
+        ).fetchall()
+    finally:
+        conn.close()
+
+    candidates = []
+    for r in rows:
+        tags = [t for t in str(r["tags"] or "").split(",") if t.strip()]
+        body = str(r["body"] or "")
+        source = str(r["source"] or "")
+        needs_tags = len(tags) == 0
+        can_summarize = (source in _AUTO_LOG_SOURCES and len(body) > 300 and "<details><summary>原文</summary>" not in body)
+        if needs_tags or can_summarize:
+            candidates.append({
+                "id": str(r["id"]),
+                "project": str(r["project"] or ""),
+                "source": source,
+                "body": body,
+                "tags": tags,
+                "needs_tags": needs_tags,
+                "can_summarize": can_summarize,
+            })
+        if len(candidates) >= limit_n:
+            break
+
+    sample = [{
+        "id": c["id"],
+        "project": c["project"],
+        "source": c["source"],
+        "needs_tags": c["needs_tags"],
+        "can_summarize": c["can_summarize"],
+        "preview": c["body"][:80],
+    } for c in candidates[:5]]
+
+    if not yes:
+        return {
+            "ok": True,
+            "processed": len(candidates),
+            "updated": 0,
+            "skipped": 0,
+            "dry_run": True,
+            "sample": sample,
+        }
+
+    updated = 0
+    skipped = 0
+    sys_prompt = (
+        "你是记忆库整理助手。为输入的单条记忆提取 1-3 个简短中文或英文标签（tags）。"
+        "仅当请求明确要求摘要时，才在 summary 字段给出 1-2 句简体中文精炼摘要；否则 summary 留空字符串。"
+        "严格返回 JSON：{\"tags\": [\"...\"], \"summary\": \"\"}"
+    )
+    for c in candidates:
+        user_prompt = (
+            f"是否需要摘要: {'是' if c['can_summarize'] else '否'}\n"
+            f"记忆内容:\n{c['body'][:2000]}"
+        )
+        data = _call_llm_json(sys_prompt, user_prompt, max_tokens=300)
+        if not data:
+            skipped += 1
+            continue
+        new_tags = _normalize_tags(data.get("tags"))[:3]
+        summary = str(data.get("summary") or "").strip() if c["can_summarize"] else ""
+        patch: dict = {}
+        if c["needs_tags"] and new_tags:
+            patch["tags"] = new_tags
+        new_text = None
+        if c["can_summarize"] and summary and len(summary) < len(c["body"]):
+            new_text = summary + "\n\n<details><summary>原文</summary>\n\n" + c["body"] + "\n\n</details>"
+        if not patch and new_text is None:
+            skipped += 1
+            continue
+        try:
+            stored = update_memory(c["id"], text=new_text, patch=patch or None)
+            if stored is not None:
+                updated += 1
+            else:
+                skipped += 1
+        except Exception:
+            skipped += 1
+    return {
+        "ok": True,
+        "processed": len(candidates),
+        "updated": updated,
+        "skipped": skipped,
+        "dry_run": False,
+        "sample": sample,
+    }
+
+
+def _parse_ts(ts_str: str) -> float | None:
+    text = str(ts_str or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(text[:19], fmt))
+        except (ValueError, OverflowError):
+            continue
+    return None
+
+
+def compact_memories(days: int = 30, yes: bool = False) -> dict:
+    """Merge old, low-strength, unlinked scope=session logs into 1 summary per session."""
+    sync_index()
+    days_n = max(0, int(days if days is not None else 30))
+    cutoff = time.time() - days_n * 86400.0
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, scope, project, session, about, body, source, tags, created_at, updated_at, strength, last_hit "
+            "FROM memories WHERE scope = 'session' AND about = 'user' "
+            "ORDER BY project, session, created_at ASC"
+        ).fetchall()
+        linked_ids: set[str] = set()
+        for lr in conn.execute("SELECT src, target FROM links"):
+            if lr["src"]:
+                linked_ids.add(str(lr["src"]))
+            if lr["target"]:
+                linked_ids.add(str(lr["target"]))
+    finally:
+        conn.close()
+
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        mid = str(r["id"])
+        source = str(r["source"] or "")
+        if source not in _AUTO_LOG_SOURCES:
+            continue
+        if mid in linked_ids or extract_links(str(r["body"] or "")):
+            continue
+        ts = _parse_ts(str(r["created_at"] or "")) or _parse_ts(str(r["updated_at"] or ""))
+        if ts is None or ts > cutoff:
+            continue
+        last_hit = float(r["last_hit"] or 0.0)
+        strength = float(r["strength"] if r["strength"] is not None else 1.0)
+        if last_hit > 0:
+            if decay_strength(strength, last_hit) >= 0.6:
+                continue
+        elif strength > 1.0:
+            continue
+        proj = str(r["project"] or "")
+        sess = str(r["session"] or "")
+        if not sess:
+            continue
+        tags = [t for t in str(r["tags"] or "").split(",") if t.strip()]
+        groups.setdefault((proj, sess), []).append({
+            "id": mid,
+            "project": proj,
+            "session": sess,
+            "body": str(r["body"] or "").strip(),
+            "tags": tags,
+            "created_at": str(r["created_at"] or ""),
+        })
+
+    mergeable = {k: v for k, v in groups.items() if len(v) >= 2}
+    matched = sum(len(v) for v in mergeable.values())
+    sample = [{
+        "project": proj,
+        "session": sess,
+        "count": len(items),
+        "preview": items[0]["body"][:60],
+    } for (proj, sess), items in list(mergeable.items())[:5]]
+
+    if not yes or not mergeable:
+        return {
+            "ok": True,
+            "matched": matched,
+            "compacted": 0,
+            "dry_run": not bool(yes),
+            "sample": sample,
+        }
+
+    compacted = 0
+    archived_ids: list[str] = []
+    sys_prompt = (
+        "你是记忆归档助手。把同一会话的多条历史记录合并成 1 条简明扼要的简体中文会话总结，"
+        "保留关键事实、决定、路径和命令。严格返回 JSON：{\"summary\": \"...\"}"
+    )
+    for (proj, sess), items in mergeable.items():
+        joined = "\n".join(f"- {it['body'][:300]}" for it in items[:20])
+        data = _call_llm_json(sys_prompt, joined, max_tokens=400)
+        summary = str((data or {}).get("summary") or "").strip()
+        if not summary:
+            summary = f"会话归档总结（合并 {len(items)} 条记录）：\n" + "\n".join(
+                f"- {it['body'][:120]}" for it in items[:10]
+            )
+        merged_tags = list(dict.fromkeys(t for it in items for t in it["tags"]))[:5]
+        stored = write_memory(
+            summary,
+            scope="session",
+            project=proj,
+            session=sess,
+            about="user",
+            source="compact",
+            extra={"tags": merged_tags} if merged_tags else None,
+        )
+        archived_ids.append(stored["id"])
+        for it in items:
+            if delete_memory(it["id"]):
+                compacted += 1
+    return {
+        "ok": True,
+        "matched": matched,
+        "compacted": compacted,
+        "archived_id": archived_ids[0] if archived_ids else None,
+        "dry_run": False,
+        "sample": sample,
+    }

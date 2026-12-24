@@ -157,7 +157,7 @@ def main() -> int:
     check("http server is on an isolated port", port > 0 and not (8750 <= port <= 8860),
           (chosen, port))
     check("http port file stays in the scratch root",
-          os.path.isfile(os.path.join(SCRATCH_ROOT, "data", "http-port.txt")))
+          os.path.isfile(os.path.join(srv.data_dir(), "http-port.txt")))
 
     def get(path):
         try:

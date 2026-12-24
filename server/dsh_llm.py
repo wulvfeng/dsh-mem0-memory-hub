@@ -29,10 +29,104 @@ from __future__ import annotations
 import os
 import re
 import json
+import shutil
+import sys
+
+
+_DEFAULT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _dsh_home() -> str:
     return os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
+
+
+def resolve_data_dir(root: str = "") -> str:
+    """Resolve writable data/state directory.
+
+    Precedence:
+      MEM0_STATE_DIR > MEM0_DATA_DIR > join(_dsh_home(), 'mem0', 'data')
+    Note: callers that support legacy ``srv.ROOT`` test monkeypatching can
+    fall back to ``join(root, 'data')`` before calling this when ``root``
+    differs from ``_DEFAULT_ROOT`` and ``MEM0_STATE_DIR``/``MEM0_DATA_DIR``
+    are unset.
+    """
+    state_dir = str(os.environ.get("MEM0_STATE_DIR") or "").strip()
+    if state_dir:
+        return os.path.abspath(state_dir)
+    data_dir_env = str(os.environ.get("MEM0_DATA_DIR") or "").strip()
+    if data_dir_env:
+        return os.path.abspath(data_dir_env)
+    if root and os.path.isdir(os.path.join(os.path.abspath(root), ".git")):
+        return os.path.join(os.path.abspath(root), "data")
+    return os.path.join(_dsh_home(), "mem0", "data")
+
+
+def _has_populated_store(path: str) -> bool:
+    """True when ``path`` already holds a non-empty wiki or qdrant store."""
+    if not os.path.isdir(path):
+        return False
+    wiki_dir = os.path.join(path, "wiki")
+    if os.path.isdir(wiki_dir):
+        for _dp, _dn, files in os.walk(wiki_dir):
+            if any(f.endswith(".md") or f == "index.db" for f in files):
+                return True
+    qdrant_dir = os.path.join(path, "qdrant")
+    if os.path.isdir(qdrant_dir):
+        try:
+            if any(os.scandir(qdrant_dir)):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def migrate_legacy_data_dir(root: str = "", target_dir: str = "") -> dict:
+    """Safely copy ``<root>/data`` to the resolved external data directory once.
+
+    Only copies when the target has neither wiki nor qdrant data yet and the
+    legacy ``<root>/data`` directory actually holds data. Never deletes the
+    source directory and never runs at module import time.
+    """
+    base_root = os.path.abspath(root or _DEFAULT_ROOT)
+    legacy = os.path.join(base_root, "data")
+    dest = os.path.abspath(target_dir or resolve_data_dir(base_root))
+    if os.path.normcase(legacy) == os.path.normcase(dest):
+        return {"ok": True, "skipped": True, "reason": "same directory"}
+    if not os.path.isdir(legacy):
+        return {"ok": True, "skipped": True, "reason": "no legacy data"}
+    if not (_has_populated_store(legacy) or os.path.isfile(os.path.join(legacy, "storage.json"))):
+        return {"ok": True, "skipped": True, "reason": "legacy data empty"}
+    marker = os.path.join(dest, ".migrated-from-legacy")
+    node_marker = os.path.join(dest, ".migrated-from-root")
+    if os.path.isfile(marker) or os.path.isfile(node_marker) or _has_populated_store(dest):
+        return {"ok": True, "skipped": True, "reason": "target already initialized"}
+
+    skip_names = {"http-port.txt"}
+    copied = 0
+    os.makedirs(dest, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(legacy):
+        rel = os.path.relpath(dirpath, legacy)
+        dst_dir = dest if rel == "." else os.path.join(dest, rel)
+        os.makedirs(dst_dir, exist_ok=True)
+        dirnames[:] = [d for d in dirnames if not d.endswith(".tmp")]
+        for name in filenames:
+            if name in skip_names or name.endswith(".tmp") or name.endswith(".lock"):
+                continue
+            src_file = os.path.join(dirpath, name)
+            dst_file = os.path.join(dst_dir, name)
+            if os.path.exists(dst_file):
+                continue
+            try:
+                shutil.copy2(src_file, dst_file)
+                copied += 1
+            except OSError:
+                pass
+    try:
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write(legacy + "\n")
+    except OSError:
+        pass
+    return {"ok": True, "migrated": True, "from": legacy, "to": dest, "copied": copied}
 
 
 def _yaml_scalar(value: str):
@@ -261,16 +355,23 @@ def llm_config() -> dict:
 _EMBED_ROUTE_CACHE: dict[str, tuple[str, str, str]] = {}
 
 
+def _active_data_dir() -> str:
+    srv = sys.modules.get("mem0_mcp_server")
+    if srv is not None and callable(getattr(srv, "data_dir", None)):
+        return srv.data_dir()
+    return resolve_data_dir()
+
+
 def _embed_route_file() -> str:
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, "data", "embed-route.json")
+    return os.path.join(_active_data_dir(), "embed-route.json")
 
 
 def saved_embed_config() -> dict:
     """Embedding settings chosen in the memory panel (highest precedence)."""
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    srv = sys.modules.get("mem0_mcp_server")
+    path = srv._embed_config_path() if (srv is not None and callable(getattr(srv, "_embed_config_path", None))) else os.path.join(_active_data_dir(), "embed-config.json")
     try:
-        with open(os.path.join(root, "data", "embed-config.json"), "r", encoding="utf-8-sig") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:
             data = json.load(fh) or {}
     except (OSError, ValueError):
         return {}

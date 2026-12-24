@@ -212,21 +212,23 @@ async function ensureService(options) {
   // child (no new process rewrote the file), the wait loop timed out and
   // every later request saw "no service" even though it was healthy.
   const existing = state.read(!!stalePort)
+  let invalidatedExisting = false
   if (existing) {
-    // A live service on the advertised port is reusable only when it is the
-    // service we are already talking to. Checking merely "some token is
-    // present" adopted orphaned instances and any local process that learned
-    // the health shape, and then no new process was ever started.
     let reusable
     if (verify.allowConnectOnly) {
       reusable = await probePort(existing, verify.timeoutMs)
     } else {
-      const health = await probeHealth(existing, verify.timeoutMs)
+      let health = await probeHealth(existing, verify.timeoutMs)
+      if (!health && expectToken && !stalePort) {
+        await new Promise((r) => setTimeout(r, 250))
+        health = await probeHealth(existing, verify.timeoutMs)
+      }
       reusable = identityMatches(health, expectToken)
     }
     if (reusable) return existing
     // Only now, with the port proven not ours, is it safe to drop it.
     state.invalidate()
+    invalidatedExisting = true
   }
 
   if (state.coolingDown()) return 0
@@ -236,7 +238,8 @@ async function ensureService(options) {
     // or asynchronous (tests, and any future async launcher). It should return
     // `{ token }` for the instance it launched; the pid is recorded for
     // diagnostics only and is never used as identity.
-    started = await start({ stalePort: stalePort, force: Boolean(stalePort) })
+    const forceRestart = Boolean(stalePort || invalidatedExisting)
+    started = await start({ stalePort: stalePort || (invalidatedExisting ? existing : 0), force: forceRestart })
   } catch (error) {
     started = null
   }
@@ -262,7 +265,7 @@ async function ensureService(options) {
     : 0
 
   // Give the new process a moment to write its port file and answer.
-  for (let attempt = 0; attempt < 40; attempt += 1) {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 100))
     const port = state.read(true)
     if (port) {

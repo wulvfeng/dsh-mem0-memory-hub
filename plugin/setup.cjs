@@ -133,7 +133,7 @@ function requirementsFor(backend) {
 }
 
 /** Probe a requirement set inside the target interpreter. */
-function missingModules(python, pylibs, reqName) {
+function missingModules(python, pylibs, reqName, dataDir) {
   const probes = PROBES[reqName] || []
   if (!probes.length || !python) return probes.slice()
   // Really import each module, not just locate it: a package whose files are
@@ -143,7 +143,7 @@ function missingModules(python, pylibs, reqName) {
   // The probe must run under the same conditions as the long-lived service,
   // otherwise a healthy install is reported as missing (and reinstalled on
   // every switch attempt):
-  //   - mem0 writes/reads <root>/data/home/config.json at import time via
+  //   - mem0 writes/reads <dataDir>/home/config.json at import time via
   //     MEM0_DIR. Without it, import touches ~/.mem0 (which may be read-only or
   //     sandboxed) and fails / hangs while the service would have succeeded;
   //   - telemetry must stay off, exactly like the service environment;
@@ -152,7 +152,8 @@ function missingModules(python, pylibs, reqName) {
   const win32 = pylibs + '/win32'
   const win32lib = pylibs + '/win32/lib'
   const root = dirname(pylibs)
-  const mem0Dir = join(root, 'data', 'home')
+  const stateDir = dataDir || join(root, 'data')
+  const mem0Dir = join(stateDir, 'home')
   const script = [
     'import os, sys, json, importlib',
     'os.environ["MEM0_DIR"] = ' + JSON.stringify(mem0Dir.replace(/\\/g, '/')),
@@ -195,10 +196,10 @@ function missingModules(python, pylibs, reqName) {
 }
 
 /** Modules required by a backend but not importable yet. */
-function missingForBackend(python, pylibs, backend) {
+function missingForBackend(python, pylibs, backend, dataDir) {
   const missing = {}
   for (const reqName of requirementsFor(backend)) {
-    const absent = missingModules(python, pylibs, reqName)
+    const absent = missingModules(python, pylibs, reqName, dataDir)
     if (absent.length) missing[reqName] = absent
   }
   return missing
@@ -232,11 +233,12 @@ function buildInstallCommand(uv, python, pylibs, req, indexUrlOverride) {
  * fresh install fail despite the README promising no extra dependencies.
  * Resolution order mirrors the Python side: env > data/storage.json > config.
  */
-function resolveBackend(root) {
+function resolveBackend(root, dataDir) {
   const env = String(process.env.MEM0_BACKEND || '').trim().toLowerCase()
   if (env === 'wiki' || env === 'mem0') return env
+  const stateDir = dataDir || join(root, 'data')
   try {
-    const saved = JSON.parse(require('node:fs').readFileSync(join(root, 'data', 'storage.json'), 'utf8'))
+    const saved = JSON.parse(require('node:fs').readFileSync(join(stateDir, 'storage.json'), 'utf8'))
     const value = String((saved && saved.backend) || '').trim().toLowerCase()
     if (value === 'wiki' || value === 'mem0') return value
   } catch (error) { void error }
@@ -251,17 +253,18 @@ function resolveBackend(root) {
 function prepareContext(options = {}) {
   const log = options.logger || consoleLogger
   const root = options.root || resolveRoot()
+  const dataDir = options.dataDir || join(root, 'data')
   const pylibs = join(root, 'pylibs')
   const force = options.force != null ? options.force : process.env.MEM0_FORCE === '1'
   const skip = options.skip != null ? options.skip : process.env.MEM0_SKIP_SETUP === '1'
-  const backend = options.backend || resolveBackend(root)
+  const backend = options.backend || resolveBackend(root, dataDir)
   const distro = options.distro || 'auto'
   // An explicit interpreter (plugin config.pythonPath / resolved pythonPath)
   // must be the one probed and installed into: probing PATH instead made the
   // setup check and the running service disagree about which Python owns
   // pylibs.
   const python = options.python || ''
-  return { log, root, pylibs, force, skip, backend, distro, python }
+  return { log, root, dataDir, pylibs, force, skip, backend, distro, python }
 }
 
 /**
@@ -275,7 +278,7 @@ function planInstall(ctx) {
   let python = ctx.python || findPython(ctx.root)
   if (ctx.python && /[\\/]/.test(ctx.python) && !existsSync(ctx.python)) python = ''
   if (!python) return { ok: false, status: 'missing-python', python: '', needed: [] }
-  const missing = missingForBackend(python, ctx.pylibs, ctx.backend)
+  const missing = missingForBackend(python, ctx.pylibs, ctx.backend, ctx.dataDir)
   const needed = Object.keys(missing)
   return { ok: needed.length === 0, status: needed.length ? 'missing' : 'ready', python, needed, missing }
 }

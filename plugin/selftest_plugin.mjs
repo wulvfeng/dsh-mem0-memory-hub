@@ -10,9 +10,11 @@
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { apply, resolveDataDir, migrateRootDataIfNeeded } from './index.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
@@ -432,6 +434,256 @@ try {
   check('buildCliArgs omits --user without a user id',
     JSON.stringify(noUserArgs) === JSON.stringify(['/cli.py', 'known']), noUserArgs)
   check('buildCliArgs handles no arguments', cliRunner.buildCliArgs('/cli.py', [], 'alice').length === 1)
+}
+
+// --- dataDir decoupling, safe migration & setup.cjs dataDir --------------
+{
+  const prevState = process.env.MEM0_STATE_DIR
+  const prevData = process.env.MEM0_DATA_DIR
+  try {
+    delete process.env.MEM0_STATE_DIR
+    delete process.env.MEM0_DATA_DIR
+    check('resolveDataDir falls back to <home>/mem0/data',
+      resolveDataDir({}, '/tmp/dsh-home') === join('/tmp/dsh-home', 'mem0', 'data'))
+    check('resolveDataDir keeps <root>/data for a git checkout',
+      resolveDataDir({}, '/tmp/dsh-home', ROOT) === join(ROOT, 'data'))
+    process.env.MEM0_DATA_DIR = '/tmp/from-data-env'
+    check('resolveDataDir honors MEM0_DATA_DIR over default',
+      resolveDataDir({}, '/tmp/dsh-home') === '/tmp/from-data-env')
+    process.env.MEM0_STATE_DIR = '/tmp/from-state-env'
+    check('resolveDataDir prioritizes MEM0_STATE_DIR over MEM0_DATA_DIR',
+      resolveDataDir({}, '/tmp/dsh-home') === '/tmp/from-state-env')
+    check('resolveDataDir prioritizes config.dataDir over env',
+      resolveDataDir({ dataDir: '/tmp/from-config' }, '/tmp/dsh-home') === '/tmp/from-config')
+  } finally {
+    if (prevState === undefined) delete process.env.MEM0_STATE_DIR
+    else process.env.MEM0_STATE_DIR = prevState
+    if (prevData === undefined) delete process.env.MEM0_DATA_DIR
+    else process.env.MEM0_DATA_DIR = prevData
+  }
+
+  const migWork = mkdtempSync(join(TEST_TMP, '.selftest-migrate-'))
+  const prevState2 = process.env.MEM0_STATE_DIR
+  const prevData2 = process.env.MEM0_DATA_DIR
+  try {
+    delete process.env.MEM0_STATE_DIR
+    delete process.env.MEM0_DATA_DIR
+    const fakeRoot = join(migWork, 'root')
+    const targetData = join(migWork, 'home', 'mem0', 'data')
+    mkdirSync(join(fakeRoot, 'data', 'wiki', 'global'), { recursive: true })
+    writeFileSync(join(fakeRoot, 'data', 'wiki', 'global', 'note.md'), 'legacy note', 'utf8')
+    writeFileSync(join(fakeRoot, 'data', 'storage.json'), JSON.stringify({ backend: 'wiki' }), 'utf8')
+    writeFileSync(join(fakeRoot, 'data', '.lock'), 'lock', 'utf8')
+    writeFileSync(join(fakeRoot, 'data', 'temp.tmp'), 'tmp', 'utf8')
+    writeFileSync(join(fakeRoot, 'data', 'http-port.txt'), '8799', 'utf8')
+
+    const skippedExplicit = migrateRootDataIfNeeded(fakeRoot, targetData, { explicitDataDir: true })
+    check('migration is skipped when config.dataDir is explicit', skippedExplicit === false && !existsSync(targetData))
+
+    const didMigrate = migrateRootDataIfNeeded(fakeRoot, targetData, {})
+    check('migration copies legacy root/data safely', didMigrate === true
+      && existsSync(join(targetData, 'wiki', 'global', 'note.md'))
+      && existsSync(join(targetData, '.migrated-from-root')))
+    check('migration skips .lock, *.tmp, and http-port.txt',
+      !existsSync(join(targetData, '.lock'))
+      && !existsSync(join(targetData, 'temp.tmp'))
+      && !existsSync(join(targetData, 'http-port.txt')))
+    check('migration preserves legacy root/data as backup', existsSync(join(fakeRoot, 'data', 'wiki', 'global', 'note.md')))
+    const secondRun = migrateRootDataIfNeeded(fakeRoot, targetData, {})
+    check('migration is one-time only', secondRun === false)
+
+    check('setup.resolveBackend reads storage.json from custom dataDir',
+      setupModule.resolveBackend(fakeRoot, targetData) === 'wiki')
+    writeFileSync(join(targetData, 'storage.json'), JSON.stringify({ backend: 'mem0' }), 'utf8')
+    check('setup.resolveBackend honors mem0 in custom dataDir',
+      setupModule.resolveBackend(fakeRoot, targetData) === 'mem0')
+  } finally {
+    if (prevState2 === undefined) delete process.env.MEM0_STATE_DIR
+    else process.env.MEM0_STATE_DIR = prevState2
+    if (prevData2 === undefined) delete process.env.MEM0_DATA_DIR
+    else process.env.MEM0_DATA_DIR = prevData2
+    rmSync(migWork, { recursive: true, force: true })
+  }
+}
+
+// --- host tools, agent/created snapshot & agent/pre-step recall ----------
+{
+  const e2eWork = mkdtempSync(join(TEST_TMP, '.selftest-e2e-'))
+  const cleanups = []
+  const prevSkip = process.env.MEM0_SKIP_SETUP
+  process.env.MEM0_SKIP_SETUP = '1'
+  try {
+    const fakeRoot = join(e2eWork, 'root')
+    const homeDir2 = join(e2eWork, 'home')
+    const dataDir = join(e2eWork, 'state')
+    mkdirSync(join(fakeRoot, 'server'), { recursive: true })
+    writeFileSync(join(fakeRoot, 'package.json'), '{"type":"commonjs"}', 'utf8')
+    const mockServerScript = join(fakeRoot, 'server', 'mem0_mcp_server.py')
+    const requestLogFile = join(e2eWork, 'requests.jsonl')
+    writeFileSync(mockServerScript, [
+      "const http = require('node:http');",
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      "const stateDir = process.env.MEM0_STATE_DIR;",
+      "const token = process.env.MEM0_INSTANCE_TOKEN || '';",
+      "const logFile = " + JSON.stringify(requestLogFile) + ";",
+      "fs.mkdirSync(stateDir, { recursive: true });",
+      "const srv = http.createServer((req, res) => {",
+      "  let raw = '';",
+      "  req.on('data', (c) => { raw += c; });",
+      "  req.on('end', () => {",
+      "    let body = {}; try { body = raw ? JSON.parse(raw) : {}; } catch {} ",
+      "    if (req.url !== '/health') fs.appendFileSync(logFile, JSON.stringify({ method: req.method, url: req.url, body, stateDir, mem0Dir: process.env.MEM0_DIR }) + '\\n');",
+      "    res.setHeader('content-type', 'application/json');",
+      "    if (req.url === '/health') return res.end(JSON.stringify({ ok: true, pid: process.pid, token }));",
+      "    if (req.url === '/embed/status') return res.end(JSON.stringify({ ok: false, skipped: true, backend: 'wiki' }));",
+      "    if (req.url === '/tools/snapshot') return res.end(JSON.stringify({ ok: true, text: '[memory snapshot]\\n- global fact', ids: ['snap-1'] }));",
+      "    if (req.url === '/tools/recall_step') return res.end(JSON.stringify({ ok: true, text: '[recalled memories]\\n- step match', ids: ['rec-1'] }));",
+      "    if (req.url === '/tools/add') return res.end(JSON.stringify({ ok: true, id: 'm-1', tags: body.tags || [] }));",
+      "    if (req.url === '/tools/recall') return res.end(JSON.stringify({ ok: true, context: 'recalled context' }));",
+      "    if (req.url === '/tools/transcript') return res.end(JSON.stringify({ ok: true, results: [{ turn: 1, user: 'hi' }] }));",
+      "    if (req.url === '/storage') return res.end(JSON.stringify({ ok: true, backend: 'wiki', hybridVector: body.hybridVector !== undefined ? body.hybridVector : true }));",
+      "    if (req.url === '/wiki/enrich') return res.end(JSON.stringify({ ok: true, processed: 3, updated: 2, skipped: 1, dry_run: !body.yes }));",
+      "    if (req.url === '/wiki/compact') return res.end(JSON.stringify({ ok: true, matched: 4, compacted: 2, dry_run: !body.yes }));",
+      "    res.end(JSON.stringify({ ok: true }));",
+      "  });",
+      "});",
+      "srv.listen(0, '127.0.0.1', () => {",
+      "  fs.writeFileSync(path.join(stateDir, 'http-port.txt'), String(srv.address().port));",
+      "});",
+    ].join('\n'), 'utf8')
+
+    const toolsMap = new Map()
+    const handlers = new Map()
+    let apiRoute = null
+    const stubCtx = {
+      logger: { info() {}, warn() {}, debug() {} },
+      effect(fn) {
+        const d = fn()
+        if (typeof d === 'function') cleanups.push(d)
+      },
+      tools: {
+        register(def) { toolsMap.set(def.name, def) },
+      },
+      inject(deps, cb) {
+        if (!deps.includes('webServer')) return
+        cb({
+          effect(fn) { const d = fn(); if (typeof d === 'function') cleanups.push(d) },
+          webServer: { register(opts) { apiRoute = opts; return function () {} } },
+        })
+      },
+      on(ev, fn) {
+        if (!handlers.has(ev)) handlers.set(ev, [])
+        handlers.get(ev).push(fn)
+      },
+      agents: { list() { return [] } },
+    }
+
+    apply(stubCtx, { root: fakeRoot, home: homeDir2, dataDir, pythonPath: process.execPath, serverPath: mockServerScript })
+
+    check('memory_add exposes tags parameter',
+      Boolean(toolsMap.get('memory_add')?.parameters?.properties?.tags))
+    check('memory_recall tool is registered', toolsMap.has('memory_recall'))
+    check('memory_transcript tool is registered', toolsMap.has('memory_transcript'))
+
+    const fakeExec = { agent: { session: { header: { id: 'sess-e2e-1', cwd: join(e2eWork, 'proj-alpha') } } } }
+    const addOut = JSON.parse(await toolsMap.get('memory_add').execute({ text: 'fact', tags: ['arch'] }, fakeExec))
+    check('memory_add forwards tags to /tools/add', addOut.ok === true && Array.isArray(addOut.tags) && addOut.tags[0] === 'arch', addOut)
+    const recOut = JSON.parse(await toolsMap.get('memory_recall').execute({ query: 'arch', token_budget: 500 }, fakeExec))
+    check('memory_recall forwards query to /tools/recall', recOut.ok === true && recOut.context === 'recalled context', recOut)
+    const trOut = JSON.parse(await toolsMap.get('memory_transcript').execute({ query: 'hi', include_all: true }, fakeExec))
+    check('memory_transcript forwards to /tools/transcript', trOut.ok === true && Array.isArray(trOut.results), trOut)
+
+    check('PORT_FILE lives under custom dataDir, not root/data',
+      existsSync(join(dataDir, 'http-port.txt')) && !existsSync(join(fakeRoot, 'data', 'http-port.txt')))
+
+    const injected = []
+    const fakeAgent = {
+      session: { header: { id: 'sess-e2e-1', cwd: join(e2eWork, 'proj-alpha') } },
+      inject(msg) { injected.push(msg) },
+    }
+    for (const fn of handlers.get('agent/created') || []) {
+      await fn({ agent: fakeAgent, source: { kind: 'user' } })
+    }
+    const createdText = injected.map((m) => m.content.map((b) => b.text).join('\n')).join('\n')
+    check('agent/created injects updated MEMORY_NOTE and snapshot',
+      createdText.includes('memory_transcript') && createdText.includes('memory_recall') && createdText.includes('[memory snapshot]'),
+      createdText.slice(0, 220))
+
+    const preStepFn = (handlers.get('agent/pre-step') || [])[0]
+    const decision1 = await preStepFn(
+      { agent: fakeAgent, step: 1 },
+      async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: '请帮我查一下之前的架构决定' }] }] }),
+    )
+    const step1Texts = (decision1.messages || []).map((m) => (m.content || []).map((b) => b.text).join('')).join('\n')
+    check('agent/pre-step step=1 injects [recalled memories]', step1Texts.includes('[recalled memories]'), step1Texts)
+
+    const decision2 = await preStepFn(
+      { agent: fakeAgent, step: 2 },
+      async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: 'step 2 should not trigger recall' }] }] }),
+    )
+    check('agent/pre-step step=2 skips recall_step', (decision2.messages || []).length === 1)
+
+    // Re-trigger step=1 in the same session to verify exclude_ids carries snap-1 & rec-1
+    await preStepFn(
+      { agent: fakeAgent, step: 1 },
+      async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: '再来一次足够长的查询语句' }] }] }),
+    )
+    const logs = readFileSync(requestLogFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l))
+    const recallCalls = logs.filter((l) => l.url === '/tools/recall_step')
+    check('first recall_step excluded snapshot id',
+      recallCalls[0] && Array.isArray(recallCalls[0].body.exclude_ids) && recallCalls[0].body.exclude_ids.includes('snap-1'),
+      recallCalls[0] && recallCalls[0].body)
+    check('second recall_step excluded both snapshot and previous step id',
+      recallCalls[1] && recallCalls[1].body.exclude_ids.includes('snap-1') && recallCalls[1].body.exclude_ids.includes('rec-1'),
+      recallCalls[1] && recallCalls[1].body)
+    check('python child received MEM0_STATE_DIR and MEM0_DIR inside dataDir',
+      logs[0] && logs[0].stateDir === dataDir && logs[0].mem0Dir === join(dataDir, 'home'),
+      logs[0])
+
+    // Test settings disabling autoInject and preStepRecall
+    const callApi = async (method, path, bodyObj) => {
+      const req = new Readable({ read() {} })
+      req.method = method
+      req.url = '/mem0/api' + path
+      req.headers = { host: '127.0.0.1:64355', 'content-type': 'application/json' }
+      if (bodyObj !== undefined) req.push(JSON.stringify(bodyObj))
+      req.push(null)
+      let resDone
+      const p = new Promise((r) => { resDone = r })
+      const res = { status: 0, writeHead(s) { this.status = s }, end(t) { resDone({ status: this.status, doc: JSON.parse(t || '{}') }) } }
+      await apiRoute.handler(req, res)
+      return p
+    }
+    const setOff = await callApi('POST', '/settings', { autoInject: false, preStepRecall: false, wikiDistill: false })
+    check('POST /settings toggles autoInject/preStepRecall/wikiDistill',
+      setOff.status === 200 && setOff.doc.autoInject === false && setOff.doc.preStepRecall === false && setOff.doc.wikiDistill === false,
+      setOff)
+    const beforeCount = logs.length
+    const injectedOff = []
+    const fakeAgent2 = { session: { header: { id: 'sess-e2e-2', cwd: join(e2eWork, 'proj-alpha') } }, inject(m) { injectedOff.push(m) } }
+    for (const fn of handlers.get('agent/created') || []) await fn({ agent: fakeAgent2, source: { kind: 'user' } })
+    await preStepFn({ agent: fakeAgent2, step: 1 }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: '这条消息足够长但是关闭了预取' }] }] }))
+    const logsAfterOff = readFileSync(requestLogFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l))
+    check('autoInject=false and preStepRecall=false skip snapshot and recall_step',
+      logsAfterOff.slice(beforeCount).filter((l) => l.url === '/tools/snapshot' || l.url === '/tools/recall_step').length === 0,
+      logsAfterOff.slice(beforeCount))
+
+    // Test /storage hybridVector-only POST, /wiki/enrich, /wiki/compact
+    const storRes = await callApi('POST', '/storage', { hybridVector: true })
+    check('POST /storage supports hybridVector alone', storRes.status === 200 && storRes.doc.ok === true && storRes.doc.hybridVector === true, storRes)
+    const enrichRes = await callApi('POST', '/wiki/enrich', { limit: 10, yes: false })
+    check('POST /wiki/enrich proxies dry-run', enrichRes.status === 200 && enrichRes.doc.ok === true && enrichRes.doc.dry_run === true, enrichRes)
+    const compactRes = await callApi('POST', '/wiki/compact', { days: 7, yes: true })
+    check('POST /wiki/compact proxies yes=true', compactRes.status === 200 && compactRes.doc.ok === true && compactRes.doc.dry_run === false, compactRes)
+  } finally {
+    for (const dispose of cleanups.reverse()) {
+      try { dispose() } catch (error) { void error }
+    }
+    if (prevSkip === undefined) delete process.env.MEM0_SKIP_SETUP
+    else process.env.MEM0_SKIP_SETUP = prevSkip
+    rmSync(e2eWork, { recursive: true, force: true })
+  }
 }
 
 console.log('')

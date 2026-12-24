@@ -14,7 +14,8 @@ import time
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
+_DEFAULT_ROOT = os.path.dirname(HERE)
+ROOT = _DEFAULT_ROOT
 PYLIBS = os.path.join(ROOT, "pylibs")
 
 # The embeddable Python ignores the script directory on sys.path (python312._pth
@@ -84,7 +85,25 @@ def _activate_pylibs() -> None:
 
 _activate_pylibs()
 
-os.environ.setdefault("MEM0_DIR", os.path.join(ROOT, "data", "home"))
+
+def data_dir() -> str:
+    """Unified writable data/state directory.
+
+    Priority: MEM0_STATE_DIR > MEM0_DATA_DIR > (monkeypatched ROOT/data) > <DSH_HOME>/mem0/data.
+    """
+    state_dir = str(os.environ.get("MEM0_STATE_DIR") or "").strip()
+    if state_dir:
+        return os.path.abspath(state_dir)
+    data_env = str(os.environ.get("MEM0_DATA_DIR") or "").strip()
+    if data_env:
+        return os.path.abspath(data_env)
+    if os.path.abspath(ROOT) != os.path.abspath(_DEFAULT_ROOT):
+        return os.path.join(os.path.abspath(ROOT), "data")
+    import dsh_llm
+    return dsh_llm.resolve_data_dir(ROOT)
+
+
+os.environ.setdefault("MEM0_DIR", os.path.join(data_dir(), "home"))
 os.environ.setdefault("MEM0_TELEMETRY", "False")
 
 CONFIG_PATH = os.path.join(HERE, "mem0_config.json")
@@ -99,17 +118,33 @@ CONFIG_PATH = os.path.join(HERE, "mem0_config.json")
 # back is one line, and both backends answer through the same functions below.
 # ---------------------------------------------------------------------------
 
-_SETTINGS_PATH = os.path.join(ROOT, "data", "storage.json")
+_DEFAULT_SETTINGS_PATH = os.path.join(_DEFAULT_ROOT, "data", "storage.json")
+_SETTINGS_PATH = _DEFAULT_SETTINGS_PATH
 _SETTINGS_LOCK = threading.RLock()
+
+
+def _settings_path() -> str:
+    if _SETTINGS_PATH != _DEFAULT_SETTINGS_PATH:
+        return _SETTINGS_PATH
+    return os.path.join(data_dir(), "storage.json")
 
 
 def _storage_settings() -> dict:
     try:
-        with open(_SETTINGS_PATH, "r", encoding="utf-8") as fh:
+        with open(_settings_path(), "r", encoding="utf-8") as fh:
             doc = json.load(fh)
         return doc if isinstance(doc, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def hybrid_vector_enabled() -> bool:
+    env = str(os.environ.get("MEM0_HYBRID_VECTOR", "") or "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return bool(_storage_settings().get("hybridVector", False))
 
 
 def storage_backend() -> str:
@@ -131,23 +166,37 @@ def storage_backend() -> str:
     return "wiki"
 
 
-def save_storage_backend(backend: str) -> dict:
-    """Persist the backend choice for the next call (no restart needed)."""
-    backend = str(backend or "").strip().lower()
-    if backend not in ("wiki", "mem0"):
+def save_storage_settings(backend: str | None = None, hybrid_vector: bool | None = None) -> dict:
+    """Persist backend and/or hybridVector settings (no restart needed)."""
+    clean_backend = None
+    if backend is not None and str(backend).strip() != "":
+        clean_backend = str(backend).strip().lower()
+        if clean_backend not in ("wiki", "mem0"):
+            return {"ok": False, "error": "backend must be wiki or mem0"}
+    if clean_backend is None and hybrid_vector is None:
         return {"ok": False, "error": "backend must be wiki or mem0"}
+    spath = _settings_path()
     try:
         with _SETTINGS_LOCK:
-            os.makedirs(os.path.dirname(_SETTINGS_PATH), exist_ok=True)
+            os.makedirs(os.path.dirname(spath), exist_ok=True)
             current = _storage_settings()
-            current["backend"] = backend
-            tmp = f"{_SETTINGS_PATH}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            if clean_backend is not None:
+                current["backend"] = clean_backend
+            if hybrid_vector is not None:
+                current["hybridVector"] = bool(hybrid_vector)
+            tmp = f"{spath}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(current, fh, ensure_ascii=False, indent=1)
-            os.replace(tmp, _SETTINGS_PATH)
+            os.replace(tmp, spath)
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
-    return {"ok": True, "backend": backend}
+    saved_backend = clean_backend if clean_backend is not None else str(_storage_settings().get("backend") or storage_backend())
+    return {"ok": True, "backend": saved_backend, "hybridVector": hybrid_vector_enabled()}
+
+
+def save_storage_backend(backend: str) -> dict:
+    """Persist the backend choice for the next call (no restart needed)."""
+    return save_storage_settings(backend=backend)
 
 
 _SCHEMA_READY = {"done": False}
@@ -247,10 +296,14 @@ def _load_config() -> dict:
             new_block["config"] = merged
             cfg[section] = new_block
 
-    cfg["history_db_path"] = os.path.join(ROOT, "data", "history.db")
+    cfg["history_db_path"] = os.path.join(data_dir(), "history.db")
     vs = cfg.get("vector_store", {}).get("config", {})
     if str(vs.get("path", "")).startswith("./"):
-        vs["path"] = os.path.join(ROOT, vs["path"][2:])
+        rel = vs["path"][2:]
+        if rel.startswith("data/") or rel.startswith("data\\"):
+            vs["path"] = os.path.join(data_dir(), rel[5:])
+        else:
+            vs["path"] = os.path.join(ROOT, rel)
     return cfg
 
 
@@ -275,8 +328,8 @@ def _config_signature() -> tuple:
         CONFIG_PATH,
         os.path.join(home, "profiles", profile, "cordis.patch.yml"),
         os.path.join(home, ".credentials.yaml"),
-        os.path.join(ROOT, "data", "embed-route.json"),
-        os.path.join(ROOT, "data", "embed-config.json"),
+        os.path.join(data_dir(), "embed-route.json"),
+        _embed_config_path(),
     )
     mtimes = []
     for item in paths:
@@ -323,7 +376,7 @@ def release_persistent_store() -> bool:
 def _ask_http_release_lock() -> None:
     try:
         import urllib.request
-        port_file = os.path.join(ROOT, "data", "http-port.txt")
+        port_file = os.path.join(data_dir(), "http-port.txt")
         with open(port_file, "r", encoding="utf-8") as fh:
             port = int(fh.read().strip())
         req = urllib.request.Request(
@@ -964,6 +1017,142 @@ def _wiki_patch(memory_id: str, text: str | None = None, patch: dict | None = No
     return _wiki_clear_project(wiki, stored)
 
 
+def _dsh_settings() -> dict:
+    try:
+        with open(os.path.join(_dsh_home(), "mem0", "settings.json"), "r", encoding="utf-8") as fh:
+            doc = json.load(fh) or {}
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _wiki_distill_enabled() -> bool:
+    env = str(os.environ.get("MEM0_WIKI_DISTILL", "") or "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return True
+    val = _dsh_settings().get("wikiDistill", True)
+    return True if val is None else bool(val)
+
+
+def _parse_distill_json(text: str) -> dict | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    try:
+        doc = json.loads(raw)
+        return doc if isinstance(doc, dict) else None
+    except ValueError:
+        pass
+    m = re.search(r"\{[\s\S]*\}", raw)
+    if m:
+        try:
+            doc = json.loads(m.group(0))
+            return doc if isinstance(doc, dict) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _distill_turn_to_facts(messages) -> list[dict] | None:
+    """Extract up to 3 durable facts + tags from a turn via OpenAI chat completion.
+
+    Returns None when disabled, unconfigured, or on error (caller falls back to raw turn);
+    returns [] when the LLM determines the turn is pure chitchat / not worth storing.
+    """
+    if not _wiki_distill_enabled() or not isinstance(messages, list) or not messages:
+        return None
+    try:
+        import dsh_llm
+        cfg = (dsh_llm.llm_config() or {}).get("config") or {}
+    except Exception:
+        return None
+    api_key = str(cfg.get("api_key") or "").strip()
+    if not api_key:
+        return None
+    base_url = str(cfg.get("openai_base_url") or "").strip() or None
+    model = str(cfg.get("model") or "gpt-4o-mini").strip()
+
+    lines = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            lines.append(str(msg))
+            continue
+        role = str(msg.get("role") or "user")
+        content = msg.get("content")
+        if isinstance(content, list):
+            content = "\n".join(
+                str(p.get("text") or "") for p in content
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+        lines.append(f"{role}: {str(content or '').strip()}")
+    turn_text = "\n\n".join(lines).strip()
+    if not turn_text:
+        return []
+
+    sys_prompt = (
+        "你是长期记忆提炼助手。从下面的一轮对话中提取最多 3 条值得长期记住的独立事实。\n"
+        "规则：\n"
+        "1. 全部用简体中文书写，保留专有名词、路径、命令的原始写法；每条只表达一个独立事实。\n"
+        "2. 只记录用户本人信息、环境与工具链、明确决定与偏好、双方约定（about=\"user\"），"
+        "或助手自己的重要工作笔记/结论（about=\"agent\"）。\n"
+        "3. 忽略纯闲聊、寒暄、一次性指令（如'跑测试'）、通用知识讲解；若没有值得保存的内容，返回空数组 []。\n"
+        "4. 每条附带 1-3 个简短中文或英文标签 tags。\n"
+        "5. 严格输出 JSON：{\"facts\": [{\"text\": \"...\", \"tags\": [\"...\"], \"about\": \"user\"}]}"
+    )
+    try:
+        _activate_pylibs()
+        from openai import OpenAI
+        client = OpenAI(api_key=api_key, base_url=base_url, timeout=15.0)
+        req_msgs = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": turn_text[:4500]},
+        ]
+        try:
+            resp = client.chat.completions.create(
+                model=model, messages=req_msgs, temperature=0.1, max_tokens=512,
+                response_format={"type": "json_object"},
+            )
+        except Exception:
+            resp = client.chat.completions.create(
+                model=model, messages=req_msgs, temperature=0.1, max_tokens=512,
+            )
+        raw = resp.choices[0].message.content or ""
+    except Exception:
+        return None
+
+    parsed = _parse_distill_json(raw)
+    if parsed is None or not isinstance(parsed.get("facts"), list):
+        return None
+    out: list[dict] = []
+    for item in parsed["facts"][:3]:
+        if not isinstance(item, dict):
+            continue
+        fact_text = str(item.get("text") or "").strip()
+        if not fact_text:
+            continue
+        fact_about = str(item.get("about") or "user").strip().lower()
+        if fact_about not in ("user", "agent"):
+            fact_about = "user"
+        raw_tags = item.get("tags") or []
+        if isinstance(raw_tags, str):
+            raw_tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+        tags = []
+        if isinstance(raw_tags, list):
+            for t in raw_tags:
+                st = str(t or "").strip()[:32]
+                if st and st not in tags:
+                    tags.append(st)
+                if len(tags) >= 3:
+                    break
+        out.append({"text": fact_text, "tags": tags, "about": fact_about})
+    return out
+
+
 def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
     """Store a memory as a Markdown page. Same contract as add()."""
     try:
@@ -974,6 +1163,52 @@ def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
         # session rather than from whichever project is active.
         resolved_scope, proj, sid = resolve_write_scope(scope, project, session)
         scope = resolved_scope
+        meta = dict(metadata or {})
+        base_tags = meta.get("tags")
+        if isinstance(base_tags, str):
+            base_tags = [t.strip() for t in base_tags.split(",") if t.strip()]
+        elif isinstance(base_tags, list):
+            base_tags = [str(t).strip() for t in base_tags if str(t).strip()]
+        else:
+            base_tags = []
+        if auto and isinstance(text, list):
+            distilled = _distill_turn_to_facts(text)
+            if distilled is not None:
+                if len(distilled) == 0:
+                    return _json({
+                        "ok": True, "distilled": True, "skipped": True,
+                        "session_id": sid or None, "project": proj or None,
+                        "scope": scope, "result": {"results": []},
+                    })
+                stored_items = []
+                for fact in distilled:
+                    f_text = fact["text"]
+                    f_about = fact.get("about") if fact.get("about") in ("user", "agent") else (about if about in ("user", "agent") else "user")
+                    existing = wiki.find_by_text(f_text, sid, proj, about=f_about)
+                    if existing is not None:
+                        stored_items.append(_wiki_item(existing))
+                        continue
+                    f_tags = list(dict.fromkeys([str(t).strip() for t in (fact.get("tags") or []) + base_tags if str(t).strip()]))
+                    f_extra = {"source": str(meta.get("source") or "")}
+                    if meta.get("turn") not in (None, ""):
+                        f_extra["turn"] = str(meta.get("turn"))
+                    if f_tags:
+                        f_extra["tags"] = f_tags
+                    stored = wiki.write_memory(
+                        f_text,
+                        scope=scope or ("project" if proj else "session"),
+                        project=proj,
+                        session=sid,
+                        about=f_about,
+                        source=str(meta.get("source") or ""),
+                        extra=f_extra,
+                    )
+                    stored_items.append(_wiki_item(stored))
+                return _json({
+                    "ok": True, "distilled": True,
+                    "session_id": sid or None, "project": proj or None,
+                    "scope": scope, "result": {"results": stored_items},
+                })
         body = text
         # mem0 accepts a message list; the wiki stores the distilled sentence,
         # so flatten a conversation into readable 'user / assistant' lines.
@@ -994,17 +1229,13 @@ def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
                 label = {"user": "用户", "assistant": "助手", "system": "系统"}.get(role, role or "消息")
                 lines.append("**" + label + "**：" + str(content or "").strip())
             body = "\n\n".join(lines)
-        meta = dict(metadata or {})
         extra = {"source": str(meta.get("source") or "")}
         if meta.get("turn") not in (None, ""):
             # Keep the source turn on the page so provenance survives even when
             # the transcript index is rebuilt from scratch.
             extra["turn"] = str(meta.get("turn"))
-        tags = meta.get("tags")
-        if isinstance(tags, str):
-            tags = [t.strip() for t in tags.split(",") if t.strip()]
-        if isinstance(tags, list) and tags:
-            extra["tags"] = [str(t) for t in tags if str(t).strip()]
+        if base_tags:
+            extra["tags"] = base_tags
         if not auto:
             existing = wiki.find_by_text(body, sid, proj, about=about)
             if existing is not None:
@@ -1051,7 +1282,14 @@ def _wiki_item(stored: dict) -> dict:
     }
 
 
-EMBED_CONFIG_PATH = os.path.join(ROOT, "data", "embed-config.json")
+_DEFAULT_EMBED_CONFIG_PATH = os.path.join(_DEFAULT_ROOT, "data", "embed-config.json")
+EMBED_CONFIG_PATH = _DEFAULT_EMBED_CONFIG_PATH
+
+
+def _embed_config_path() -> str:
+    if EMBED_CONFIG_PATH != _DEFAULT_EMBED_CONFIG_PATH:
+        return EMBED_CONFIG_PATH
+    return os.path.join(data_dir(), "embed-config.json")
 
 
 def _mask_key(value: str) -> str:
@@ -1143,13 +1381,14 @@ def save_embed_config(base_url: str, model: str, api_key: str) -> dict:
     # DSH provider is resolved again from .credentials.yaml at load time.
     if str(api_key or "").strip():
         payload["apiKey"] = str(api_key).strip()
+    epath = _embed_config_path()
     try:
-        os.makedirs(os.path.dirname(EMBED_CONFIG_PATH), exist_ok=True)
-        tmp = EMBED_CONFIG_PATH + ".tmp"
+        os.makedirs(os.path.dirname(epath), exist_ok=True)
+        tmp = epath + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             import json as _json
             _json.dump(payload, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, EMBED_CONFIG_PATH)
+        os.replace(tmp, epath)
     except OSError as exc:
         return {"ok": False, "error": "写入配置失败: " + str(exc)}
     release_persistent_store()
@@ -1196,12 +1435,24 @@ def _combined_filter(filters_list: list[dict], user_id: str, about: str) -> dict
 
 
 def search(query: str, user_id: str = "", limit: int = 5, scope: str = "auto", session: str = "", project: str = "", about: str = "") -> str:
+    def _is_foreign(proj_arg: str, sess_arg: str) -> bool:
+        if not proj_arg:
+            return False
+        if sess_arg:
+            own = _project_name(_cwd_for_session(sess_arg))
+            if own:
+                return proj_arg != own
+            # Trusted host-scoped call (session + project supplied together): do
+            # not compare against another window's _live_state().
+            return False
+        return proj_arg != current_project()
+
     if storage_backend() == "wiki":
         try:
             wiki = _wiki()
             sid = current_session(session)
             proj = current_project(project)
-            foreign = bool(project) and project != current_project()
+            foreign = _is_foreign(project, session)
             rows = wiki.search(query, scope, proj, sid, limit=limit, about=about, foreign_project=foreign)
             return _json({"ok": True, "scope": scope, "backend": "wiki",
                           "result": {"results": rows}})
@@ -1226,7 +1477,8 @@ def list_all(user_id: str = "", limit: int = 50, scope: str = "auto", session: s
             wiki = _wiki()
             sid = current_session(session)
             proj = current_project(project)
-            foreign = bool(project) and project != current_project()
+            own = _project_name(_cwd_for_session(session)) if session else ""
+            foreign = bool(project) and (project != own if own else (False if session else project != current_project()))
             rows = wiki.list_recent(scope, proj, sid, limit=limit, about=about, foreign_project=foreign)
             return _json({"ok": True, "scope": scope, "backend": "wiki",
                           "result": {"results": rows}})
@@ -1276,15 +1528,16 @@ _MIGRATION_LOCK = threading.Lock()
 
 
 def _mark_migration(state: dict) -> None:
+    spath = _settings_path()
     try:
         with _SETTINGS_LOCK:
-            os.makedirs(os.path.dirname(_SETTINGS_PATH), exist_ok=True)
+            os.makedirs(os.path.dirname(spath), exist_ok=True)
             current = _storage_settings()
             current["migration"] = state
-            tmp = f"{_SETTINGS_PATH}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp = f"{spath}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(current, fh, ensure_ascii=False, indent=1)
-            os.replace(tmp, _SETTINGS_PATH)
+            os.replace(tmp, spath)
     except OSError:
         pass
 
@@ -1461,15 +1714,16 @@ def save_graph_config(patch: dict | None) -> dict:
     if patch is not None and not isinstance(patch, dict):
         return {"ok": False, "error": "config object required"}
     cfg = _normalize_graph_config(patch)
+    spath = _settings_path()
     try:
         with _SETTINGS_LOCK:
-            os.makedirs(os.path.dirname(_SETTINGS_PATH), exist_ok=True)
+            os.makedirs(os.path.dirname(spath), exist_ok=True)
             current = _storage_settings()
             current["graph"] = cfg
-            tmp = f"{_SETTINGS_PATH}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp = f"{spath}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(current, fh, ensure_ascii=False, indent=1)
-            os.replace(tmp, _SETTINGS_PATH)
+            os.replace(tmp, spath)
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "config": cfg}
@@ -1529,10 +1783,131 @@ def recall_context(query: str, token_budget: int = 800, scope: str = "auto",
     wiki = _wiki()
     sid = current_session(session)
     proj = current_project(project)
-    foreign = bool(project) and project != current_project()
-    rows = wiki.search(query, scope, proj, sid, limit=12, about=about, foreign_project=foreign)
+    own = _project_name(_cwd_for_session(session)) if session else ""
+    foreign = bool(project) and (project != own if own else (False if session else project != current_project()))
+    if storage_backend() == "wiki":
+        rows = wiki.search(query, scope, proj, sid, limit=12, about=about, foreign_project=foreign)
+    else:
+        res_doc = json.loads(search(query, limit=12, scope=scope, session=sid, project=proj, about=about))
+        rows = (res_doc.get("result") or {}).get("results") or []
     block = wiki.assemble(rows, token_budget=token_budget)
     return block or "（没有找到相关记忆）"
+
+
+def _format_capped_block(header: str, items: list[dict], max_chars: int) -> tuple[str, list[str]]:
+    if not items:
+        return "", []
+    lines: list[str] = []
+    ids: list[str] = []
+    cur_len = len(header)
+    for item in items:
+        mid = str(item.get("id") or "")
+        meta = item.get("metadata") or {}
+        sc = str(meta.get("scope") or "")
+        sc_label = {"global": "全局", "project": "项目", "session": "本会话"}.get(sc, sc or "记忆")
+        body = " ".join(str(item.get("memory") or "").split())
+        if not body:
+            continue
+        line = f"- [{sc_label}] {body}"
+        sep = 1 if lines else 0
+        if cur_len + sep + len(line) > max_chars:
+            if not lines:
+                avail = max_chars - cur_len - 1
+                if avail >= 12:
+                    lines.append(line[:avail] + "…")
+                    if mid:
+                        ids.append(mid)
+            break
+        lines.append(line)
+        if mid:
+            ids.append(mid)
+        cur_len += sep + len(line)
+    if not lines:
+        return "", []
+    return header + "\n".join(lines), ids
+
+
+def snapshot_context(session: str = "", project: str = "") -> dict:
+    """Global (<=8) + current project (<=6) snapshot within a 900-char hard cap."""
+    _sid = current_session(session)
+    proj = current_project(project)
+    if storage_backend() == "wiki":
+        rows = _wiki().top_snapshot(project=proj, global_limit=8, project_limit=6)
+    else:
+        g_doc = json.loads(list_all(limit=8, scope="global", session=_sid, project=""))
+        g_rows = (g_doc.get("result") or {}).get("results") or []
+        p_rows = []
+        if proj:
+            p_doc = json.loads(list_all(limit=6, scope="project", session=_sid, project=proj))
+            p_rows = (p_doc.get("result") or {}).get("results") or []
+        rows = g_rows[:8] + p_rows[:6]
+    text, ids = _format_capped_block("[memory snapshot]\n", rows, 900)
+    return {"ok": True, "text": text, "ids": ids}
+
+
+def _is_low_recall_score(item: dict, top_score: float) -> bool:
+    score = float(item.get("score") or 0.0)
+    if score <= 0:
+        return True
+    via = item.get("via") or []
+    if top_score <= 0.15:
+        if score < 0.012:
+            return True
+        if len(via) <= 1 and top_score >= 0.03 and score < top_score * 0.25:
+            return True
+        return False
+    if "keyword" in via and score < 0.15:
+        return True
+    if via == ["temporal"] and score < 1.5:
+        return True
+    if "semantic" in via and score < 0.25:
+        return True
+    return False
+
+
+def recall_step_context(query: str, session: str = "", project: str = "",
+                        exclude_ids: list[str] | None = None, limit: int = 4) -> dict:
+    """Pre-step lightweight recall: scope=auto, remember=False, 600-char hard cap."""
+    q = str(query or "").strip()
+    if not q:
+        return {"ok": True, "text": "", "ids": []}
+    sid = current_session(session)
+    proj = current_project(project)
+    own = _project_name(_cwd_for_session(session)) if session else ""
+    foreign = bool(project) and (project != own if own else (False if session else project != current_project()))
+    exclude = {str(x) for x in (exclude_ids or []) if x}
+    req_limit = max(1, min(int(limit or 4), 10))
+    fetch_n = max(req_limit + len(exclude), 12)
+    if storage_backend() == "wiki":
+        rows = _wiki().search(q, "auto", proj, sid, limit=fetch_n, about="", foreign_project=foreign, remember=False)
+    else:
+        res_doc = json.loads(search(q, limit=fetch_n, scope="auto", session=sid, project=proj))
+        rows = (res_doc.get("result") or {}).get("results") or []
+    top_score = max((float(r.get("score") or 0.0) for r in rows), default=0.0)
+    filtered = []
+    for r in rows:
+        rid = str(r.get("id") or "")
+        if rid and rid in exclude:
+            continue
+        if _is_low_recall_score(r, top_score):
+            continue
+        filtered.append(r)
+        if len(filtered) >= req_limit:
+            break
+    text, ids = _format_capped_block("[recalled memories]\n", filtered, 600)
+    return {"ok": True, "text": text, "ids": ids}
+
+
+def wiki_enrich(project: str = "", limit: int = 50, yes: bool = False) -> dict:
+    if storage_backend() != "wiki":
+        return {"ok": False, "error": "仅 Markdown wiki 后端支持 enrich"}
+    return _wiki().enrich_memories(project=project, limit=limit, yes=yes)
+
+
+def wiki_compact(days: int = 30, yes: bool = False) -> dict:
+    if storage_backend() != "wiki":
+        return {"ok": False, "error": "仅 Markdown wiki 后端支持 compact"}
+    return _wiki().compact_memories(days=days, yes=yes)
 
 
 def search_transcript(query: str = "", session: str = "", project: str = "",
@@ -1552,7 +1927,7 @@ def search_transcript(query: str = "", session: str = "", project: str = "",
     proj = current_project(project)
     if project:
         # Explicit project: search exactly that project.
-        rows = wiki.search_turns(query, project=project, session=session, limit=limit)
+        rows = wiki.search_turns(query, project=project, session="" if include_all else session, limit=limit)
     elif include_all:
         # Widen to the current project, never to the whole store.
         rows = wiki.search_turns(query, project=proj, limit=limit) if proj \
@@ -1818,6 +2193,7 @@ def _start_http_api() -> int:
                     return self._send(200, {
                         "ok": True,
                         "backend": storage_backend(),
+                        "hybridVector": hybrid_vector_enabled(),
                         "vault": _wiki()._root() if storage_backend() == "wiki" else "",
                         "migration": _storage_settings().get("migration") or {},
                     })
@@ -1894,10 +2270,19 @@ def _start_http_api() -> int:
             try:
                 if parsed.path == "/storage":
                     backend = str(payload.get("backend") or "")
-                    result = save_storage_backend(backend)
+                    has_hybrid = "hybridVector" in payload
+                    hybrid_val = None
+                    if has_hybrid:
+                        raw_h = payload.get("hybridVector")
+                        if isinstance(raw_h, str):
+                            hybrid_val = raw_h.strip().lower() in ("1", "true", "yes", "on")
+                        else:
+                            hybrid_val = bool(raw_h)
+                    result = save_storage_settings(backend=backend or None, hybrid_vector=hybrid_val)
                     if result.get("ok"):
                         result["migration"] = _storage_settings().get("migration") or {}
-                        result["stats"] = (_wiki().stats() if backend == "wiki" else {})
+                        active = result.get("backend") or storage_backend()
+                        result["stats"] = (_wiki().stats() if active == "wiki" else {})
                         cli._invalidate_panel_cache()
                     return self._send(200, result)
                 if parsed.path == "/migrate":
@@ -1907,6 +2292,24 @@ def _start_http_api() -> int:
                     synced = _wiki().sync_index(force=True)
                     cli._invalidate_panel_cache()
                     return self._send(200, synced)
+                if parsed.path == "/wiki/enrich":
+                    out = wiki_enrich(
+                        project=str(payload.get("project") or ""),
+                        limit=int(payload.get("limit") or 50),
+                        yes=bool(payload.get("yes")),
+                    )
+                    if out.get("ok") and out.get("updated"):
+                        cli._invalidate_panel_cache()
+                    return self._send(200, out)
+                if parsed.path == "/wiki/compact":
+                    days_val = 30 if payload.get("days") is None else int(payload.get("days"))
+                    out = wiki_compact(
+                        days=days_val,
+                        yes=bool(payload.get("yes")),
+                    )
+                    if out.get("ok") and out.get("compacted"):
+                        cli._invalidate_panel_cache()
+                    return self._send(200, out)
                 if parsed.path == "/wiki/graph/config":
                     cfg_patch = payload.get("config") if "config" in payload else payload
                     return self._send(200, save_graph_config(cfg_patch))
@@ -2028,10 +2431,31 @@ def _start_http_api() -> int:
                     released = release_persistent_store()
                     return self._send(200, {"ok": True, "released": released})
                 if parsed.path == "/tools/add":
+                    raw_text = payload.get("text")
+                    text_arg = raw_text if isinstance(raw_text, list) else str(raw_text or "")
+                    meta_arg = dict(payload.get("metadata") or {}) if isinstance(payload.get("metadata"), dict) else {}
+                    raw_tags = payload.get("tags")
+                    if raw_tags is not None:
+                        if isinstance(raw_tags, str):
+                            add_tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+                        elif isinstance(raw_tags, list):
+                            add_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+                        else:
+                            add_tags = []
+                        cur_tags = meta_arg.get("tags")
+                        if isinstance(cur_tags, str):
+                            cur_tags = [t.strip() for t in cur_tags.split(",") if t.strip()]
+                        elif isinstance(cur_tags, list):
+                            cur_tags = [str(t).strip() for t in cur_tags if str(t).strip()]
+                        else:
+                            cur_tags = []
+                        merged_tags = list(dict.fromkeys(cur_tags + add_tags))
+                        if merged_tags:
+                            meta_arg["tags"] = merged_tags
                     res_doc = _json.loads(add(
-                        str(payload.get("text") or ""),
+                        text_arg,
                         str(payload.get("user_id") or ""),
-                        payload.get("metadata") or None,
+                        meta_arg or None,
                         str(payload.get("session") or ""),
                         str(payload.get("project") or ""),
                         str(payload.get("scope") or ""),
@@ -2040,6 +2464,40 @@ def _start_http_api() -> int:
                     if res_doc.get("ok"):
                         cli._invalidate_panel_cache()
                     return self._send(200, res_doc)
+                if parsed.path == "/tools/transcript":
+                    return self._send(200, search_transcript(
+                        str(payload.get("query") or ""),
+                        session=str(payload.get("session") or ""),
+                        project=str(payload.get("project") or ""),
+                        limit=int(payload.get("limit") or 10),
+                        include_all=bool(payload.get("include_all")),
+                    ))
+                if parsed.path == "/tools/recall":
+                    ctx = recall_context(
+                        str(payload.get("query") or ""),
+                        token_budget=int(payload.get("token_budget") or 800),
+                        scope=str(payload.get("scope") or "auto"),
+                        about=str(payload.get("about") or ""),
+                        session=str(payload.get("session") or ""),
+                        project=str(payload.get("project") or ""),
+                    )
+                    return self._send(200, {"ok": True, "context": ctx})
+                if parsed.path == "/tools/snapshot":
+                    return self._send(200, snapshot_context(
+                        session=str(payload.get("session") or ""),
+                        project=str(payload.get("project") or ""),
+                    ))
+                if parsed.path == "/tools/recall_step":
+                    excl = payload.get("exclude_ids")
+                    if not isinstance(excl, list):
+                        excl = []
+                    return self._send(200, recall_step_context(
+                        str(payload.get("query") or ""),
+                        session=str(payload.get("session") or ""),
+                        project=str(payload.get("project") or ""),
+                        exclude_ids=[str(x) for x in excl if x],
+                        limit=int(payload.get("limit") or 4),
+                    ))
                 if parsed.path == "/tools/delete":
                     mid = str(payload.get("memory_id") or "")
                     res_doc = _json.loads(delete(mid))
@@ -2099,10 +2557,11 @@ def _start_http_api() -> int:
             continue
         threading.Thread(target=server.serve_forever, daemon=True, name="mem0-http").start()
         try:
-            with open(os.path.join(ROOT, "data", "http-port.txt"), "w", encoding="utf-8") as fh:
+            os.makedirs(data_dir(), exist_ok=True)
+            with open(os.path.join(data_dir(), "http-port.txt"), "w", encoding="utf-8") as fh:
                 fh.write(str(base + offset))
-        except OSError:
-            pass
+        except OSError as exc:
+            sys.stderr.write("dsh-mem0: failed to write http-port.txt: " + str(exc) + "\n")
         return base + offset
     return 0
 
@@ -2159,6 +2618,14 @@ if __name__ == "__main__":
         # Spawned by the plugin to serve tools + panel over loopback only.
         def _warmup():
             try:
+                if (not os.environ.get("MEM0_STATE_DIR")
+                        and not os.environ.get("MEM0_WIKI_DIR")
+                        and os.path.abspath(ROOT) == os.path.abspath(_DEFAULT_ROOT)):
+                    try:
+                        import dsh_llm
+                        dsh_llm.migrate_legacy_data_dir(ROOT, data_dir())
+                    except Exception:
+                        pass
                 if storage_backend() == "wiki":
                     # Warm the Markdown index instead of mem0: paying for a
                     # Qdrant open here would stall startup for an unused store.

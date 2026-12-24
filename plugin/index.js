@@ -11,9 +11,9 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, promises as fsPromises, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, promises as fsPromises, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
 import setup from './setup.cjs'
@@ -64,6 +64,7 @@ function resolvePython(configured, root) {
 export const Config = z.object({
   home: z.string().description('DSH home directory; defaults to $DSH_HOME or ~/.dsh'),
   root: z.string().description('mem0-dsh install directory (used by the MCP registration below)'),
+  dataDir: z.string().description('State/data directory (wiki, qdrant, port file, cache); defaults to $MEM0_STATE_DIR or <home>/mem0/data'),
   pythonPath: z.string().description('Python executable; only used when cordis.patch.yml has no mcp-manager servers.mem0 entry'),
   serverPath: z.string().description('MCP server script; only used when cordis.patch.yml has no mcp-manager servers.mem0 entry'),
   userId: z.string().description('mem0 user id for the MCP registration; only used when cordis.patch.yml has no servers.mem0 entry'),
@@ -73,6 +74,85 @@ export const Config = z.object({
 })
 
 const MAX_PERSONA = 4000
+
+export function resolveDataDir(config, home, root) {
+  if (config && config.dataDir) return config.dataDir
+  if (process.env.MEM0_STATE_DIR) return process.env.MEM0_STATE_DIR
+  if (process.env.MEM0_DATA_DIR) return process.env.MEM0_DATA_DIR
+  // A git checkout keeps data in <root>/data (also carries Windows sandbox write ACLs).
+  if (root && existsSync(join(root, '.git'))) return join(root, 'data')
+  return join(home, 'mem0', 'data')
+}
+
+function canPythonWriteDir(pythonPath, dir) {
+  if (/[\\/]/.test(String(pythonPath || '')) && !existsSync(pythonPath)) return true
+  try {
+    mkdirSync(dir, { recursive: true })
+    const probe = join(dir, '.dsh-mem0-probe-' + process.pid + '.tmp')
+    const res = spawnSync(pythonPath, ['-c', 'import os,sys;p=sys.argv[1];open(p,"w").write("1");os.remove(p)', probe], {
+      windowsHide: true, timeout: 5000, stdio: 'ignore',
+    })
+    if (res && res.error && res.error.code === 'ENOENT') return true
+    return Boolean(res && res.status === 0)
+  } catch (error) {
+    return false
+  }
+}
+
+function shouldSkipLegacyEntry(name) {
+  return name === '.lock' || name.endsWith('.lock') || name.endsWith('.tmp') || name === 'http-port.txt'
+}
+
+function copyDirSafe(srcDir, dstDir) {
+  mkdirSync(dstDir, { recursive: true })
+  let entries = []
+  try {
+    entries = readdirSync(srcDir, { withFileTypes: true })
+  } catch (error) {
+    return
+  }
+  for (const entry of entries) {
+    if (shouldSkipLegacyEntry(entry.name)) continue
+    const srcPath = join(srcDir, entry.name)
+    const dstPath = join(dstDir, entry.name)
+    if (entry.isDirectory()) {
+      copyDirSafe(srcPath, dstPath)
+    } else if (entry.isFile()) {
+      if (existsSync(dstPath)) continue
+      try { copyFileSync(srcPath, dstPath) } catch (error) { void error }
+    }
+  }
+}
+
+export function migrateRootDataIfNeeded(root, dataDir, options = {}) {
+  if (options.explicitDataDir || process.env.MEM0_STATE_DIR || process.env.MEM0_DATA_DIR) return false
+  const legacyDir = join(root, 'data')
+  if (!existsSync(legacyDir)) return false
+  if (resolve(legacyDir) === resolve(dataDir)) return false
+  if (existsSync(join(dataDir, 'wiki')) || existsSync(join(dataDir, 'qdrant')) || existsSync(join(dataDir, '.migrated-from-root')) || existsSync(join(dataDir, '.migrated-from-legacy'))) {
+    return false
+  }
+  copyDirSafe(legacyDir, dataDir)
+  mkdirSync(dataDir, { recursive: true })
+  writeFileSync(join(dataDir, '.migrated-from-root'), JSON.stringify({ from: legacyDir, at: new Date().toISOString() }, null, 1), 'utf8')
+  if (options.logger && typeof options.logger.info === 'function') {
+    options.logger.info('dsh-mem0: migrated legacy data from ' + legacyDir + ' to ' + dataDir)
+  }
+  return true
+}
+
+function extractMessageText(message) {
+  if (!message) return ''
+  if (typeof message.content === 'string') return message.content.trim()
+  if (Array.isArray(message.content)) {
+    return message.content
+      .filter(function (block) { return block && block.type === 'text' && typeof block.text === 'string' })
+      .map(function (block) { return block.text })
+      .join('\n')
+      .trim()
+  }
+  return ''
+}
 
 function readText(path) {
   try {
@@ -142,8 +222,18 @@ function contextMessage(text) {
 export function apply(ctx, config = {}) {
   const home = config.home || process.env.DSH_HOME || join(homedir(), '.dsh')
   const root = config.root || resolveRoot()
-
   const pythonPath = resolvePython(config.pythonPath, root)
+  let dataDir = resolveDataDir(config, home, root)
+  const explicitDir = Boolean((config && config.dataDir) || process.env.MEM0_STATE_DIR || process.env.MEM0_DATA_DIR)
+  if (!explicitDir && resolve(dataDir) !== resolve(join(root, 'data')) && !canPythonWriteDir(pythonPath, dataDir)) {
+    ctx.logger.warn('dsh-mem0: Python cannot write to ' + dataDir + '; falling back to ' + join(root, 'data'))
+    dataDir = join(root, 'data')
+  }
+  try {
+    migrateRootDataIfNeeded(root, dataDir, { explicitDataDir: Boolean(config.dataDir), logger: ctx.logger })
+  } catch (error) {
+    ctx.logger.warn('dsh-mem0: legacy data migration failed: ' + String(error))
+  }
   const serverPath = config.serverPath || join(root, 'server', 'mem0_mcp_server.py')
   // A bare command name ("python") is resolved via PATH at spawn time, so only
   // check existsSync for absolute interpreter paths.
@@ -165,6 +255,17 @@ export function apply(ctx, config = {}) {
   let servicePort = 0
   let serviceBackoffAt = 0
   const SERVICE_BACKOFF_MS = 5000
+  const PORT_FILE = join(dataDir, 'http-port.txt')
+  const portState = service.createPortState({
+    portFile: PORT_FILE,
+    cooldownMs: SERVICE_BACKOFF_MS,
+  })
+
+  function invalidatePort() {
+    portState.invalidate()
+    cachedPort = 0
+    cachedPortAt = 0
+  }
 
   function serviceCoolingDown() {
     return serviceBackoffAt > 0 && (Date.now() - serviceBackoffAt) < SERVICE_BACKOFF_MS
@@ -180,7 +281,10 @@ export function apply(ctx, config = {}) {
    * writes another. MEM0_USER_ID keeps writes and reads on the same user id.
    */
   function childEnv(extra) {
-    return cliRunner.buildChildEnv(process.env, home, config.userId, extra)
+    return cliRunner.buildChildEnv(process.env, home, config.userId, Object.assign({
+      MEM0_STATE_DIR: dataDir,
+      MEM0_DIR: join(dataDir, 'home'),
+    }, extra || {}))
   }
 
   function startService(options) {
@@ -224,7 +328,8 @@ export function apply(ctx, config = {}) {
         env: childEnv({
           MEM0_HTTP_ONLY: '1',
           MEM0_INSTANCE_TOKEN: instanceToken,
-          MEM0_DIR: join(root, 'data', 'home'),
+          MEM0_STATE_DIR: dataDir,
+          MEM0_DIR: join(dataDir, 'home'),
           ...(config.embedBaseUrl ? { MEM0_EMBED_BASE_URL: config.embedBaseUrl } : {}),
           ...(config.embedApiKey ? { MEM0_EMBED_API_KEY: config.embedApiKey } : {}),
           ...(config.embedModel ? { MEM0_EMBED_MODEL: config.embedModel } : {}),
@@ -274,6 +379,7 @@ export function apply(ctx, config = {}) {
   function beginDeps(targetBackend, onReady) {
     depTask = setup.ensureDepsAsync({
       root,
+      dataDir,
       backend: targetBackend,
       python: pythonPath,
       logger: ctx.logger,
@@ -298,7 +404,7 @@ export function apply(ctx, config = {}) {
     return depTask
   }
   try {
-    beginDeps(setup.resolveBackend(root))
+    beginDeps(setup.resolveBackend(root, dataDir))
   } catch (error) {
     ctx.logger.warn('dsh-mem0: dependency setup failed: ' + String(error))
   }
@@ -345,30 +451,6 @@ export function apply(ctx, config = {}) {
   }
 
   probeEmbeddingAtStartup()
-
-  const PORT_FILE = join(root, 'data', 'http-port.txt')
-
-  // Port bookkeeping lives in service.cjs so the crash-recovery rules are the
-  // ones the tests execute. cachedPort/cachedPortAt stay as mirrors for the
-  // rest of this file (retry paths reference the port a request just used).
-  const portState = service.createPortState({
-    portFile: PORT_FILE,
-    cooldownMs: SERVICE_BACKOFF_MS,
-  })
-
-  /**
-   * Forget the port a dead service advertised.
-   *
-   * The file is written by the Python process and outlives it, so trusting it
-   * made ensureService() hand back a port nothing was listening on - and a
-   * restart never happened. Removing it plus clearing the cache is what makes
-   * the next ensureService() actually start a process.
-   */
-  function invalidatePort() {
-    portState.invalidate()
-    cachedPort = 0
-    cachedPortAt = 0
-  }
 
   function memoryPort(forceFresh) {
     const port = portState.read(!!forceFresh)
@@ -463,13 +545,18 @@ export function apply(ctx, config = {}) {
     {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'The fact to remember, written as a self-contained sentence.' },
+        text: { type: 'string', description: 'The fact to remember, written as a self-contained sentence. Supports [[wikilinks]] to link related memories.' },
         scope: {
           type: 'string',
           enum: ['session', 'project', 'global'],
           description: '"session" for this conversation only, "project" for every session of this project, "global" for every project.',
         },
         about: aboutProp,
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional topic tags (e.g. ["arch", "bugfix"]) for graph clustering and retrieval.',
+        },
       },
       required: ['text'],
     },
@@ -487,6 +574,36 @@ export function apply(ctx, config = {}) {
       required: ['memory_id'],
     },
     '/tools/delete',
+  )
+
+  registerMemoryTool(
+    'memory_recall',
+    'Recall a token-budgeted, formatted context block of relevant memories for a query.',
+    {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Question or topic to recall relevant memory context for.' },
+        token_budget: { type: 'integer', description: 'Approximate token budget for the assembled context block.' },
+        scope: scopeProp,
+        about: aboutProp,
+      },
+      required: ['query'],
+    },
+    '/tools/recall',
+  )
+
+  registerMemoryTool(
+    'memory_transcript',
+    'Search raw conversation transcripts (user/assistant turns) indexed from this session or project.',
+    {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Keywords or phrase to search in raw conversation turns; omit to list recent turns.' },
+        limit: { type: 'integer', description: 'Maximum turns to return; defaults to 10.' },
+        include_all: { type: 'boolean', description: 'If true, search across all sessions in the current project instead of only this session.' },
+      },
+    },
+    '/tools/transcript',
   )
 
   function registerMemoryTool(name, description, parameters, endpoint) {
@@ -521,7 +638,7 @@ export function apply(ctx, config = {}) {
       userId: config.userId,
       home: home,
       cwd: cwd || root,
-      baseEnv: process.env,
+      baseEnv: childEnv(),
     })
   }
 
@@ -534,7 +651,16 @@ export function apply(ctx, config = {}) {
   const globalSettingsPath = join(home, 'mem0', 'settings.json')
 
   function readSettings() {
-    try { return JSON.parse(readFileSync(globalSettingsPath, 'utf8')) } catch (error) { return {} }
+    let raw = {}
+    try {
+      const parsed = JSON.parse(readFileSync(globalSettingsPath, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed
+    } catch (error) { void error }
+    return Object.assign({}, raw, {
+      autoInject: raw.autoInject !== false,
+      preStepRecall: raw.preStepRecall !== false,
+      wikiDistill: raw.wikiDistill !== false,
+    })
   }
 
   function readSessionSettings() {
@@ -578,17 +704,35 @@ export function apply(ctx, config = {}) {
   // Short capability note injected with the persona so every session knows how
   // its three memory layers behave without reading workspace docs.
   const MEMORY_NOTE = [
-    '[memory] 长期记忆通过 memory_search / memory_add / memory_list 访问。',
-    '- 读取范围：本会话 + 本项目 + 全局（默认不包含其他会话）；当前会话由宿主自动识别，无需传 session。',
-    '- 关于用户的事实与偏好用 about="user"（默认）；你自己的笔记、决定、工作状态用 about="agent"。',
-    '- 本会话对话会被自动提炼成会话级记忆，不需要手动保存；跨会话有用的内容用 scope="project" 提升，',
-    '  跨项目通用（身份、语言、机器配置）才用 scope="global"。',
+    '[memory] 长期记忆通过 memory_search / memory_recall / memory_add / memory_list 访问，原始对话用 memory_transcript 查询。',
+    '- 读取范围：本会话 + 本项目 + 全局（自动识别当前会话）；重要结论写入时可带 tags 与 [[双链]] 关联主题。',
+    '- 关于用户的事实与偏好用 about="user"（默认）；自身笔记、决定、工作状态用 about="agent"。',
+    '- 对话会自动提炼为会话级记忆；跨会话复用用 scope="project"，跨项目通用（身份、语言、机器配置）用 scope="global"。',
     '- 不要存：密钥、token、一次性任务细节、隐私、能从文件或 git 直接读到的内容。',
   ].join('\n')
 
   const personaHashes = new Map()
   const personaStatSigs = new Map()
+  const sessionInjectedIds = new Map()
   let lastActiveSession = ''
+
+  function getInjectedIdSet(sessionId) {
+    const key = String(sessionId || '')
+    let set = sessionInjectedIds.get(key)
+    if (!set) {
+      set = new Set()
+      sessionInjectedIds.set(key, set)
+    }
+    return set
+  }
+
+  function rememberInjectedIds(sessionId, ids) {
+    if (!sessionId || !Array.isArray(ids) || !ids.length) return
+    const set = getInjectedIdSet(sessionId)
+    for (const id of ids) {
+      if (id) set.add(String(id))
+    }
+  }
 
   function debugLog(line) {
     try {
@@ -679,7 +823,7 @@ export function apply(ctx, config = {}) {
       // existing port is reused only when it is that same instance. Anything
       // else on the port - an orphaned earlier process, or an unrelated local
       // service - is invalidated and replaced by a fresh child.
-      verify: { timeoutMs: 2000, expectToken: serviceToken || '' },
+      verify: { timeoutMs: 3500, expectToken: serviceToken || '' },
       start: function (info) {
         // force=true only when a stale port was proven dead: then the running
         // child has to be replaced, otherwise it returns the old handle and no
@@ -713,7 +857,7 @@ export function apply(ctx, config = {}) {
       // Same rule as recovery: only the instance we already own may be reused.
       // With no child (cold start) the token is empty, so identityMatches
       // rejects whatever sits on the port and a fresh child is started.
-      verify: { timeoutMs: 2000, expectToken: serviceToken || '' },
+      verify: { timeoutMs: 3500, expectToken: serviceToken || '' },
       start: function () {
         try { return startService() } catch (error) { return null }
       },
@@ -777,6 +921,22 @@ export function apply(ctx, config = {}) {
   function httpJsonPostAll(path, data, timeoutMs) { return httpPostJson(path, data, timeoutMs, true) }
   function httpJsonPost(path, data, timeoutMs) { return httpPostJson(path, data, timeoutMs, false) }
 
+  function postWithTimeout(path, payload, timeoutMs) {
+    if (installingDeps) return Promise.resolve(null)
+    return new Promise((resolve) => {
+      let done = false
+      const finish = function (val) {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        resolve(val)
+      }
+      const timer = setTimeout(function () { finish(null) }, timeoutMs)
+      if (typeof timer.unref === 'function') timer.unref()
+      httpJsonPostAll(path, payload, timeoutMs).then(finish, function () { finish(null) })
+    })
+  }
+
   const deletedTombstones = new Map() // id -> expireTimestamp (ms)
 
   function markTombstones(ids) {
@@ -823,7 +983,7 @@ export function apply(ctx, config = {}) {
       }
     }
     try {
-      const diskPath = join(root, 'data', 'panel-cache.json')
+      const diskPath = join(dataDir, 'panel-cache.json')
       const doc = JSON.parse(readFileSync(diskPath, 'utf8'))
       if (doc && Array.isArray(doc.results)) {
         doc.results = doc.results.filter(function (r) { return !idSet.has(String(r.id)) })
@@ -869,7 +1029,7 @@ export function apply(ctx, config = {}) {
       })
     }
     try {
-      const diskPath = join(root, 'data', 'panel-cache.json')
+      const diskPath = join(dataDir, 'panel-cache.json')
       const doc = JSON.parse(readFileSync(diskPath, 'utf8'))
       if (doc && Array.isArray(doc.results)) {
         doc.results = doc.results.map(function (r) {
@@ -891,7 +1051,7 @@ export function apply(ctx, config = {}) {
       })
     }
     try {
-      const diskPath = join(root, 'data', 'panel-cache.json')
+      const diskPath = join(dataDir, 'panel-cache.json')
       const doc = JSON.parse(readFileSync(diskPath, 'utf8'))
       if (doc && Array.isArray(doc.results)) {
         doc.results = doc.results.map(function (r) {
@@ -1071,7 +1231,7 @@ export function apply(ctx, config = {}) {
 
   function readPanelDiskCache() {
     try {
-      const doc = JSON.parse(readFileSync(join(root, 'data', 'panel-cache.json'), 'utf8'))
+      const doc = JSON.parse(readFileSync(join(dataDir, 'panel-cache.json'), 'utf8'))
       if (doc && doc.ok && Array.isArray(doc.sessions)) {
         if (Array.isArray(doc.results)) {
           doc.results = filterTombstones(applyActivePatches(doc.results))
@@ -1419,7 +1579,7 @@ export function apply(ctx, config = {}) {
           }
           if (path === '/backfill' && req.method === 'POST') {
             try {
-              const statusPath = join(root, 'data', 'autosave', 'backfill.json')
+              const statusPath = join(dataDir, 'autosave', 'backfill.json')
               try {
                 const running = JSON.parse(readFileSync(statusPath, 'utf8'))
                 if (running && running.state === 'running' && (Date.now() / 1000 - (running.updatedAt || 0)) < 120) {
@@ -1443,7 +1603,9 @@ export function apply(ctx, config = {}) {
           }
           if (path === '/backfill/stop' && req.method === 'POST') {
             try {
-              writeFileSync(join(root, 'data', 'autosave', 'backfill.stop'), 'stop')
+              const stopPath = join(dataDir, 'autosave', 'backfill.stop')
+              mkdirSync(dirname(stopPath), { recursive: true })
+              writeFileSync(stopPath, 'stop')
               return send(res, 200, { ok: true })
             } catch (error) {
               return send(res, 500, { ok: false, error: String(error) })
@@ -1451,7 +1613,7 @@ export function apply(ctx, config = {}) {
           }
           if (path === '/backfill/status') {
             try {
-              const raw = readFileSync(join(root, 'data', 'autosave', 'backfill.json'), 'utf8')
+              const raw = readFileSync(join(dataDir, 'autosave', 'backfill.json'), 'utf8')
               return send(res, 200, Object.assign({ ok: true }, JSON.parse(raw)))
             } catch (error) {
               return send(res, 200, { ok: true, state: 'idle' })
@@ -1566,22 +1728,41 @@ export function apply(ctx, config = {}) {
                 sessions: readSessionSettings(),
                 policy: settings.onSessionDelete || 'delete',
                 autoAgentNote: settings.autoAgentNote === true,
+                autoInject: settings.autoInject !== false,
+                preStepRecall: settings.preStepRecall !== false,
+                wikiDistill: settings.wikiDistill !== false,
               })
             }
             const body = await readBody(req)
             if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
-            if (body.policy || body.autoAgentNote !== undefined) {
+            const hasGlobalField = body.policy !== undefined || body.autoAgentNote !== undefined
+              || body.autoInject !== undefined || body.preStepRecall !== undefined || body.wikiDistill !== undefined
+            if (hasGlobalField) {
               if (body.policy !== undefined && !['delete', 'delete-all', 'promote', 'keep'].includes(String(body.policy))) {
                 return send(res, 400, { ok: false, error: 'bad policy' })
               }
+              if (body.autoAgentNote !== undefined && typeof body.autoAgentNote !== 'boolean') {
+                return send(res, 400, { ok: false, error: 'bad autoAgentNote' })
+              }
+              for (const key of ['autoInject', 'preStepRecall', 'wikiDistill']) {
+                if (body[key] !== undefined && typeof body[key] !== 'boolean') {
+                  return send(res, 400, { ok: false, error: 'bad ' + key })
+                }
+              }
               const settings = readSettings()
-              if (body.policy) settings.onSessionDelete = body.policy
+              if (body.policy !== undefined) settings.onSessionDelete = body.policy
               if (body.autoAgentNote !== undefined) settings.autoAgentNote = body.autoAgentNote === true
+              if (body.autoInject !== undefined) settings.autoInject = body.autoInject
+              if (body.preStepRecall !== undefined) settings.preStepRecall = body.preStepRecall
+              if (body.wikiDistill !== undefined) settings.wikiDistill = body.wikiDistill
               const ok = writeJson(globalSettingsPath, settings)
               return send(res, ok ? 200 : 500, {
                 ok: ok,
                 policy: settings.onSessionDelete || 'delete',
                 autoAgentNote: settings.autoAgentNote === true,
+                autoInject: settings.autoInject !== false,
+                preStepRecall: settings.preStepRecall !== false,
+                wikiDistill: settings.wikiDistill !== false,
               })
             }
             if (!body.session) return send(res, 400, { ok: false, error: 'session required' })
@@ -1780,15 +1961,23 @@ export function apply(ctx, config = {}) {
             if (req.method === 'POST') {
               const body = await readBody(req)
               if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
-              const target = String(body.backend || '').toLowerCase()
-              if (target !== 'wiki' && target !== 'mem0') {
+              const hasBackend = body.backend !== undefined
+              const hasHybrid = body.hybridVector !== undefined
+              if (!hasBackend && !hasHybrid) {
+                return send(res, 400, { ok: false, error: 'backend or hybridVector required' })
+              }
+              const target = hasBackend ? String(body.backend || '').toLowerCase() : ''
+              if (hasBackend && target !== 'wiki' && target !== 'mem0') {
                 return send(res, 400, { ok: false, error: 'backend must be wiki or mem0' })
+              }
+              if (hasHybrid && typeof body.hybridVector !== 'boolean') {
+                return send(res, 400, { ok: false, error: 'hybridVector must be boolean' })
               }
               // Switching to mem0 needs packages the wiki backend never
               // installed. Check them before flipping: a switch that reported
               // success while the store could not open would lose every write.
-              if (target === 'mem0') {
-                const plan = setup.planInstall({ root, pylibs: join(root, 'pylibs'), backend: 'mem0', python: pythonPath })
+              if (hasBackend && target === 'mem0') {
+                const plan = setup.planInstall({ root, dataDir, pylibs: join(root, 'pylibs'), backend: 'mem0', python: pythonPath })
                 if (!plan.ok) {
                   if (plan.status === 'missing-python') {
                     return send(res, 409, {
@@ -1818,7 +2007,10 @@ export function apply(ctx, config = {}) {
                   })
                 }
               }
-              const data = await httpJsonPostAll('/storage', body, 30000)
+              const forwardBody = {}
+              if (hasBackend) forwardBody.backend = target
+              if (hasHybrid) forwardBody.hybridVector = body.hybridVector
+              const data = await httpJsonPostAll('/storage', forwardBody, 30000)
               if (data && data.ok) invalidatePanel()
               return send(res, data ? 200 : 502, data || { ok: false, error: 'storage switch failed' })
             }
@@ -1872,6 +2064,40 @@ export function apply(ctx, config = {}) {
           if (path === '/wiki/health') {
             const data = await httpJsonAll('/wiki/health', 30000)
             return send(res, data ? 200 : 502, data || { ok: false, error: 'health unavailable' })
+          }
+          if (path === '/wiki/enrich' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            if (body.project !== undefined && typeof body.project !== 'string') {
+              return send(res, 400, { ok: false, error: 'bad project' })
+            }
+            if (body.limit !== undefined && (!Number.isFinite(Number(body.limit)) || Number(body.limit) < 1)) {
+              return send(res, 400, { ok: false, error: 'bad limit' })
+            }
+            if (body.yes !== undefined && typeof body.yes !== 'boolean') {
+              return send(res, 400, { ok: false, error: 'bad yes' })
+            }
+            const payload = { yes: body.yes === true }
+            if (body.project) payload.project = String(body.project)
+            if (body.limit !== undefined) payload.limit = Math.floor(Number(body.limit))
+            const data = await httpJsonPostAll('/wiki/enrich', payload, 120000)
+            if (data && data.ok && !data.dry_run) invalidatePanel()
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki enrich failed' })
+          }
+          if (path === '/wiki/compact' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            if (body.days !== undefined && (!Number.isFinite(Number(body.days)) || Number(body.days) < 1)) {
+              return send(res, 400, { ok: false, error: 'bad days' })
+            }
+            if (body.yes !== undefined && typeof body.yes !== 'boolean') {
+              return send(res, 400, { ok: false, error: 'bad yes' })
+            }
+            const payload = { yes: body.yes === true }
+            if (body.days !== undefined) payload.days = Math.floor(Number(body.days))
+            const data = await httpJsonPostAll('/wiki/compact', payload, 120000)
+            if (data && data.ok && !data.dry_run) invalidatePanel()
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki compact failed' })
           }
           if (path === '/cache') {
             const data = await httpJsonAll('/cache', 15000)
@@ -1984,7 +2210,7 @@ export function apply(ctx, config = {}) {
     return function () { if (refreshTimer) clearInterval(refreshTimer) }
   }, 'dsh-mem0: persona poll')
 
-  ctx.on('agent/pre-step', async ({ agent }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, step }, next) => {
     try {
       writeLiveState(home, agent.session.header)
     } catch (error) { void error }
@@ -1992,14 +2218,50 @@ export function apply(ctx, config = {}) {
     if (!downstream || downstream.kind !== 'enter') return downstream
     try {
       const header = agent.session.header
-      lastActiveSession = header.id
+      const sessionId = String(header.id)
+      lastActiveSession = sessionId
+      const extraMessages = []
       const combined = buildContext(header)
       const hash = hashText(combined)
       const previous = personaHashes.get(header.id)
-      if (!combined || previous === hash) return downstream
-      personaHashes.set(header.id, hash)
-      debugLog('pre-step inject session=' + header.id + ' len=' + combined.length + ' had=' + (previous ? 'yes' : 'no'))
-      return Object.assign({}, downstream, { messages: [...(downstream.messages || []), contextMessage('[settings updated]\n' + combined)] })
+      if (combined && previous !== hash) {
+        personaHashes.set(header.id, hash)
+        debugLog('pre-step inject session=' + header.id + ' len=' + combined.length + ' had=' + (previous ? 'yes' : 'no'))
+        extraMessages.push(contextMessage('[settings updated]\n' + combined))
+      }
+      const settings = readSettings()
+      if (settings.preStepRecall !== false && step === 1 && !installingDeps) {
+        const msgs = Array.isArray(downstream.messages) ? downstream.messages : []
+        let latestUser = null
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const m = msgs[i]
+          if (m && m.source && m.source.kind === 'user') {
+            latestUser = m
+            break
+          }
+        }
+        const query = extractMessageText(latestUser)
+        if (query.length >= 8) {
+          const cwd = String(header.cwd || '').replace(/[\\/]+$/, '')
+          const project = cwd ? cwd.split(/[\\/]/).pop() : ''
+          const excludeIds = [...getInjectedIdSet(sessionId)]
+          const recalled = await postWithTimeout('/tools/recall_step', {
+            query: query,
+            session: sessionId,
+            project: project,
+            exclude_ids: excludeIds,
+          }, 1500)
+          if (recalled && recalled.ok) {
+            rememberInjectedIds(sessionId, recalled.ids)
+            if (typeof recalled.text === 'string' && recalled.text.trim()) {
+              debugLog('pre-step recall session=' + sessionId + ' len=' + recalled.text.trim().length)
+              extraMessages.push(contextMessage(recalled.text.trim()))
+            }
+          }
+        }
+      }
+      if (!extraMessages.length) return downstream
+      return Object.assign({}, downstream, { messages: [...(downstream.messages || []), ...extraMessages] })
     } catch (error) {
       debugLog('pre-step failed: ' + String(error))
       ctx.logger.warn('dsh-mem0: persona refresh failed: ' + String(error))
@@ -2010,14 +2272,30 @@ export function apply(ctx, config = {}) {
   ctx.on('agent/created', async ({ agent, source }) => {
     try {
       const kind = (source && source.kind) || 'unknown'
-      debugLog('created session=' + (agent.session && agent.session.header && agent.session.header.id) + ' source=' + kind)
-      const header = agent.session.header
+      const header = agent && agent.session && agent.session.header
+      const sessionId = header && header.id ? String(header.id) : ''
+      debugLog('created session=' + sessionId + ' source=' + kind)
+      if (!header) return
       writeLiveState(home, header)
       const combined = buildContext(header)
       personaHashes.set(header.id, hashText(combined))
-      debugLog('created persona len=' + combined.length + ' inject=' + (combined ? 'yes' : 'no'))
-      if (!combined) return
-      agent.inject(contextMessage(combined))
+      let snapshotText = ''
+      const settings = readSettings()
+      if (settings.autoInject !== false && !installingDeps) {
+        const cwd = String(header.cwd || '').replace(/[\\/]+$/, '')
+        const project = cwd ? cwd.split(/[\\/]/).pop() : ''
+        const snap = await postWithTimeout('/tools/snapshot', { session: sessionId, project: project }, 2500)
+        if (snap && snap.ok) {
+          rememberInjectedIds(sessionId, snap.ids)
+          if (typeof snap.text === 'string' && snap.text.trim()) {
+            snapshotText = snap.text.trim()
+          }
+        }
+      }
+      const fullText = [combined, snapshotText].filter(Boolean).join('\n\n')
+      debugLog('created persona len=' + combined.length + ' snapshot len=' + snapshotText.length + ' inject=' + (fullText ? 'yes' : 'no'))
+      if (!fullText) return
+      agent.inject(contextMessage(fullText))
     } catch (error) {
       debugLog('created failed: ' + String(error))
       ctx.logger.warn('dsh-mem0: persona injection failed: ' + String(error))

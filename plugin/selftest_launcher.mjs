@@ -84,6 +84,7 @@ const work = mkdtempSync(join(ROOT, '.selftest-launcher-'))
 const pidFile = join(work, 'serving.pid')
 const portFile = join(work, 'http-port.txt')
 const children = []
+const servingPids = new Set()
 
 function freePort() {
   const res = spawnSync(PY, ['-c', [
@@ -137,6 +138,7 @@ try {
   check('the launcher restart is accepted', verified === port, { wanted: port, got: verified })
 
   const servingPid = Number(String(readFileSync(pidFile, 'utf8')).trim())
+  if (servingPid > 0) servingPids.add(servingPid)
   const reportedPid = await service.readServicePid(port, 2000)
   check('the serving process is a different process from the launcher',
     reportedPid === servingPid && reportedPid > 0, { serving: servingPid, reported: reportedPid })
@@ -158,6 +160,8 @@ try {
     if (await service.readServiceToken(otherPort, 300)) break
     await new Promise((r) => setTimeout(r, 50))
   }
+  const foreignServing = await service.readServicePid(otherPort, 500)
+  if (foreignServing > 0) servingPids.add(foreignServing)
   const rejected = await service.ensureService({
     state: otherState,
     stalePort: Number(readFileSync(otherFile, 'utf8').trim()),
@@ -169,6 +173,9 @@ try {
   })
   check('a launcher-served instance with a different token is rejected', rejected === 0, rejected)
 } finally {
+  for (const pid of servingPids) {
+    try { process.kill(pid) } catch (error) { void error }
+  }
   for (const child of children) {
     try { child.kill() } catch (error) { void error }
   }

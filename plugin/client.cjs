@@ -1639,6 +1639,14 @@ function Settings(props) {
   const [draftAgent, setDraftAgent] = useState('')
   const [policy, setPolicy] = useState('delete')
   const [autoAgentNote, setAutoAgentNote] = useState(false)
+  const [wikiDistill, setWikiDistill] = useState(true)
+  const [autoInject, setAutoInject] = useState(true)
+  const [preStepRecall, setPreStepRecall] = useState(true)
+  const [enrichBusy, setEnrichBusy] = useState(false)
+  const [enrichResult, setEnrichResult] = useState(null)
+  const [compactBusy, setCompactBusy] = useState(false)
+  const [compactResult, setCompactResult] = useState(null)
+  const [hybridBusy, setHybridBusy] = useState(false)
   const [embed, setEmbed] = useState(null)
   const [embedBase, setEmbedBase] = useState('')
   const [embedModel, setEmbedModel] = useState('bge-m3')
@@ -1882,6 +1890,9 @@ function Settings(props) {
       if (!res || !res.ok) { setActionError('读取全局设置失败：' + errorText(res, '请稍后重试')); return }
       setPolicy(res.policy || 'delete')
       setAutoAgentNote(res.autoAgentNote === true)
+      setWikiDistill(res.wikiDistill !== false)
+      setAutoInject(res.autoInject !== false)
+      setPreStepRecall(res.preStepRecall !== false)
     })
     get('/persona?scope=global').then(function (res) {
       if (res && res.ok) setGlobalPersona(res.text || '')
@@ -1960,6 +1971,74 @@ function Settings(props) {
       }
     })
   }, [autoAgentNote])
+
+  const toggleGlobalSetting = useCallback(function (key, value, setter, previous, label) {
+    setActionError('')
+    setter(value)
+    const body = {}
+    body[key] = value
+    post('/settings', body).then(function (res) {
+      if (!res || !res.ok) {
+        setter(previous)
+        setActionError('保存' + label + '失败：' + errorText(res, '请稍后重试'))
+      }
+    })
+  }, [])
+
+  const toggleHybridVector = useCallback(function (value) {
+    if (hybridBusy || !storage) return
+    const previous = Boolean(storage.hybridVector)
+    setHybridBusy(true)
+    setStorageMsg('')
+    setActionError('')
+    setStorage(function (prev) { return Object.assign({}, prev || {}, { hybridVector: value }) })
+    post('/storage', { hybridVector: value }).then(function (res) {
+      setHybridBusy(false)
+      if (!res || !res.ok) {
+        setStorage(function (prev) { return Object.assign({}, prev || {}, { hybridVector: previous }) })
+        setActionError('保存混合向量检索设置失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      setStorage(function (prev) {
+        return Object.assign({}, prev || {}, res, {
+          hybridVector: res.hybridVector !== undefined ? Boolean(res.hybridVector) : value,
+        })
+      })
+      setStorageMsg(value ? '已开启混合向量检索' : '已关闭混合向量检索')
+      loadStorage()
+      loadEmbed()
+    })
+  }, [hybridBusy, storage, loadStorage, loadEmbed])
+
+  const runEnrich = useCallback(function (yes) {
+    if (enrichBusy) return
+    setEnrichBusy(true)
+    setActionError('')
+    post('/wiki/enrich', { limit: 50, yes: Boolean(yes) }).then(function (res) {
+      setEnrichBusy(false)
+      if (!res || !res.ok) {
+        setActionError((yes ? '批量补标签失败：' : '预览补标签失败：') + errorText(res, '请稍后重试'))
+        return
+      }
+      setEnrichResult(res)
+      if (yes && props.onSaved) props.onSaved()
+    })
+  }, [enrichBusy, props])
+
+  const runCompact = useCallback(function (yes) {
+    if (compactBusy) return
+    setCompactBusy(true)
+    setActionError('')
+    post('/wiki/compact', { days: 14, yes: Boolean(yes) }).then(function (res) {
+      setCompactBusy(false)
+      if (!res || !res.ok) {
+        setActionError((yes ? '归并旧会话流水账失败：' : '预览归并失败：') + errorText(res, '请稍后重试'))
+        return
+      }
+      setCompactResult(res)
+      if (yes && props.onSaved) props.onSaved()
+    })
+  }, [compactBusy, props])
 
   const runGc = useCallback(function () {
     setGcNotice('清理中…')
@@ -2179,6 +2258,18 @@ function Settings(props) {
         title: '每轮自动记一条工作笔记', icon: 'bot',
         hint: '不额外调用模型，笔记内容是每轮提问的前 80 字，写进「助手笔记」。',
       }, h(Toggle, { checked: autoAgentNote, onChange: toggleAutoNote })),
+      h(SettingRow, {
+        title: '自动提炼事实与标签（wikiDistill）', icon: 'sparkles',
+        hint: '在后台提炼与写入时自动拆解事实并生成主题标签与 [[双链]]。',
+      }, h(Toggle, { checked: wikiDistill, onChange: function (v) { toggleGlobalSetting('wikiDistill', v, setWikiDistill, wikiDistill, '自动提炼事实与标签') } })),
+      h(SettingRow, {
+        title: '新会话自动注入核心记忆（autoInject）', icon: 'globe',
+        hint: '创建会话时自动注入全局与当前项目的核心记忆摘要（[memory snapshot]）。',
+      }, h(Toggle, { checked: autoInject, onChange: function (v) { toggleGlobalSetting('autoInject', v, setAutoInject, autoInject, '新会话自动注入核心记忆') } })),
+      h(SettingRow, {
+        title: '每轮按需预取相关记忆（preStepRecall）', icon: 'search',
+        hint: '首步响应用户提问前自动检索相关记忆（[recalled memories]），同会话不重复注入。',
+      }, h(Toggle, { checked: preStepRecall, onChange: function (v) { toggleGlobalSetting('preStepRecall', v, setPreStepRecall, preStepRecall, '每轮按需预取相关记忆') } })),
       h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
         h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession || !sessionConfigLoaded, onClick: save }, '保存'))),
     h(Card, { title: '会话删除后', hint: '检测到会话被删除或归档时，如何处理它的会话级记忆。' },
@@ -2227,7 +2318,37 @@ function Settings(props) {
       title: '清理',
       hint: '按上面的策略处理已删除 / 已归档会话留下的记忆。',
       actions: h(Button, { icon: 'broom', onClick: runGc }, gcNotice || '立即清理'),
-    }))
+    }),
+    h(Card, {
+      title: '历史库整理',
+      hint: '为旧 wiki 记忆批量补充标签与双链，或把超过 14 天的旧会话流水账归并成摘要页。建议先预览再确认执行。',
+    },
+      h(SettingRow, {
+        title: '批量补标签', icon: 'link',
+        hint: enrichResult
+          ? (enrichResult.dry_run ? '预览：' : '已完成：') + '扫描 ' + (enrichResult.processed || 0) + ' 条 · 待/已更新 ' + (enrichResult.updated || 0) + ' 条 · 跳过 ' + (enrichResult.skipped || 0) + ' 条'
+          : '扫描缺少标签的历史记忆并补全主题 tags。',
+      },
+        h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+          h(Button, { size: 'sm', disabled: enrichBusy, onClick: function () { runEnrich(false) } }, enrichBusy ? '处理中…' : '预览补标签'),
+          h(Button, { kind: 'primary', size: 'sm', icon: 'check', disabled: enrichBusy, onClick: function () { runEnrich(true) } }, '确认执行'))),
+      (enrichResult && Array.isArray(enrichResult.sample) && enrichResult.sample.length)
+        ? h('div', { style: Object.assign({}, S.hint, { padding: '7px 10px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border }) },
+            '样例：' + enrichResult.sample.slice(0, 3).map(function (s) { return typeof s === 'string' ? s : (s.title || s.id || JSON.stringify(s)) }).join('；'))
+        : null,
+      h(SettingRow, {
+        title: '归并旧会话流水账', icon: 'archive',
+        hint: compactResult
+          ? (compactResult.dry_run ? '预览：' : '已完成：') + '匹配 ' + (compactResult.matched || 0) + ' 条 · 归并 ' + (compactResult.compacted || 0) + ' 条' + (compactResult.archived_id ? ' · 归档页 ' + compactResult.archived_id : '')
+          : '把 14 天前零散的会话级流水账归并压缩，减少冗余。',
+      },
+        h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+          h(Button, { size: 'sm', disabled: compactBusy, onClick: function () { runCompact(false) } }, compactBusy ? '处理中…' : '预览归并'),
+          h(Button, { kind: 'primary', size: 'sm', icon: 'check', disabled: compactBusy, onClick: function () { runCompact(true) } }, '确认执行'))),
+      (compactResult && Array.isArray(compactResult.sample) && compactResult.sample.length)
+        ? h('div', { style: Object.assign({}, S.hint, { padding: '7px 10px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border }) },
+            '样例：' + compactResult.sample.slice(0, 3).map(function (s) { return typeof s === 'string' ? s : (s.title || s.id || JSON.stringify(s)) }).join('；'))
+        : null))
 
   const paneStorage = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, { title: '存储后端', hint: '两种后端提供同一套记忆工具与面板，可以随时切换，无需重启。' },
@@ -2254,14 +2375,22 @@ function Settings(props) {
             h(Icon, { name: 'cpu', size: 11 }), '依赖'),
           h('div', { style: S.hint }, wikiActive ? '不需要 embedding 接口；记忆就是 Markdown 文件' : '需要可用的向量化接口，见「向量化」'))),
       wikiActive
-        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
               h(Icon, { name: 'folder', size: 11, style: { color: T.faint } }),
               h('span', { style: Object.assign({}, S.mono, { flex: 1, minWidth: 0, color: T.dim, wordBreak: 'break-all' }) }, storage && storage.vault ? storage.vault : ''),
               (storage && storage.migration && storage.migration.migrated)
                 ? h(Chip, { tone: 'neutral' }, '已迁移 ' + storage.migration.migrated + ' 条')
                 : null,
-              h(Button, { size: 'sm', icon: 'rotate', disabled: migrating, onClick: runMigrate }, migrating ? '迁移中…' : '从 mem0 导入')))
+              h(Button, { size: 'sm', icon: 'rotate', disabled: migrating, onClick: runMigrate }, migrating ? '迁移中…' : '从 mem0 导入')),
+            h(SettingRow, {
+              title: '混合向量检索（hybridVector，需可用 embedding）', icon: 'sparkles',
+              hint: '在 wiki FTS5 全文检索的基础上叠加语义向量召回，提升模糊语义命中率。',
+            }, h(Toggle, {
+              checked: Boolean(storage && storage.hybridVector),
+              disabled: hybridBusy || !(storage && storage.backend),
+              onChange: toggleHybridVector,
+            })))
         : null,
       storageMsg ? h('div', { style: S.hint }, storageMsg) : null,
       storage && storage.deps && storage.deps.status && storage.deps.status !== 'idle' && storage.deps.status !== 'ready'

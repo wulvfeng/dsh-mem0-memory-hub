@@ -24,6 +24,10 @@ def _wiki_backend() -> bool:
         return False
 
 
+def data_dir() -> str:
+    return mem.data_dir()
+
+
 def _wiki_fetch():
     """Every memory straight from the Markdown vault, already in row shape."""
     return mem._wiki().list_everything(limit=100000)
@@ -38,7 +42,7 @@ def _release_server_lock() -> None:
     """Ask any running loopback service to yield the Qdrant file lock."""
     try:
         import urllib.request
-        port_file = os.path.join(mem.ROOT, "data", "http-port.txt")
+        port_file = os.path.join(data_dir(), "http-port.txt")
         with open(port_file, "r", encoding="utf-8") as fh:
             port = int(fh.read().strip())
         req = urllib.request.Request(
@@ -87,7 +91,7 @@ def _stats_text(user, items=None) -> str:
         "by_session": by_session,
         "oldest": created[0] if created else None,
         "newest": created[-1] if created else None,
-        "store_mb": round(_dir_size(os.path.join(mem.ROOT, "data")) / 1048576, 1),
+        "store_mb": round(_dir_size(data_dir()) / 1048576, 1),
     }, ensure_ascii=False, indent=2)
 
 
@@ -111,7 +115,7 @@ def _cached_store_mb() -> float:
     now = time.monotonic()
     if now - _DIR_SIZE_CACHE["at"] < 30.0 and _DIR_SIZE_CACHE["at"] > 0:
         return _DIR_SIZE_CACHE["mb"]
-    mb = round(_dir_size(os.path.join(mem.ROOT, "data")) / 1048576, 1)
+    mb = round(_dir_size(data_dir()) / 1048576, 1)
     _DIR_SIZE_CACHE["at"] = now
     _DIR_SIZE_CACHE["mb"] = mb
     return mb
@@ -182,7 +186,7 @@ def cmd_panel(args) -> int:
         if "already accessed" not in str(exc) and "unavailable" not in str(exc):
             raise
         try:
-            with open(os.path.join(mem.ROOT, "data", "panel-cache.json"), "r", encoding="utf-8") as fh:
+            with open(os.path.join(data_dir(), "panel-cache.json"), "r", encoding="utf-8") as fh:
                 cached = json.load(fh)
             cached["degraded"] = True
             print(json.dumps(cached, ensure_ascii=False))
@@ -249,7 +253,7 @@ def panel_payload(user: str, attempts: int = 2) -> dict:
                 resolved[row["id"]] = value
         if resolved:
             try:
-                cache_file = os.path.join(mem.ROOT, "data", "titles.json")
+                cache_file = os.path.join(data_dir(), "titles.json")
                 existing = {}
                 with open(cache_file, "r", encoding="utf-8") as fh:
                     existing = json.load(fh) or {}
@@ -271,7 +275,8 @@ def panel_payload(user: str, attempts: int = 2) -> dict:
 def _build_panel(args) -> int:
     payload = panel_payload(args.user, attempts=2)
     try:
-        cache_path = os.path.join(mem.ROOT, "data", "panel-cache.json")
+        cache_path = os.path.join(data_dir(), "panel-cache.json")
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
         tmp = cache_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False)
@@ -380,7 +385,7 @@ def cmd_set(args) -> int:
 def _purge_panel_cache(deleted_ids):
     _invalidate_panel_cache()
     try:
-        cache_path = os.path.join(mem.ROOT, "data", "panel-cache.json")
+        cache_path = os.path.join(data_dir(), "panel-cache.json")
         if not os.path.exists(cache_path):
             return
         with open(cache_path, "r", encoding="utf-8") as fh:
@@ -401,7 +406,7 @@ def _purge_panel_cache(deleted_ids):
 def _update_panel_cache(patches_map: dict):
     _invalidate_panel_cache()
     try:
-        cache_path = os.path.join(mem.ROOT, "data", "panel-cache.json")
+        cache_path = os.path.join(data_dir(), "panel-cache.json")
         if not os.path.exists(cache_path):
             return
         with open(cache_path, "r", encoding="utf-8") as fh:
@@ -629,7 +634,7 @@ def _titles_map() -> dict:
     except (OSError, ValueError):
         pass
     try:
-        with open(os.path.join(mem.ROOT, "data", "titles.json"), "r", encoding="utf-8") as fh:
+        with open(os.path.join(data_dir(), "titles.json"), "r", encoding="utf-8") as fh:
             for sid, value in (json.load(fh) or {}).items():
                 if sid not in titles and isinstance(value, str) and value.strip():
                     titles[sid] = value.strip()
@@ -983,8 +988,9 @@ def cmd_backfill(args) -> int:
     import time as _time
     import mem0_autosave as auto
 
-    status_path = os.path.join(auto.STATE_DIR, "backfill.json")
-    stop_path = os.path.join(auto.STATE_DIR, "backfill.stop")
+    sdir = auto._state_dir()
+    status_path = os.path.join(sdir, "backfill.json")
+    stop_path = os.path.join(sdir, "backfill.stop")
     try:
         os.remove(stop_path)
     except OSError:
@@ -1380,8 +1386,7 @@ def _gc_state_path() -> str:
     MEM0_STATE_DIR lets a test (or a portable install) keep this out of the
     real data directory.
     """
-    base = os.environ.get("MEM0_STATE_DIR") or os.path.join(mem.ROOT, "data")
-    return os.path.join(base, "gc.json")
+    return os.path.join(data_dir(), "gc.json")
 
 
 def cmd_gc(args) -> int:
@@ -1585,7 +1590,12 @@ def cmd_storage(args) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 1
     active = mem.storage_backend()
-    payload = {"ok": True, "backend": active, "settingsPath": mem._SETTINGS_PATH}
+    payload = {
+        "ok": True,
+        "backend": active,
+        "hybridVector": mem.hybrid_vector_enabled(),
+        "settingsPath": mem._settings_path(),
+    }
     if active == "wiki":
         payload["vault"] = mem._wiki()._root()
         payload["stats"] = mem._wiki().stats()
@@ -1631,6 +1641,27 @@ def cmd_save_query(args) -> int:
 def cmd_schema(args) -> int:
     print(json.dumps(mem.ensure_schema(), ensure_ascii=False, indent=2))
     return 0
+
+
+def cmd_enrich(args) -> int:
+    result = mem.wiki_enrich(
+        project=getattr(args, "project", "") or "",
+        limit=int(getattr(args, "limit", 50) or 50),
+        yes=bool(getattr(args, "yes", False)),
+    )
+    if result.get("ok") and result.get("updated"):
+        _invalidate_panel_cache()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def cmd_compact(args) -> int:
+    days = 30 if getattr(args, "days", None) is None else int(args.days)
+    result = mem.wiki_compact(days=days, yes=bool(getattr(args, "yes", False)))
+    if result.get("ok") and result.get("compacted"):
+        _invalidate_panel_cache()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
 
 
 def legacy(argv) -> int:
@@ -1694,6 +1725,8 @@ def legacy(argv) -> int:
         ("save-query", cmd_save_query, {}),
         ("schema", cmd_schema, {}),
         ("known", cmd_known, {}),
+        ("enrich", cmd_enrich, {}),
+        ("compact", cmd_compact, {}),
     ):
         sp = sub.add_parser(name, help=kwargs.get("help", name))
         sp.set_defaults(func=fn)
@@ -1705,7 +1738,7 @@ def legacy(argv) -> int:
                sub.choices["dedupe"], sub.choices["panel"], sub.choices["gc"],
                sub.choices["migrate"], sub.choices["storage"], sub.choices["health"],
                sub.choices["transcript"], sub.choices["queries"], sub.choices["save-query"],
-               sub.choices["schema"], sub.choices["known"]):
+               sub.choices["schema"], sub.choices["known"], sub.choices["enrich"], sub.choices["compact"]):
         sp.add_argument("--user", default="")
     sub.choices["ls"].add_argument("--project", default="")
     sub.choices["ls"].add_argument("--source", default="")
@@ -1770,10 +1803,15 @@ def legacy(argv) -> int:
     sub.choices["save-query"].add_argument("--answer", default="")
     sub.choices["save-query"].add_argument("--project", default="")
     sub.choices["save-query"].add_argument("--session", default="")
+    sub.choices["enrich"].add_argument("--project", default="")
+    sub.choices["enrich"].add_argument("--limit", type=int, default=50)
+    sub.choices["enrich"].add_argument("--yes", action="store_true")
+    sub.choices["compact"].add_argument("--days", type=int, default=30)
+    sub.choices["compact"].add_argument("--yes", action="store_true")
 
     args = parser.parse_args(argv)
 
-    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health", "transcript", "queries", "save-query", "schema", "known"):
+    if args.cmd in ("stats", "ls", "show", "set", "rm", "export", "import", "forget-all", "titles", "sessions", "ingest", "backfill", "promote", "expire", "dedupe", "panel", "gc", "migrate", "storage", "health", "transcript", "queries", "save-query", "schema", "known", "enrich", "compact"):
         if not args.user:
             args.user = mem.DEFAULT_USER
         return args.func(args)

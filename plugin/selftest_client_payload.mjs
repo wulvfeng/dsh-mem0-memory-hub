@@ -33,6 +33,7 @@ globalThis.window = {
         createElement: () => null,
         useState: (v) => [v, () => {}],
         useEffect: () => {},
+        useLayoutEffect: () => {},
         useCallback: (f) => f,
         useMemo: (f) => f(),
         useRef: (v) => ({ current: v }),
@@ -166,6 +167,13 @@ if (typeof normGraph === 'function' && typeof layGraph === 'function') {
       { gxBefore, gxAfter, gyBefore, gyAfter, after })
   }
 }
+
+// --- settings & panel component exports ---------------------------------
+check('Settings and MemoryPanel are exported',
+  typeof exported?.Settings === 'function' && typeof exported?.MemoryPanel === 'function' && typeof exported?.GraphView === 'function')
+check('client bundle mentions new automation and storage controls',
+  source.includes('wikiDistill') && source.includes('autoInject') && source.includes('preStepRecall')
+    && source.includes('hybridVector') && source.includes('/wiki/enrich') && source.includes('/wiki/compact'))
 
 console.log('')
 console.log('failures:', failures.length, failures)

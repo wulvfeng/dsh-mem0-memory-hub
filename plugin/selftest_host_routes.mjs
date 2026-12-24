@@ -25,7 +25,11 @@ const scratch = mkdtempSync(join(ROOT, '.selftest-host-routes-'))
 const installRoot = join(scratch, 'install')
 const home = join(scratch, 'home')
 const previousSkip = process.env.MEM0_SKIP_SETUP
+const previousStateDir = process.env.MEM0_STATE_DIR
+const previousDataDir = process.env.MEM0_DATA_DIR
 process.env.MEM0_SKIP_SETUP = '1'
+delete process.env.MEM0_STATE_DIR
+delete process.env.MEM0_DATA_DIR
 
 let route = null
 const cleanups = []
@@ -97,6 +101,7 @@ try {
     ['POST', '/settings'], ['POST', '/session-config'], ['POST', '/persona'],
     ['POST', '/embed/config'], ['POST', '/storage'], ['POST', '/migrate'],
     ['POST', '/queries'], ['POST', '/ingest'], ['POST', '/wiki/graph/config'],
+    ['POST', '/wiki/enrich'], ['POST', '/wiki/compact'],
   ]
   const crossOrigin = await call('POST', '/delete', {
     headers: { origin: 'https://evil.example.com', 'content-type': 'application/json' },
@@ -175,6 +180,65 @@ try {
   })
   check('invalid session id is rejected by /settings', badSettingSession.status === 400, badSettingSession)
 
+  const getSettings = await call('GET', '/settings')
+  check('GET /settings returns autoInject/preStepRecall/wikiDistill defaults as true',
+    getSettings.status === 200
+      && getSettings.doc.autoInject === true
+      && getSettings.doc.preStepRecall === true
+      && getSettings.doc.wikiDistill === true,
+    getSettings)
+
+  const saveSettings = await call('POST', '/settings', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ autoInject: false, preStepRecall: false, wikiDistill: false }),
+  })
+  check('POST /settings updates autoInject/preStepRecall/wikiDistill',
+    saveSettings.status === 200
+      && saveSettings.doc.autoInject === false
+      && saveSettings.doc.preStepRecall === false
+      && saveSettings.doc.wikiDistill === false,
+    saveSettings)
+
+  const badAutoInject = await call('POST', '/settings', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ autoInject: 'yes' }),
+  })
+  check('non-boolean autoInject is rejected by /settings', badAutoInject.status === 400, badAutoInject)
+
+  const badStorageEmpty = await call('POST', '/storage', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({}),
+  })
+  check('empty /storage POST is rejected with 400', badStorageEmpty.status === 400, badStorageEmpty)
+
+  const badHybrid = await call('POST', '/storage', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ hybridVector: 'true' }),
+  })
+  check('non-boolean hybridVector is rejected by /storage', badHybrid.status === 400, badHybrid)
+
+  const badEnrichLimit = await call('POST', '/wiki/enrich', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ limit: 0 }),
+  })
+  check('invalid limit is rejected by /wiki/enrich', badEnrichLimit.status === 400, badEnrichLimit)
+
+  const badCompactDays = await call('POST', '/wiki/compact', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ days: -3 }),
+  })
+  check('invalid days is rejected by /wiki/compact', badCompactDays.status === 400, badCompactDays)
+
+  const backfillStop = await call('POST', '/backfill/stop', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({}),
+  })
+  check('/backfill/stop writes stop marker into home/mem0/data',
+    backfillStop.status === 200
+      && existsSync(join(home, 'mem0', 'data', 'autosave', 'backfill.stop'))
+      && !existsSync(join(installRoot, 'data')),
+    backfillStop)
+
   // --- global persona writes go to the configured home --------------------
   const savePersona = await call('POST', '/persona', {
     headers: { 'content-type': 'application/json' },
@@ -197,6 +261,10 @@ try {
   }
   if (previousSkip === undefined) delete process.env.MEM0_SKIP_SETUP
   else process.env.MEM0_SKIP_SETUP = previousSkip
+  if (previousStateDir === undefined) delete process.env.MEM0_STATE_DIR
+  else process.env.MEM0_STATE_DIR = previousStateDir
+  if (previousDataDir === undefined) delete process.env.MEM0_DATA_DIR
+  else process.env.MEM0_DATA_DIR = previousDataDir
   rmSync(scratch, { recursive: true, force: true })
 }
 
