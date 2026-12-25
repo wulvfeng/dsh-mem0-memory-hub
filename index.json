@@ -65,6 +65,18 @@
       },
       "versions": [
         {
+          "version": "0.5.1",
+          "publishTimestamp": 1798183804,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
+            "commit": "e82f92109a5d873fcb988ff70b17b58b2e3575e6"
+          },
+          "engines": {
+            "dsh": "^0.3.0-rc.1"
+          }
+        },
+        {
           "version": "0.5.0",
           "publishTimestamp": 1798180311,
           "source": {
