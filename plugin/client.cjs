@@ -1328,7 +1328,15 @@ function MemoryRow(props) {
     icon: row.about === 'agent' ? 'user' : 'bot',
     run: function () { props.onAbout(row.id, row.about === 'agent' ? 'user' : 'agent') },
   })
-  actions.push({ key: 'delete', label: pending ? '再次点击确认删除' : '删除', icon: 'trash', danger: true, run: function () { props.onRemove(row.id) } })
+  actions.push({
+    key: 'delete',
+    label: pending ? '再次点击确认删除' : '删除',
+    icon: 'trash',
+    danger: true,
+    confirming: pending,
+    keepOpen: !pending,
+    run: function () { props.onRemove(row.id) },
+  })
 
   const isTopic = row.kind === 'topic'
   const summary = useMemo(function () {
@@ -1449,19 +1457,23 @@ function MemoryRow(props) {
             background: T.raised, boxShadow: T.shadowMd,
           },
         }, actions.map(function (action) {
+          const isConfirming = Boolean(action.confirming)
           return h('button', {
-            key: action.key, type: 'button', role: 'menuitem', className: 'mem0-ghostrow',
+            key: action.key, type: 'button', role: 'menuitem',
+            className: isConfirming ? 'mem0-primary' : 'mem0-ghostrow',
             onMouseDown: function (e) { e.preventDefault() },
             onClick: function (e) {
               e.stopPropagation()
-              props.onMenu('')
+              if (!action.keepOpen) props.onMenu('')
               action.run()
             },
             style: {
               display: 'flex', alignItems: 'center', gap: '7px', width: '100%', height: '27px',
-              padding: '0 8px', border: 'none', borderRadius: '6px', background: 'transparent',
-              color: action.danger ? T.danger : T.textSoft, fontSize: '11.5px',
-              fontFamily: 'inherit', cursor: 'pointer', textAlign: 'left',
+              padding: '0 8px', border: 'none', borderRadius: '6px',
+              background: isConfirming ? T.danger : 'transparent',
+              color: isConfirming ? T.onAccent : (action.danger ? T.danger : T.textSoft),
+              fontWeight: isConfirming ? 600 : 400,
+              fontSize: '11.5px', fontFamily: 'inherit', cursor: 'pointer', textAlign: 'left',
             },
           }, h(Icon, { name: action.icon, size: 11 }), action.label)
         }))

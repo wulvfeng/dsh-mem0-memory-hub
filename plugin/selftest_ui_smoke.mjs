@@ -383,7 +383,7 @@ globalThis.window = {
     load: ({ factory }) => { exported = factory((name) => (name === 'react' ? harness.react : {})) },
   },
 }
-globalThis.document = { activeElement: null, body: {}, contains: () => false, querySelectorAll: () => [] }
+globalThis.document = { activeElement: null, body: {}, contains: () => false, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} }
 
 const clientSource = readFileSync(join(HERE, 'client.cjs'), 'utf8')
 new Function('require', 'module', 'exports', clientSource)(require, { exports: {} }, {})
@@ -677,6 +677,26 @@ try {
   await flush(15)
   check('Home search matches topic title even when body does not contain title string',
     findAll(harness.tree(), (n) => n.type === 'div' && n.props.className === 'mem0-memcard').length === 1)
+  // Clear search and test in-place two-step delete confirmation inside card menu
+  searchInput.props.onChange({ target: { value: '' } })
+  await flush(15)
+  requests.length = 0
+  const moreBtn = findAll(harness.tree(), (n) => n.type === 'button' && n.props.title === '更多操作')[0]
+  check('Home card renders 更多操作 button', Boolean(moreBtn))
+  moreBtn.props.onClick({ stopPropagation() {} })
+  await flush(15)
+  const delMenuItem1 = findAll(harness.tree(), (n) => n.type === 'button' && n.props.role === 'menuitem' && textOf(n) === '删除')[0]
+  check('Opening card menu shows 删除 menu item', Boolean(delMenuItem1))
+  delMenuItem1.props.onClick({ stopPropagation() {} })
+  await flush(15)
+  const delConfirmItem = findAll(harness.tree(), (n) => n.type === 'button' && n.props.role === 'menuitem' && textOf(n) === '再次点击确认删除')[0]
+  check('First click on 删除 keeps menu open and switches in-place to 再次点击确认删除 without deleting yet',
+    Boolean(delConfirmItem) && !requests.some((r) => r.method === 'POST' && r.path === '/delete'))
+  delConfirmItem.props.onClick({ stopPropagation() {} })
+  await flush(25)
+  check('Second click on 再次点击确认删除 posts /delete and closes the menu',
+    requests.some((r) => r.method === 'POST' && r.path === '/delete')
+      && findAll(harness.tree(), (n) => n.props && n.props.role === 'menu').length === 0)
   harness.unmount()
 } catch (error) {
   check('Markdown & compact home interactive smoke throws no errors', false, String(error && error.stack ? error.stack : error))
