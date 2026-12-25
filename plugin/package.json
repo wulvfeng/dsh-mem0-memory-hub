@@ -1,6 +1,6 @@
 {
   "name": "dsh-mem0-memory-hub",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "mem0 long-term memory, per-session persona, and a sidebar memory manager for DeepSeek Harness",
   "type": "module",
   "main": "./index.js",
