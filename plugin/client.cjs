@@ -2,6 +2,7 @@ window.__ModuleLoader__.load({id:"dsh-mem0-memory-hub",factory:(require)=>{var m
 const React = require('react')
 const h = React.createElement
 const { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } = React
+const memo = typeof React.memo === 'function' ? React.memo : function (c) { return c }
 
 const NS = 'mem0'
 const DICT = { zh: { panel: '记忆' }, en: { panel: 'Memory' } }
@@ -192,7 +193,7 @@ const S = {
   },
   overlay: {
     position: 'fixed', inset: 0, background: 'var(--mem0-scrim)', display: 'flex',
-    alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '24px',
+    alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '24px',
     animation: 'mem0-fade-in .14s ease-out',
   },
   modal: {
@@ -200,13 +201,14 @@ const S = {
     flexDirection: 'column', background: T.surface, color: T.text,
     border: '1px solid ' + T.borderStrong, borderRadius: '14px', boxShadow: T.shadowLg,
     animation: 'mem0-pop-in .18s cubic-bezier(.2, .9, .3, 1)',
+    outline: 'none',
   },
   modalHead: {
     display: 'flex', alignItems: 'center', gap: '8px', padding: '13px 18px',
-    borderBottom: '1px solid ' + T.border, background: T.surface,
+    borderBottom: '1px solid ' + T.border, background: T.surface, flex: 'none',
   },
   modalTitle: { margin: 0, fontSize: '14px', fontWeight: 650, letterSpacing: '-0.01em' },
-  modalBody: { padding: '16px 18px 18px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px' },
+  modalBody: { flex: 1, minHeight: 0, padding: '16px 18px 18px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px' },
   section: { display: 'flex', flexDirection: 'column', gap: '7px' },
   sectionTitle: { fontSize: '12px', fontWeight: 650, color: T.text, letterSpacing: '0.005em', display: 'flex', alignItems: 'center', gap: '5px' },
   sectionRow: { display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' },
@@ -282,6 +284,7 @@ const ICONS = {
   eye: ['M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z'],
   book: ['M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16.5H6.5A2.5 2.5 0 0 0 4 21z', 'M4 5.5V21', 'M8 7h8', 'M8 11h6'],
   code: ['M8.5 7L3.5 12l5 5', 'M15.5 7l5 5-5 5', 'M13.5 5l-3 14'],
+  shield: ['M12 3l7 3v5c0 4.8-3 8.5-7 10-4-1.5-7-5.2-7-10V6l7-3z', 'M9.5 12.2l1.8 1.8 3.7-3.8'],
 }
 
 function Icon(props) {
@@ -311,17 +314,8 @@ function Icon_sidebar() {
  * The `:where()` guards keep every selector at the specificity of a bare class
  * or attribute, so the inline styles on atoms always win without !important.
  */
-function StyleSheet() {
-  // Surfaces, borders and text come straight from the host theme tokens, so
-  // the panel follows DSH's own light/dark switch. An earlier version picked
-  // its palette from prefers-color-scheme, which only tracks the OPERATING
-  // SYSTEM: switching the app to light left the panel painting dark text on a
-  // light base. It also referenced --dsw-alias-bg-elevated, which DSH does not
-  // define (the token list from Client Theme is authoritative).
-  //
-  // Tinted backgrounds are derived from those tokens with color-mix(), so they
-  // keep working under any theme without a hard-coded hex per mode.
-  const css = [
+// Built once at module load instead of rebuilding the stylesheet string on every render.
+const STYLE_CSS = [
     ':host, :where(.mem0-root) {',
     '  --mem0-bg: var(--dsw-alias-bg-base, Canvas);',
     '  --mem0-surface: var(--dsw-alias-bg-layer-1, Canvas);',
@@ -370,7 +364,7 @@ function StyleSheet() {
     '.mem0-ghost:hover { background: var(--mem0-surface-active) !important; color: var(--mem0-text) !important; }',
     '.mem0-row:hover { background: var(--mem0-surface-hover) !important; }',
     '.mem0-ghostrow:hover { background: var(--mem0-surface-hover) !important; }',
-    '.mem0-card-hover:hover { border-color: var(--mem0-accent-line) !important; transform: translateY(-1px); }',
+    '.mem0-card-hover:hover { border-color: var(--mem0-accent-line) !important; box-shadow: var(--mem0-shadow-md) !important; }',
     '.mem0-scroll { scrollbar-width: thin; scrollbar-color: var(--mem0-border-strong) transparent; }',
     '.mem0-scroll::-webkit-scrollbar { width: 8px; height: 8px; }',
     '.mem0-scroll::-webkit-scrollbar-thumb { background: var(--mem0-border-strong); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }',
@@ -417,8 +411,8 @@ function StyleSheet() {
     'button.mem0-wikilink-ref:hover { color: var(--mem0-accent); border-color: var(--mem0-accent-line); }',
     '.mem0-expand-btn { display: inline-flex; align-items: center; gap: 3px; border: none; background: transparent; color: var(--mem0-accent); font-size: 11.2px; font-weight: 560; font-family: inherit; padding: 1px 4px; margin-left: 4px; border-radius: 4px; cursor: pointer; }',
     '.mem0-expand-btn:hover { background: var(--mem0-accent-soft); }',
-    '.mem0-memcard { transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease, background .16s ease; }',
-    '.mem0-memcard:hover { border-color: var(--mem0-accent-line) !important; box-shadow: var(--mem0-shadow-md) !important; transform: translateY(-1px); }',
+    '.mem0-memcard { transition: border-color .16s ease, box-shadow .16s ease, background .16s ease; }',
+    '.mem0-memcard:hover { border-color: var(--mem0-accent-line) !important; box-shadow: var(--mem0-shadow-md) !important; }',
     '.mem0-memcard .mem0-card-tools { opacity: 0.58; transition: opacity .15s ease; }',
     '.mem0-memcard:hover .mem0-card-tools, .mem0-memcard:focus-within .mem0-card-tools { opacity: 1; }',
     '.mem0-clamp-3 { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; text-overflow: ellipsis; }',
@@ -428,8 +422,11 @@ function StyleSheet() {
     '  * { animation-duration: .01ms !important; transition-duration: .01ms !important; }',
     '}',
   ].join('\n')
-  return h('style', { key: 'mem0-style' }, css)
+
+function StyleSheet() {
+  return h('style', { key: 'mem0-style' }, STYLE_CSS)
 }
+const MemoStyleSheet = memo(StyleSheet)
 
 /**
  * Escape closes exactly ONE layer: the topmost one.
@@ -494,31 +491,30 @@ function useModalFocus(active, node) {
     if (active === false) return undefined
     return function () {
       const previous = previousRef.current
-      if (previous && typeof previous.focus === 'function' && document.contains(previous)) previous.focus()
+      const root = previous && typeof previous.getRootNode === 'function' ? previous.getRootNode() : document
+      const stillMounted = previous && (previous.isConnected || (root && typeof root.contains === 'function' && root.contains(previous)))
+      if (stillMounted && typeof previous.focus === 'function') previous.focus()
     }
   }, [active])
 
   useEffect(function () {
     if (active === false || !node) return undefined
+    const root = typeof node.getRootNode === 'function' ? node.getRootNode() : document
     const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
     const items = function () { return Array.prototype.slice.call(node.querySelectorAll(FOCUSABLE)) }
-    // First focus: the autoFocus control if the view marked one, else the head.
-    const all = items()
+    // First focus: the autoFocus control if marked, else the dialog container itself
+    // (avoiding focusing the top-right close button, where Enter/Space would dismiss immediately).
     const auto = node.querySelector('[autofocus]')
-    const first = auto || all[0]
+    const first = auto || node
     if (first && typeof first.focus === 'function') first.focus()
     // Keep Tab inside the dialog.
     const onKey = function (event) {
       if (event.key !== 'Tab' || event.defaultPrevented) return
-      // Nested dialogs (the memory drawer opens inside the settings modal)
-      // each register a window listener. Only the topmost one may own Tab:
-      // otherwise the outer trap sees the drawer's last control as its own
-      // tail and moves focus behind the drawer.
-      const dialogs = document.querySelectorAll('.mem0-modal')
+      const dialogs = (root && typeof root.querySelectorAll === 'function' ? root : document).querySelectorAll('.mem0-modal')
       if (dialogs.length && dialogs[dialogs.length - 1] !== node) return
       const list = items()
       if (!list.length) return
-      const activeNow = document.activeElement
+      const activeNow = (root && root.activeElement) || document.activeElement
       if (!node.contains(activeNow)) {
         event.preventDefault()
         list[0].focus()
@@ -557,6 +553,7 @@ function Modal(props) {
   },
     h('div', {
       ref: setModalNode,
+      tabIndex: -1,
       role: 'dialog',
       'aria-modal': 'true',
       'aria-label': props.label || '记忆面板',
@@ -571,7 +568,7 @@ function Modal(props) {
         h('span', { style: S.spacer }),
         props.headActions || null,
         h(Button, { kind: 'ghost', size: 'sm', icon: 'close', title: '关闭（Esc）', onClick: props.onClose })),
-      h('div', { className: 'mem0-scroll', style: S.modalBody }, props.children)))
+      h('div', { className: 'mem0-scroll', style: props.bodyStyle ? Object.assign({}, S.modalBody, props.bodyStyle) : S.modalBody }, props.children)))
 }
 
 // --- atoms ---------------------------------------------------------------
@@ -1264,9 +1261,9 @@ function ScopeChip(props) {
  */
 function MemoryRow(props) {
   const row = props.row
-  const pending = props.pending === row.id
-  const menuOpen = props.menuFor === row.id
-  const selected = Boolean(props.selected && props.selected[row.id])
+  const pending = typeof props.pending === 'boolean' ? props.pending : (props.pending === row.id)
+  const menuOpen = typeof props.menuOpen === 'boolean' ? props.menuOpen : (props.menuFor === row.id)
+  const selected = typeof props.selected === 'boolean' ? props.selected : Boolean(props.selected && props.selected[row.id])
   // Callback refs, not useRef: the placement effect has to run on the real DOM
   // node, and a callback ref fires exactly when React attaches or detaches it.
   const [menuNode, setMenuNode] = useState(null)
@@ -1447,7 +1444,7 @@ function MemoryRow(props) {
             top: menuPos ? menuPos.top : -9999,
             right: menuPos ? menuPos.right : 8,
             visibility: menuPos ? 'visible' : 'hidden',
-            zIndex: 60, minWidth: '168px',
+            zIndex: 1100, minWidth: '168px',
             padding: '4px', borderRadius: '10px', border: '1px solid ' + T.borderStrong,
             background: T.raised, boxShadow: T.shadowMd,
           },
@@ -1470,6 +1467,7 @@ function MemoryRow(props) {
         }))
       : null)
 }
+const MemoMemoryRow = memo(MemoryRow)
 
 function AssistView(props) {
   const { cards, titles, project, currentSession, onConfigure } = props
@@ -1664,8 +1662,6 @@ function AddDialog(props) {
     if (!project && props.projects && props.projects.length) setProject(props.projects[0])
   }, [props.projects, project])
 
-  useEscape(props.onClose)
-
   const save = useCallback(function () {
     if (busy) return
     setError('')
@@ -1819,8 +1815,6 @@ function MemoryDrawer(props) {
   const [confirming, setConfirming] = useState(false)
   const [previewMode, setPreviewMode] = useState(true)
 
-  useEscape(props.onClose)
-
   const rowId = row && row.id
   useEffect(function () {
     const next = initialOf(props.row)
@@ -1972,9 +1966,12 @@ function MemoryGroup(props) {
     list.length
       ? h('div', { className: 'mem0-scroll', style: { display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '190px', overflowY: 'auto' } },
           list.map(function (item) {
+            const s = summarizeMarkdown(item.memory, 110)
             return h('div', { key: item.id, className: 'mem0-row', style: Object.assign({}, S.memRow, { alignItems: 'center' }) },
-              h('span', { style: { flex: 1, minWidth: 0, fontSize: '12px', lineHeight: 1.55, wordBreak: 'break-word' } }, item.memory),
-              h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', title: '编辑', onClick: function () { props.onEdit(item) } }),
+              h('span', { style: { flex: 1, minWidth: 0, fontSize: '12px', lineHeight: 1.55, wordBreak: 'break-word' } },
+                item.kind === 'topic' && item.title ? h('strong', { style: { color: T.accent, marginRight: '5px' } }, '【百科】' + item.title) : null,
+                renderInlineMd(s.text, {}, 'mg-' + item.id)),
+              h(Button, { kind: 'ghost', size: 'xs', icon: 'eye', title: '查看详情 / 编辑', onClick: function () { props.onEdit(item) } }),
               h(Button, { kind: 'ghost', size: 'xs', icon: 'x', title: '删除', onClick: function () { props.onRemove(item.id) } }))
           }))
       : h('div', { style: Object.assign({}, S.hint, { padding: '10px 11px', borderRadius: '8px', background: T.sunken, border: '1px dashed ' + T.border }) },
@@ -2136,9 +2133,15 @@ function Settings(props) {
   const visibleSeq = useRef(0)
   const sessionRef = useRef('')
   const pickerTouched = useRef(false)
+  const loadedTabs = useRef({})
+  const loadedMemFor = useRef('')
+  const cbRef = useRef(props)
+  cbRef.current = props
   sessionRef.current = session
 
-  useEscape(props.onClose, drawerRow ? false : true)
+  const sessionsKey = useMemo(function () {
+    return (props.sessions || []).map(function (s) { return s.id + ':' + (s.project || '') }).join('|')
+  }, [props.sessions])
 
   const grouped = useMemo(function () {
     const map = {}
@@ -2183,7 +2186,6 @@ function Settings(props) {
     ? storage.backend === 'wiki'
     : !!(embed && (embed.skipped === true || embed.backend === 'wiki'))
 
-  useEffect(function () { loadEmbed() }, [loadEmbed])
   useEffect(function () { loadStorage() }, [loadStorage])
 
   const switchStorage = useCallback(function (backend) {
@@ -2214,11 +2216,11 @@ function Settings(props) {
           ? '已启用：主题百科（index.md / topics）、双链知识图谱、冲突合并与演进日志。'
           : '已启用：Qdrant 向量语义召回；注意 mem0 模式不含知识图谱与主题百科。',
       })
-      if (props.onBackendChanged) props.onBackendChanged(backend)
+      if (cbRef.current.onBackendChanged) cbRef.current.onBackendChanged(backend)
       loadStorage()
       loadEmbed()
     })
-  }, [switching, storage, loadStorage, loadEmbed, props])
+  }, [switching, storage, loadStorage, loadEmbed])
 
   const runMigrate = useCallback(function () {
     setMigrating(true)
@@ -2339,46 +2341,31 @@ function Settings(props) {
     })
   }, [])
 
-  // Sessions arrive with the panel load; if Settings was opened before they
-  // did, pick a sensible initial project/session once instead of leaving both
-  // pickers blank forever.
+  // Single deterministic session/project synchronizer: keyed by sessionsKey so
+  // background panel refreshes with identical session lists never re-trigger
+  // or oscillate between project and session.
   useEffect(function () {
-    if (props.initialSession || pickerTouched.current || !props.sessions.length) return
-    const current = props.sessions.filter(function (item) { return item.id === session })[0]
+    const list = cbRef.current.sessions || []
+    if (!list.length) {
+      if (session && !props.initialSession) setSession('')
+      return
+    }
+    const current = list.filter(function (item) { return item.id === session })[0]
     if (current) {
-      if (!project) setProject(current.project || '未命名项目')
+      const expectedProj = current.project || '未命名项目'
+      if (!project) setProject(expectedProj)
       return
     }
-    const target = (currentSession && props.sessions.filter(function (item) { return item.id === currentSession })[0]) || props.sessions[0]
+    if (props.initialSession && session === props.initialSession) return
+    const inProject = project ? list.filter(function (item) { return (item.project || '未命名项目') === project }) : []
+    const target = (currentSession && !pickerTouched.current && list.filter(function (item) { return item.id === currentSession })[0])
+      || inProject[0]
+      || list[0]
     if (!target) return
-    setProject(target.project || '未命名项目')
-    setSession(target.id)
-  }, [props.sessions, props.initialSession, session, project, currentSession])
-
-  useEffect(function () {
-    get('/settings').then(function (res) {
-      if (!res || !res.ok) { setActionError('读取全局设置失败：' + errorText(res, '请稍后重试')); return }
-      setPolicy(res.policy || 'delete')
-      setAutoAgentNote(res.autoAgentNote === true)
-      setWikiDistill(res.wikiDistill !== false)
-      setWikiReconcile(res.wikiReconcile !== false)
-      setAutoInject(res.autoInject !== false)
-      setPreStepRecall(res.preStepRecall !== false)
-    })
-    get('/persona?scope=global').then(function (res) {
-      if (res && res.ok) setGlobalPersona(res.text || '')
-      else setActionError('读取全局人设失败：' + errorText(res, '请稍后重试'))
-    })
-  }, [])
-
-  useEffect(function () {
-    if (!projectSessions.length) {
-      if (session) setSession('')
-      return
-    }
-    const exists = projectSessions.some(function (item) { return item.id === session })
-    if (!exists) setSession(projectSessions[0].id)
-  }, [project, props.sessions, session])
+    const nextProj = target.project || '未命名项目'
+    if (nextProj !== project) setProject(nextProj)
+    if (target.id !== session) setSession(target.id)
+  }, [sessionsKey, props.initialSession, currentSession, project, session])
 
   useEffect(function () {
     setNotice('')
@@ -2388,17 +2375,24 @@ function Settings(props) {
     setDrawerRow(null)
     setMemories([])
     setVisible({ project: [], global: [] })
+    loadedMemFor.current = ''
     loadSession(session)
+  }, [session, loadSession])
+
+  useEffect(function () {
+    if (tab !== 'memories' || !session) return
+    if (loadedMemFor.current === session) return
+    loadedMemFor.current = session
     loadMemories(session)
-  }, [session, loadSession, loadMemories])
+  }, [tab, session, loadMemories])
 
   useEffect(function () {
     if (!showScope || !session) { setVisible({ project: [], global: [] }); return }
-    const picked = props.sessions.filter(function (item) { return item.id === session })[0]
+    const picked = (cbRef.current.sessions || []).filter(function (item) { return item.id === session })[0]
     const projectName = picked ? (picked.project || '') : ''
     if (!projectName) { setVisible({ project: [], global: [] }); return }
     loadVisible(projectName, session)
-  }, [session, showScope, loadVisible, props.sessions])
+  }, [session, showScope, loadVisible, sessionsKey])
 
   const save = useCallback(function () {
     if (!session) { setNotice(''); setActionError('先选一个会话'); return }
@@ -2415,9 +2409,9 @@ function Settings(props) {
         return
       }
       if (sessionRef.current === target) setNotice('已保存 · 下一步生效')
-      if (props.onSaved) props.onSaved()
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [session, configSession, persona, instructions, autoCapture, props])
+  }, [session, configSession, persona, instructions, autoCapture])
 
   const changePolicy = useCallback(function (value) {
     const previous = policy
@@ -2492,9 +2486,9 @@ function Settings(props) {
         return
       }
       setEnrichResult(res)
-      if (yes && props.onSaved) props.onSaved()
+      if (yes && cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [enrichBusy, props])
+  }, [enrichBusy])
 
   const loadEnrichStatus = useCallback(function () {
     return get('/wiki/enrich/status').then(function (res) {
@@ -2542,11 +2536,34 @@ function Settings(props) {
     })
   }, [vecBusy, vecJob])
 
+  // Lazy per-tab data loading: opening Settings only fires the few lightweight
+  // requests needed for the active tab instead of a 10-request waterfall.
   useEffect(function () {
-    loadEnrichStatus()
-    loadVecStatus()
-    get('/wiki/lint/status').then(function (res) { if (res && res.ok) setLintJob(res) })
-  }, [loadEnrichStatus, loadVecStatus])
+    if (tab === 'automation' && !loadedTabs.current.automation) {
+      loadedTabs.current.automation = true
+      get('/settings').then(function (res) {
+        if (!res || !res.ok) { setActionError('读取全局设置失败：' + errorText(res, '请稍后重试')); return }
+        setPolicy(res.policy || 'delete')
+        setAutoAgentNote(res.autoAgentNote === true)
+        setWikiDistill(res.wikiDistill !== false)
+        setWikiReconcile(res.wikiReconcile !== false)
+        setAutoInject(res.autoInject !== false)
+        setPreStepRecall(res.preStepRecall !== false)
+      })
+      loadEnrichStatus()
+      get('/wiki/lint/status').then(function (res) { if (res && res.ok) setLintJob(res) })
+    } else if (tab === 'storage' && !loadedTabs.current.storage) {
+      loadedTabs.current.storage = true
+      loadEmbed()
+      loadVecStatus()
+    } else if (tab === 'global' && !loadedTabs.current.global) {
+      loadedTabs.current.global = true
+      get('/persona?scope=global').then(function (res) {
+        if (res && res.ok) setGlobalPersona(res.text || '')
+        else setActionError('读取全局人设失败：' + errorText(res, '请稍后重试'))
+      })
+    }
+  }, [tab, loadEmbed, loadEnrichStatus, loadVecStatus])
 
   const startLint = useCallback(function () {
     if (lintBusy || (lintJob && lintJob.running)) return
@@ -2586,9 +2603,9 @@ function Settings(props) {
       }
       setLintMsg('已将 ' + (res.applied || 0) + ' 条过时/重复记忆标为已过时（可在列表随时恢复）')
       setLintJob(function (prev) { return prev ? Object.assign({}, prev, { issues: [], issues_count: 0 }) : prev })
-      if (props.onSaved) props.onSaved()
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [lintJob, lintBusy, props])
+  }, [lintJob, lintBusy])
 
   const runPromoteSuggest = useCallback(function () {
     if (promoteBusy) return
@@ -2624,19 +2641,19 @@ function Settings(props) {
       setPromoteMsg('已晋升 ' + (res.promoted || 0) + ' 条高价值记忆到项目/全局层')
       setPromoteItems(null)
       setPromoteSelected({})
-      if (props.onSaved) props.onSaved()
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [promoteItems, promoteSelected, promoteBusy, props])
+  }, [promoteItems, promoteSelected, promoteBusy])
 
   useEffect(function () {
     if (!enrichJob || !enrichJob.running) return
     const timer = setInterval(function () {
       loadEnrichStatus().then(function (res) {
-        if (res && res.ok && !res.running && props.onSaved) props.onSaved()
+        if (res && res.ok && !res.running && cbRef.current.onSaved) cbRef.current.onSaved()
       })
     }, 1500)
     return function () { clearInterval(timer) }
-  }, [enrichJob && enrichJob.running, loadEnrichStatus, props])
+  }, [enrichJob && enrichJob.running, loadEnrichStatus])
 
   useEffect(function () {
     if (!vecJob || !vecJob.running) return
@@ -2659,9 +2676,9 @@ function Settings(props) {
         return
       }
       setCompactResult(res)
-      if (yes && props.onSaved) props.onSaved()
+      if (yes && cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [compactBusy, props])
+  }, [compactBusy])
 
   const runGc = useCallback(function () {
     setGcNotice('清理中…')
@@ -2677,9 +2694,9 @@ function Settings(props) {
       if (deleted || promoted) setGcNotice('已清理：删除 ' + deleted + ' 条，提升 ' + promoted + ' 条')
       else if (res.memories) setGcNotice('有 ' + res.memories + ' 条待清理（会话需超过宽限期）')
       else setGcNotice('没有需要清理的记忆')
-      if (props.onSaved) props.onSaved()
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [props])
+  }, [])
 
   const saveGlobal = useCallback(function () {
     setActionError('')
@@ -2687,9 +2704,9 @@ function Settings(props) {
     post('/persona', { scope: 'global', kind: 'persona', text: globalPersona }).then(function (res) {
       if (!res || !res.ok) { setActionError('保存全局人设失败：' + errorText(res, '请稍后重试')); return }
       setGlobalNotice('全局人设已保存')
-      if (props.onSaved) props.onSaved()
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [globalPersona, props])
+  }, [globalPersona])
 
   const addMemory = useCallback(function (about) {
     const text = (about === 'agent' ? draftAgent : draftUser).trim()
@@ -2713,9 +2730,9 @@ function Settings(props) {
         }
         loadMemories(target)
       }
-      if (props.onSaved) props.onSaved()
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [draftUser, draftAgent, session, adding, loadMemories, props])
+  }, [draftUser, draftAgent, session, adding, loadMemories])
 
   const removeMemory = useCallback(function (id) {
     const target = session
@@ -2740,9 +2757,9 @@ function Settings(props) {
         }
       } catch (e) { void e }
       if (sessionRef.current === target) loadMemories(target)
-      if (props.onSaved) props.onSaved()
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [session, loadMemories, props])
+  }, [session, loadMemories])
 
   const label = function (item) {
     return sessionLabel(item, props.titles) + '（' + item.count + ' 条）'
@@ -2764,7 +2781,18 @@ function Settings(props) {
     h('select', {
       style: Object.assign({}, S.selectWide, { flex: '1 1 150px', width: 'auto' }),
       value: project,
-      onChange: function (e) { pickerTouched.current = true; setProject(e.target.value) },
+      onChange: function (e) {
+        pickerTouched.current = true
+        const nextProj = e.target.value
+        setProject(nextProj)
+        const grp = grouped.filter(function (g) { return g.name === nextProj })[0]
+        const nextItems = grp ? grp.items : []
+        if (nextItems.length && !nextItems.some(function (it) { return it.id === session })) {
+          setSession(nextItems[0].id)
+        } else if (!nextItems.length) {
+          setSession('')
+        }
+      },
     },
       h('option', { value: '' }, '选择项目…'),
       grouped.map(function (group) {
@@ -2800,8 +2828,8 @@ function Settings(props) {
         h('span', { style: S.mono }, sessionLabel(pickedSession, props.titles)))
     : h('div', { style: S.hint }, '先选项目，再选会话')
 
-  // --- panes ---------------------------------------------------------------
-  const paneAssistant = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+  // --- panes (lazy: only build the currently visible tab's VDOM) ----------
+  const renderPaneAssistant = function () { return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, { title: '选择会话', hint: '人设与指令按会话生效，也可以只改这一个会话的记忆。' },
       sessionPicker, sessionFact),
     h(Card, {
@@ -2825,9 +2853,9 @@ function Settings(props) {
       h('span', { style: S.spacer }),
       (hasSession && !sessionConfigLoaded) ? h(Button, { kind: 'ghost', size: 'xs', icon: 'refresh', onClick: function () { loadSession(session) } }, '重新读取') : null,
       notice ? h('span', { style: Object.assign({}, S.notice, { marginRight: '4px' }) }, h(Icon, { name: 'check', size: 11 }), notice) : null,
-      h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession || !sessionConfigLoaded, onClick: save }, '保存人设与指令')))
+      h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession || !sessionConfigLoaded, onClick: save }, '保存人设与指令'))) }
 
-  const paneMemories = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+  const renderPaneMemories = function () { return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, { title: '会话记忆', hint: '这个会话专属的记忆，不会出现在别的会话里。' },
       sessionPicker, sessionFact),
     h(Card, {
@@ -2869,9 +2897,9 @@ function Settings(props) {
         ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '9px' } },
             h(VisibleBlock, { title: '本项目（来自其他会话）', icon: 'folder', items: visible.project }),
             h(VisibleBlock, { title: '全局', icon: 'globe', items: visible.global }))
-        : null))
+        : null)) }
 
-  const paneAutomation = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+  const renderPaneAutomation = function () { return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, { title: '自动提炼', hint: '后台每 45 秒扫描最近会话，把结束的对话轮次提炼成会话级记忆。' },
       h(SettingRow, {
         title: '自动提炼这个会话', icon: 'sparkles',
@@ -2935,7 +2963,7 @@ function Settings(props) {
         : h(Chip, { tone: 'neutral' }, '空闲'),
     },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '9px', flexWrap: 'wrap' } },
-        h('span', { style: S.hint, flex: 1 }, props.backfill.state === 'running'
+        h('span', { style: Object.assign({}, S.hint, { flex: 1 }) }, props.backfill.state === 'running'
           ? '已处理 ' + (props.backfill.doneSessions || 0) + '/' + (props.backfill.sessions || '?') + ' 个会话 · 提炼 ' + (props.backfill.turns || 0) + ' 轮'
           : '上次未在回填；开始后会在后台继续，关闭此窗口不影响。'),
         props.backfill.state === 'running'
@@ -3035,9 +3063,9 @@ function Settings(props) {
                   h('span', null, it.suggested_text),
                   it.reason ? h('div', { style: { color: T.dim, marginTop: '2px' } }, '理由：' + it.reason) : null))
             }))
-        : null)))
+        : null))) }
 
-  const paneStorage = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+  const renderPaneStorage = function () { return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, { title: '存储后端', hint: '两种后端提供同一套记忆工具与面板，可以随时切换，无需重启。' },
       switchBanner
         ? h('div', {
@@ -3154,9 +3182,9 @@ function Settings(props) {
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
               h('span', { style: Object.assign({}, S.hint, { flex: 1 }) }, embedMsg),
               h(Button, { icon: 'check', onClick: saveEmbed }, '保存并生效')))
-        : (embedMsg && !embedView.wiki ? h('div', { style: S.hint }, embedMsg) : null)))
+        : (embedMsg && !embedView.wiki ? h('div', { style: S.hint }, embedMsg) : null))) }
 
-  const paneGlobal = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+  const renderPaneGlobal = function () { return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, {
       title: '全局默认人设',
       hint: '所有新会话都会带上；项目级（<项目>/.dsh/persona.md）与会话级人设叠加在它之上。',
@@ -3183,9 +3211,15 @@ function Settings(props) {
             h(Icon, { name: item.icon, size: 11, style: { color: T.faint } }),
             h('span', { style: { fontSize: '11.5px', fontWeight: 550, width: '56px', flex: 'none' } }, item.name),
             h('span', { style: Object.assign({}, S.mono, { color: T.dim, wordBreak: 'break-all' }) }, item.path))
-        }))))
+        })))) }
 
-  const panes = { assistant: paneAssistant, memories: paneMemories, automation: paneAutomation, storage: paneStorage, global: paneGlobal }
+  const renderActivePane = function () {
+    if (tab === 'memories') return renderPaneMemories()
+    if (tab === 'automation') return renderPaneAutomation()
+    if (tab === 'storage') return renderPaneStorage()
+    if (tab === 'global') return renderPaneGlobal()
+    return renderPaneAssistant()
+  }
   const paneTitles = {
     assistant: { icon: 'sparkles', title: '会话助理', hint: '为这个会话定制人设、指令与专属记忆' },
     memories: { icon: 'layers', title: '会话记忆', hint: '这个会话的记忆与它可见的其他记忆' },
@@ -3207,6 +3241,7 @@ function Settings(props) {
   return h(Modal, {
     title: '记忆设置', icon: 'gear', label: '记忆设置',
     style: { width: 'min(880px, 96vw)', height: 'min(660px, 90vh)' },
+    bodyStyle: { padding: 0, overflow: 'hidden', gap: 0 },
     escape: !drawerRow,
     onClose: props.onClose,
   },
@@ -3238,7 +3273,7 @@ function Settings(props) {
                 h('div', { style: { flex: 1, minWidth: 0 } }, h(ErrorBox, null, actionError)),
                 h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setActionError('') } }, '知道了'))
             : null,
-          panes[tab] || paneAssistant)),
+          renderActivePane())),
     // A sibling of the settings modal, not a child: it is its own dialog with
     // its own Escape and focus handling, and it is rendered after the settings
     // modal so it stacks above it.
@@ -3369,8 +3404,6 @@ function PageView(props) {
   const [queries, setQueries] = useState([])
   const [cache, setCache] = useState(null)
 
-  useEscape(props.onClose)
-
   useEffect(function () {
     setPage(null)
     setGraph(null)
@@ -3451,7 +3484,18 @@ function PageView(props) {
               h(SectionHead, { title: '链接', hint: '在正文里写 [[目标]] 就能把两条记忆连起来' }),
               (graph.links || []).length
                 ? h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
-                    graph.links.map(function (link) { return h(Chip, { key: link, tone: 'accent' }, h(Icon, { name: 'link', size: 9 }), link) }))
+                    graph.links.map(function (link) {
+                      const isRef = isHexId(link)
+                      if (typeof props.onWikiLink === 'function') {
+                        return h('button', {
+                          key: link, type: 'button',
+                          className: isRef ? 'mem0-wikilink mem0-wikilink-ref' : 'mem0-wikilink',
+                          title: isRef ? ('查看引用记忆：' + link) : ('跳转到主题：' + link),
+                          onClick: function () { props.onWikiLink(link, isRef) },
+                        }, isRef ? null : h(Icon, { name: 'link', size: 9 }), isRef ? ('#' + link.slice(0, 6)) : link)
+                      }
+                      return h(Chip, { key: link, tone: 'accent' }, h(Icon, { name: 'link', size: 9 }), link)
+                    }))
                 : h('div', { style: S.hint }, '这条记忆没有指向别的记忆。'),
               (graph.deadLinks || []).length
                 ? h('div', { style: S.hint }, '断链（找不到目标）：' + graph.deadLinks.join('、'))
@@ -3460,9 +3504,14 @@ function PageView(props) {
                 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
                     h('div', { style: S.hint }, '被这些记忆引用：'),
                     graph.backlinks.map(function (item) {
-                      return h('div', { style: S.memRow, key: item.id },
+                      return h('div', {
+                        className: 'mem0-row',
+                        style: Object.assign({}, S.memRow, props.onWikiLink ? { cursor: 'pointer' } : null),
+                        key: item.id,
+                        onClick: props.onWikiLink ? function () { props.onWikiLink(item.id, true) } : undefined,
+                      },
                         h(Icon, { name: 'link', size: 10, style: { marginTop: '4px', color: T.accent } }),
-                        h('span', { style: Object.assign({}, S.text, { fontSize: '12px', flex: 1 }) }, item.memory))
+                        h('span', { style: Object.assign({}, S.text, { fontSize: '12px', flex: 1 }) }, stripMdInline(item.memory).slice(0, 140)))
                     }))
                 : h('div', { style: S.hint }, '还没有其他记忆引用它。'))
           : null,
@@ -3719,8 +3768,6 @@ function GraphView(props) {
     adj: [],
     alpha: 0, raf: 0, drawRaf: 0, layout: 'force',
   })
-
-  useEscape(props.onClose)
 
   const fetchGraph = useCallback(function (cfg, proj, sc, foc) {
     const seq = ++seqRef.current
@@ -4422,6 +4469,8 @@ function WikiView(props) {
   const [compileJob, setCompileJob] = useState(null)
   const [showLog, setShowLog] = useState(false)
   const [logData, setLogData] = useState(null)
+  const wikiCbRef = useRef(props)
+  wikiCbRef.current = props
 
   const loadWiki = useCallback(function (sc, proj) {
     setLoading(true)
@@ -4466,12 +4515,12 @@ function WikiView(props) {
         setCompileJob(res)
         if (!res.running) {
           loadWiki(wikiScope, wikiProject)
-          if (props.onSaved) props.onSaved()
+          if (wikiCbRef.current.onSaved) wikiCbRef.current.onSaved()
         }
       })
     }, 1500)
     return function () { clearInterval(timer) }
-  }, [compileJob && compileJob.running, wikiScope, wikiProject, loadWiki, props])
+  }, [compileJob && compileJob.running, wikiScope, wikiProject, loadWiki])
 
   const startCompile = function () {
     if (compileJob && compileJob.running) return
@@ -4496,12 +4545,12 @@ function WikiView(props) {
       setSelectedId(hit.id)
       return
     }
-    if ((isRef || isHexId(needle)) && props.onOpenPage) {
-      props.onOpenPage(needle)
+    if ((isRef || isHexId(needle)) && wikiCbRef.current.onOpenPage) {
+      wikiCbRef.current.onOpenPage(needle)
       return
     }
-    if (props.onWikiLink) props.onWikiLink(needle, isRef)
-  }, [topics, props])
+    if (wikiCbRef.current.onWikiLink) wikiCbRef.current.onWikiLink(needle, isRef)
+  }, [topics])
 
   const beginEdit = function () {
     if (!activeTopic) return
@@ -4531,6 +4580,7 @@ function WikiView(props) {
   return h(Modal, {
     title: 'LLM Wiki 主题百科', icon: 'book', label: 'LLM Wiki 主题百科',
     style: { width: 'min(1100px, 95vw)', height: 'min(740px, 92vh)' },
+    bodyStyle: { padding: 0, overflow: 'hidden', gap: 0 },
     onClose: props.onClose,
     headExtra: h(Chip, { tone: 'success' }, (wikiScope === 'global' ? '全局百科' : ('项目：' + (wikiProject || '未选'))) + ' · ' + topics.length + ' 篇'),
   },
@@ -4723,11 +4773,17 @@ function MemoryPanel() {
   const [wikiTarget, setWikiTarget] = useState(null)
   const [showSuperseded, setShowSuperseded] = useState(false)
   const [backendNotice, setBackendNotice] = useState(null)
+  const [backendSwitchSeq, setBackendSwitchSeq] = useState(0)
+  const [groupLimits, setGroupLimits] = useState({})
   const initialized = useRef(false)
   const deletedSet = useRef(new Set())
   const pendingPatches = useRef(new Map())
   const rootRef = useRef(null)
   const loadSeq = useRef(0)
+  const loadInFlight = useRef(false)
+  const lastDigest = useRef('')
+  const modalOpenRef = useRef(false)
+  modalOpenRef.current = Boolean(showSettings || wikiTarget || graphFor !== null || pageFor || drawerRow || showAdd || transcriptFor !== null)
 
   const retries = useRef(0)
 
@@ -4775,7 +4831,9 @@ function MemoryPanel() {
   const wikiActive = !!(storage && storage.backend === 'wiki')
 
   const load = useCallback(function (silent) {
+    if (silent && loadInFlight.current) return
     const seq = ++loadSeq.current
+    loadInFlight.current = true
     if (!silent) setLoading(true)
     get('/panel').then(function (res) {
       if (seq !== loadSeq.current) return
@@ -4801,14 +4859,31 @@ function MemoryPanel() {
         }
         return r
       })
-      setRows(allRows)
-      setSessions(res.sessions || [])
-      if (res.titles) setTitles(res.titles)
-      try {
-        window.localStorage.setItem(CACHE_KEY, JSON.stringify({
-          rows: allRows, sessions: res.sessions || [], titles: res.titles || {},
-        }))
-      } catch (error) { void error }
+      const nextSessions = res.sessions || []
+      const headRow = allRows[0] || {}
+      const tailRow = allRows[allRows.length - 1] || {}
+      const digest = [
+        allRows.length, headRow.id || '', headRow.updated_at || headRow.created_at || '',
+        tailRow.id || '', tailRow.updated_at || tailRow.created_at || '',
+        nextSessions.length, (nextSessions[0] && nextSessions[0].id) || '', (nextSessions[0] && nextSessions[0].count) || 0,
+        Object.keys(res.titles || {}).length,
+      ].join('|')
+      if (!silent || digest !== lastDigest.current) {
+        lastDigest.current = digest
+        setRows(allRows)
+        setSessions(nextSessions)
+        if (res.titles) setTitles(res.titles)
+        // Keep localStorage cache compact (~50 KB) so background polls never freeze the UI thread.
+        try {
+          const slimRows = allRows.slice(0, 100).map(function (r) {
+            const mem = String(r.memory || '')
+            return mem.length > 180 ? Object.assign({}, r, { memory: mem.slice(0, 180) + '…' }) : r
+          })
+          window.localStorage.setItem(CACHE_KEY, JSON.stringify({
+            rows: slimRows, sessions: nextSessions, titles: res.titles || {},
+          }))
+        } catch (error) { void error }
+      }
       const known = res.titles || {}
       const unknownSet = {}
       for (const item of res.sessions || []) {
@@ -4825,7 +4900,12 @@ function MemoryPanel() {
           }
         })
       }
-    }).finally(function () { if (seq === loadSeq.current) setLoading(false) })
+    }).finally(function () {
+      if (seq === loadSeq.current) {
+        loadInFlight.current = false
+        setLoading(false)
+      }
+    })
   }, [])
 
   const handleBackendChanged = useCallback(function (nextBackend) {
@@ -4836,6 +4916,7 @@ function MemoryPanel() {
       setPageFor('')
     }
     setStorage(function (prev) { return Object.assign({}, prev || {}, { backend: nextBackend }) })
+    setBackendSwitchSeq(function (n) { return n + 1 })
     setBackendNotice({
       backend: nextBackend,
       ts: Date.now(),
@@ -4886,9 +4967,11 @@ function MemoryPanel() {
   useEffect(function () {
     const tick = function () {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      // Pause background polling while any modal is open so Settings/Wiki/Graph never flicker or stall.
+      if (modalOpenRef.current) return
       load(true)
     }
-    const timer = setInterval(tick, 5000)
+    const timer = setInterval(tick, 15000)
     return function () { clearInterval(timer) }
   }, [load])
 
@@ -4982,7 +5065,10 @@ function MemoryPanel() {
       if (level !== 'all' && (row.scope || 'project') !== level) return false
       if (about !== 'all' && (row.about || 'user') !== about) return false
       if (project && (row.project || '') !== project) return false
-      if (q && String(row.memory || '').toLowerCase().indexOf(q) === -1) return false
+      if (q) {
+        const hay = String(row.memory || '').toLowerCase() + ' ' + String(row.title || '').toLowerCase() + ' ' + (Array.isArray(row.tags) ? row.tags.join(' ').toLowerCase() : '')
+        if (hay.indexOf(q) === -1) return false
+      }
       return true
     })
   }, [rows, project, query, about, level, showSuperseded])
@@ -4994,13 +5080,15 @@ function MemoryPanel() {
   }, [rows])
 
   const counts = useMemo(function () {
-    const out = { all: rows.length, global: 0, project: 0, session: 0 }
+    const out = { all: 0, global: 0, project: 0, session: 0 }
     for (const row of rows) {
+      if (!showSuperseded && row.status === 'superseded') continue
+      out.all += 1
       const key = row.scope || 'project'
       if (out[key] !== undefined) out[key] += 1
     }
     return out
-  }, [rows])
+  }, [rows, showSuperseded])
 
   const tree = useMemo(function () {
     const byDate = function (a, b) { return String(b.created_at || '').localeCompare(String(a.created_at || '')) }
@@ -5321,15 +5409,61 @@ function MemoryPanel() {
     setQuery(needle)
   }, [rows, wikiActive, openTopicInWiki])
 
-  const rowProps = {
-    pending: pending, menuFor: menuFor, onMenu: setMenuFor, query: query,
-    selected: selected, onSelect: toggleSelect, onAbout: toggleAbout,
-    onRemove: remove, onPromote: promote, onEdit: function (row) { setDrawerRow(row) },
-    onPage: wikiActive ? function (id) { setPageFor(id) } : null,
-    onTranscript: wikiActive ? function (id) { setTranscriptFor(id) } : null,
-    onRestore: wikiActive ? restoreMemory : null,
-    onOpenWiki: wikiActive ? openTopicInWiki : null,
-    onWikiLink: wikiActive ? handleWikiLink : null,
+  const openEditDrawer = useCallback(function (row) { setDrawerRow(row) }, [])
+  const openPageById = useCallback(function (id) { setPageFor(id) }, [])
+  const openTranscriptById = useCallback(function (id) { setTranscriptFor(id) }, [])
+  const closeSettings = useCallback(function () { setShowSettings(false) }, [])
+
+  const CARD_PAGE_SIZE = 36
+  const showMoreInGroup = useCallback(function (groupKey, step) {
+    setGroupLimits(function (prev) {
+      const next = Object.assign({}, prev)
+      const cur = prev[groupKey] || CARD_PAGE_SIZE
+      next[groupKey] = step === 'all' ? 99999 : (cur + step)
+      return next
+    })
+  }, [])
+
+  const renderCard = function (row) {
+    return h(MemoMemoryRow, {
+      key: row.id,
+      row: row,
+      pending: pending === row.id,
+      menuOpen: menuFor === row.id,
+      selected: Boolean(selected[row.id]),
+      onMenu: setMenuFor,
+      query: query,
+      onSelect: toggleSelect,
+      onAbout: toggleAbout,
+      onRemove: remove,
+      onPromote: promote,
+      onEdit: openEditDrawer,
+      onPage: wikiActive ? openPageById : null,
+      onTranscript: wikiActive ? openTranscriptById : null,
+      onRestore: wikiActive ? restoreMemory : null,
+      onOpenWiki: wikiActive ? openTopicInWiki : null,
+      onWikiLink: wikiActive ? handleWikiLink : null,
+    })
+  }
+
+  const renderCardGrid = function (groupKey, items, gridStyle) {
+    const limit = query.trim() ? items.length : (groupLimits[groupKey] || CARD_PAGE_SIZE)
+    const visibleItems = items.length > limit ? items.slice(0, limit) : items
+    const remaining = items.length - visibleItems.length
+    return h('div', { style: gridStyle },
+      visibleItems.map(renderCard),
+      remaining > 0
+        ? h('div', {
+            style: {
+              gridColumn: '1 / -1', display: 'flex', alignItems: 'center', justifyContent: 'center',
+              gap: '8px', padding: '6px 0 2px',
+            },
+          },
+            h(Button, { size: 'xs', onClick: function () { showMoreInGroup(groupKey, CARD_PAGE_SIZE) } },
+              '加载更多（剩余 ' + remaining + ' 条）'),
+            h(Button, { kind: 'ghost', size: 'xs', onClick: function () { showMoreInGroup(groupKey, 'all') } },
+              '显示全部 (' + items.length + ')'))
+        : null)
   }
 
   const tab = function (id, icon, label, count) {
@@ -5368,9 +5502,7 @@ function MemoryPanel() {
           h(Chip, { tone: 'accent' }, tree.globals.length + ' 条'),
           h('span', { style: S.spacer }),
           h('span', { style: S.muted }, '所有项目都可见')),
-        isOpen('global', true) ? h('div', { style: S.grid },
-          tree.globals.map(function (row) { return h(MemoryRow, Object.assign({ key: row.id, row: row }, rowProps)) })
-        ) : null)
+        isOpen('global', true) ? renderCardGrid('global', tree.globals, S.grid) : null)
     : null
 
   const projectSections = tree.projects.map(function (p) {
@@ -5403,9 +5535,7 @@ function MemoryPanel() {
                 h(Icon, { name: 'layers', size: 11 }),
                 h('span', null, '项目级'),
                 h(Chip, { tone: 'neutral' }, p.level.length + ' 条')),
-              levelOpen ? h('div', { style: S.gridBox }, p.level.map(function (row) {
-                return h(MemoryRow, Object.assign({ key: row.id, row: row }, rowProps))
-              })) : null)
+              levelOpen ? renderCardGrid(levelKey, p.level, S.gridBox) : null)
           : null,
         p.sessionList.map(function (session) {
           const sk = 's:' + p.name + ':' + session.id
@@ -5432,9 +5562,7 @@ function MemoryPanel() {
                   setShowSettings(true)
                 },
               }, '配置')),
-            sessionOpen ? h('div', { style: S.gridBox }, session.items.map(function (row) {
-              return h(MemoryRow, Object.assign({ key: row.id, row: row }, rowProps))
-            })) : null)
+            sessionOpen ? renderCardGrid(sk, session.items, S.gridBox) : null)
         })
       ) : null)
   })
@@ -5443,7 +5571,7 @@ function MemoryPanel() {
   const assistsLabel = totalConfiguredAssists + ' 个定制助理'
 
   return h('div', { ref: rootRef, style: S.root, className: 'mem0-root' },
-    StyleSheet(),
+    h(MemoStyleSheet, null),
     h('div', { style: S.head },
       h('div', { style: S.titleRow },
         h('h2', { style: S.title },
@@ -5540,7 +5668,7 @@ function MemoryPanel() {
             h(Button, { kind: 'ghost', size: 'xs', onClick: stopBackfill }, '停止'))
         : null),
 
-    h('div', { key: 'body-' + (wikiActive ? 'wiki' : 'mem0'), className: 'mem0-scroll mem0-switch-fx', style: S.body },
+    h('div', { key: 'body-' + backendSwitchSeq, className: 'mem0-scroll' + (backendSwitchSeq > 0 ? ' mem0-switch-fx' : ''), style: S.body },
       selectedCount
         ? h('div', { style: S.selBar },
             h(Icon, { name: 'check', size: 12 }),
@@ -5594,7 +5722,7 @@ function MemoryPanel() {
       sessions: sessions, titles: titles, backfill: backfill, initialSession: settingsFor,
       onStart: startBackfill, onStop: stopBackfill, onSaved: load,
       onBackendChanged: handleBackendChanged,
-      onClose: function () { setShowSettings(false) },
+      onClose: closeSettings,
     }) : null,
     (wikiTarget && wikiActive)
       ? h(WikiView, {
@@ -5657,7 +5785,7 @@ exports.apply = function apply(ctx) {
       return ctx.slots.register({
         name: 'sidebar.panellist', id: 'mem0-memory', order: 60,
         label: function () { return t('panel') }, locale: NS,
-      }, Icon)
+      }, Icon_sidebar)
     })
   }, 'dsh-mem0: sidebar entry')
 }

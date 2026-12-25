@@ -1,5 +1,23 @@
 # 更新日志
 
+## [0.5.2] - 2026-12-25
+
+### 修复（点击设置闪烁、卡顿与无法点击）
+
+- **首页渐进分组渲染 + `React.memo`**：每个展开分组默认渲染 36 张等高卡片，超长分组提供「加载更多 / 显示全部」按钮（搜索时展示全部命中），配合 `MemoMemoryRow` 与布尔状态 props，首屏挂载卡片 DOM 数由 ~600 张降至 46 张（-92%），点击设置或任意操作零全量卡片重绘。
+- **弹窗开启期间暂停后台轮询 + 指纹去重 + 精简本地缓存**：打开设置/百科/图谱/详情弹窗时自动暂停后台轮询；平时轮询周期由 5s 调整为 15s 且增加并发防重入与数据指纹比对（无变化 0 次重渲染）；`localStorage` 缓存仅存前 100 条截断摘要（由 1.4 MB 降至 ~98 KB），消除同步写入阻塞主线程。
+- **`Settings` 按 Tab 懒加载与懒渲染 + 无环会话同步**：打开设置时并发请求由 10 个降至 3 个（`自动化`/`存储与依赖`/`全局人设`/`会话记忆` 首次切入按需拉取），每次仅构造当前激活 Tab 的 VDOM；合并两处冲突 `useEffect` 为基于稳定 `sessionsKey` 的单一同步器，并用 `cbRef` 替换依赖数组中的裸 `props`，根治定时器重建与表单震荡。
+- **`Modal` 层级、Shadow DOM 焦点陷阱与布局修复**：`S.overlay` `zIndex` 升至 `1000`（行菜单 `1100`）防止被宿主遮挡导致无法点击；`useModalFocus` 改用 `node.getRootNode()` 完整兼容 Shadow DOM，且不再将初始焦点强行塞到右上角关闭按钮；`S.modalBody` 补齐 `flex: 1, minHeight: 0` 并为 `Settings`/`WikiView` 透传 `bodyStyle` 消除双滚动条。
+- **消除视觉闪烁源**：移除 `.mem0-memcard:hover` / `.mem0-card-hover:hover` 的 `translateY(-1px)` 防止边缘 60fps 抖动；修复初次加载 `/storage` 返回时因 `body` `key` 变更导致整棵卡片树销毁重挂载闪烁；`StyleSheet` 改为模块级常量 + `MemoStyleSheet`。
+
+### 全量审计修复
+
+- 清理 `AddDialog`、`MemoryDrawer`、`Settings`、`PageView`、`GraphView` 中重复注册的 `useEscape`（统一由 `Modal` 管理）。
+- 补全缺失的 `shield` 图标（知识体检行），修复回填提示 `flex: 1` 错写在 `style` 外面的非法 DOM 属性。
+- 修复侧边栏入口槽位注册误传 `Icon` 导致图标空白的问题，改回 `Icon_sidebar`。
+- 首页搜索扩展支持匹配主题页 `title` 与 `tags`；顶部统计卡 `counts` 与「含已过时」开关严格同步。
+- `PageView` 链接胶囊与反向引用支持点击跳转；`Settings` 会话记忆列表 `MemoryGroup` 支持摘要与行内 Markdown 渲染。
+
 ## [0.5.1] - 2026-12-25
 
 ### 优化与新增（Markdown 实时渲染与等高卡片重构）

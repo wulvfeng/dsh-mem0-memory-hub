@@ -645,6 +645,39 @@ try {
   check('Clicking 编辑 inside MemoryDrawer switches to Markdown textarea',
     findAll(harness.tree(), (n) => n.type === 'textarea').length === 1)
   harness.unmount()
+
+  // --- 6. Settings lazy tab loading + Home search by title/tags ----------
+  requests.length = 0
+  harness.mount(exported.Settings, {
+    sessions: [{ id: 'sess-ui-1', project: 'demo', count: 1, modified: 1700000000 }],
+    titles: { 'sess-ui-1': 'Smoke Session' },
+    backfill: { state: 'idle' },
+    initialSession: 'sess-ui-1',
+    onStart() {}, onStop() {}, onSaved() {}, onClose() {},
+  })
+  await flush(30)
+  check('Opening Settings on assistant tab avoids unnecessary background tab requests',
+    !requests.some((r) => r.path === '/settings')
+      && !requests.some((r) => r.path === '/embed/status')
+      && !requests.some((r) => r.path.startsWith('/persona'))
+      && !requests.some((r) => r.path.startsWith('/wiki/enrich/status')),
+    requests.map((r) => r.path))
+  const globalTabBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('全局人设'))[0]
+  globalTabBtn.props.onClick()
+  await flush(25)
+  check('Switching to 全局人设 tab lazily fetches /persona?scope=global',
+    requests.some((r) => r.path.startsWith('/persona?scope=global')))
+  harness.unmount()
+
+  // Home search matches topic title & tags in addition to body
+  harness.mount(exported.MemoryPanel, {})
+  await flush(40)
+  const searchInput = findAll(harness.tree(), (n) => n.type === 'input' && n.props['data-mem0-search'] === '1')[0]
+  searchInput.props.onChange({ target: { value: '全局百科示例' } })
+  await flush(15)
+  check('Home search matches topic title even when body does not contain title string',
+    findAll(harness.tree(), (n) => n.type === 'div' && n.props.className === 'mem0-memcard').length === 1)
+  harness.unmount()
 } catch (error) {
   check('Markdown & compact home interactive smoke throws no errors', false, String(error && error.stack ? error.stack : error))
 }
