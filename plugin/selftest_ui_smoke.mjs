@@ -277,6 +277,39 @@ globalThis.fetch = async (url, init = {}) => {
   if (path === '/wiki/vectors/backfill' && method === 'POST') {
     return reply({ ok: true, running: true, done: false, total: 10, processed: 0, embedded: 0, stats: { total: 12, vectorized: 2, missing: 10, model: 'bge-m3' } })
   }
+  if (path === '/wiki/lint/status' && method === 'GET') {
+    return reply({ ok: true, running: false, done: false, scanned_memories: 0, issues_count: 0, issues: [] })
+  }
+  if (path === '/wiki/lint/start' && method === 'POST') {
+    return reply({ ok: true, running: false, done: true, scanned_memories: 10, issues_count: 1, issues: [{ kind: 'duplicate', obsolete_id: 'm1', keep_id: 'm2', reason: 'dup' }] })
+  }
+  if (path === '/wiki/lint/apply' && method === 'POST') {
+    return reply({ ok: true, applied: 1, skipped: 0 })
+  }
+  if (path.startsWith('/wiki/topics/status')) {
+    return reply({ ok: true, running: false, done: false, compiled: 0, total_topics: 0 })
+  }
+  if (path.startsWith('/wiki/topics/compile') && method === 'POST') {
+    return reply({ ok: true, running: false, done: true, compiled: 1, total_topics: 1 })
+  }
+  if (path.startsWith('/wiki/topics/save') && method === 'POST') {
+    return reply({ ok: true })
+  }
+  if (path.startsWith('/wiki/topics')) {
+    return reply({ ok: true, scope: 'project', project: 'demo', topics: [{ id: 't1', title: '架构总览', summary: '总结', body: '正文', tags: ['arch'], links: [] }], index_md: '# 目录', projects: ['demo'] })
+  }
+  if (path.startsWith('/wiki/log')) {
+    return reply({ ok: true, lines: ['- `2026-12-24` **[COMPILE]** test'] })
+  }
+  if (path === '/wiki/promote/suggest' && method === 'POST') {
+    return reply({ ok: true, scanned: 5, suggestions: [{ id: 'm1', target_scope: 'project', suggested_text: '长期规则', tags: ['arch'], reason: '复用' }] })
+  }
+  if (path === '/wiki/promote/apply' && method === 'POST') {
+    return reply({ ok: true, promoted: 1, skipped: 0 })
+  }
+  if (path === '/wiki/restore' && method === 'POST') {
+    return reply({ ok: true })
+  }
   if (path === '/wiki/compact' && method === 'POST') {
     return reply({ ok: true, matched: 9, compacted: body.yes ? 9 : 0, archived_id: body.yes ? 'arch-01' : '', dry_run: !body.yes, sample: ['old turn'] })
   }
@@ -334,7 +367,7 @@ globalThis.document = { activeElement: null, body: {}, contains: () => false, qu
 
 const clientSource = readFileSync(join(HERE, 'client.cjs'), 'utf8')
 new Function('require', 'module', 'exports', clientSource)(require, { exports: {} }, {})
-check('client.cjs loaded into smoke harness', Boolean(exported && exported.Settings && exported.GraphView))
+check('client.cjs loaded into smoke harness', Boolean(exported && exported.Settings && exported.GraphView && exported.WikiView))
 
 // --- 1. Settings interactive smoke (automation + storage) --------------
 try {
@@ -356,20 +389,23 @@ try {
   await flush(20)
 
   const switches = findAll(harness.tree(), (n) => n.type === 'button' && n.props.role === 'switch')
-  // Expected order in automation tab: autoCapture, autoAgentNote, wikiDistill, autoInject, preStepRecall
-  check('Automation tab renders all 5 toggle switches', switches.length === 5, switches.length)
-  if (switches.length === 5) {
-    check('wikiDistill, autoInject, preStepRecall default to checked',
+  // Expected order in automation tab: autoCapture, autoAgentNote, wikiDistill, wikiReconcile, autoInject, preStepRecall
+  check('Automation tab renders all 6 toggle switches', switches.length === 6, switches.length)
+  if (switches.length === 6) {
+    check('wikiDistill, wikiReconcile, autoInject, preStepRecall default to checked',
       switches[2].props['aria-checked'] === 'true'
         && switches[3].props['aria-checked'] === 'true'
-        && switches[4].props['aria-checked'] === 'true')
+        && switches[4].props['aria-checked'] === 'true'
+        && switches[5].props['aria-checked'] === 'true')
     switches[2].props.onClick()
     switches[3].props.onClick()
     switches[4].props.onClick()
+    switches[5].props.onClick()
     await flush(30)
     const postSettings = requests.filter((r) => r.method === 'POST' && r.path === '/settings')
-    check('toggling 3 automation switches posts wikiDistill/autoInject/preStepRecall',
+    check('toggling 4 automation switches posts wikiDistill/wikiReconcile/autoInject/preStepRecall',
       postSettings.some((r) => r.body.wikiDistill === false)
+        && postSettings.some((r) => r.body.wikiReconcile === false)
         && postSettings.some((r) => r.body.autoInject === false)
         && postSettings.some((r) => r.body.preStepRecall === false),
       postSettings)
@@ -433,8 +469,8 @@ try {
     onOpenDrawer() {},
   })
   await flush(30)
-  const svgs = findAll(harness.tree(), (n) => n.type === 'svg')
-  check('GraphView renders SVG graph cleanly', svgs.length > 0 && requests.some((r) => r.path.startsWith('/wiki/graph/all')))
+  const canvases = findAll(harness.tree(), (n) => n.type === 'canvas')
+  check('GraphView renders Canvas graph cleanly', canvases.length > 0 && requests.some((r) => r.path.startsWith('/wiki/graph/all')))
   const cfgBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('配置'))[0]
   if (cfgBtn) {
     cfgBtn.props.onClick()
@@ -455,6 +491,7 @@ try {
 // --- 3. Other exported views mount cleanly -------------------------------
 for (const [label, Comp, props] of [
   ['MemoryPanel', exported.MemoryPanel, {}],
+  ['WikiView', exported.WikiView, { projects: ['demo'], initialProject: 'demo', onClose() {}, onSaved() {}, onOpenGraph() {} }],
   ['AddDialog', exported.AddDialog, { projects: ['demo'], currentSession: 'sess-ui-1', onSaved() {}, onClose() {} }],
   ['PageView', exported.PageView, { id: 'm1', onClose() {}, onOpenGraph() {} }],
   ['TranscriptView', exported.TranscriptView, { memoryId: '', onClose() {} }],
@@ -468,6 +505,20 @@ for (const [label, Comp, props] of [
   } catch (error) {
     check(label + ' mounts and renders without error', false, String(error && error.stack ? error.stack : error))
   }
+}
+
+// --- 4. mem0 backend hides Graph & Wiki buttons --------------------------
+try {
+  apiState.storage.backend = 'mem0'
+  harness.mount(exported.MemoryPanel, {})
+  await flush(30)
+  const btns = findAll(harness.tree(), (n) => n.type === 'button').map((n) => textOf(n))
+  check('mem0 backend hides 图谱 and 百科 buttons in MemoryPanel',
+    !btns.includes('图谱') && !btns.includes('百科'), btns)
+  harness.unmount()
+  apiState.storage.backend = 'wiki'
+} catch (error) {
+  check('mem0 backend gating test throws no errors', false, String(error))
 }
 
 console.log('')

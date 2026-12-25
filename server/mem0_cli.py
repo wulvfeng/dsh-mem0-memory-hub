@@ -154,6 +154,10 @@ def _rows(user, project="", scope="all", about="all", contains="", limit=1000, s
                 "scope": md.get("scope") or "project",
                 "about": md.get("about") or "user",
                 "session": md.get("session_id") or md.get("session") or "",
+                "kind": md.get("kind") or "fact",
+                "status": md.get("status") or "active",
+                "superseded_by": md.get("superseded_by") or "",
+                "title": md.get("title") or "",
                 "created_at": item.get("created_at"),
             })
         return out
@@ -173,6 +177,8 @@ def _rows(user, project="", scope="all", about="all", contains="", limit=1000, s
             continue
         hits.append(item)
     hits.sort(key=lambda i: str(i.get("created_at") or ""), reverse=True)
+    scope_rank = {"global": 0, "project": 1, "session": 2}
+    hits.sort(key=lambda i: scope_rank.get(_meta(i).get("scope") or "project", 2))
     hits = hits[:limit]
     return [{
         "id": item.get("id"),
@@ -208,7 +214,7 @@ def panel_payload(user: str, attempts: int = 2) -> dict:
     now = time.monotonic()
     if _PANEL_MEM_CACHE["payload"] is not None and _PANEL_MEM_CACHE["user"] == user and now - _PANEL_MEM_CACHE["at"] < 5.0:
         return _PANEL_MEM_CACHE["payload"]
-    rows = _rows(user, limit=1000, attempts=attempts)
+    rows = _rows(user, limit=5000, attempts=attempts)
     counts = {}
     projects = {}
     for row in rows:

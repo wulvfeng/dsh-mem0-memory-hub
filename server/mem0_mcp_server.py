@@ -1045,6 +1045,21 @@ def _wiki_distill_enabled() -> bool:
     return True if val is None else bool(val)
 
 
+def _wiki_reconcile_enabled() -> bool:
+    env = str(os.environ.get("MEM0_WIKI_RECONCILE", "") or "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return True
+    val = _dsh_settings().get("wikiReconcile", True)
+    return True if val is None else bool(val)
+
+
+def _wiki_topics():
+    import wiki_topics
+    return wiki_topics
+
+
 def _parse_distill_json(text: str) -> dict | None:
     raw = str(text or "").strip()
     if not raw:
@@ -1205,16 +1220,19 @@ def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
                         f_extra["turn"] = str(meta.get("turn"))
                     if f_tags:
                         f_extra["tags"] = f_tags
-                    stored = wiki.write_memory(
+                    rec = _wiki_topics().reconcile_and_write(
                         f_text,
                         scope=scope or ("project" if proj else "session"),
                         project=proj,
                         session=sid,
                         about=f_about,
                         source=str(meta.get("source") or ""),
+                        tags=f_tags,
                         extra=f_extra,
+                        enabled=_wiki_reconcile_enabled(),
                     )
-                    stored_items.append(_wiki_item(stored))
+                    if rec.get("stored") is not None:
+                        stored_items.append(_wiki_item(rec["stored"]))
                 return _json({
                     "ok": True, "distilled": True,
                     "session_id": sid or None, "project": proj or None,
@@ -1895,10 +1913,29 @@ def _format_capped_block(header: str, items: list[dict], max_chars: int, max_ite
 
 
 def snapshot_context(session: str = "", project: str = "") -> dict:
-    """Global (<=8) + current project (<=6) snapshot within a 900-char hard cap."""
+    """Session-start snapshot: prefers compiled global/project index.md when present, else top facts (<=900 chars)."""
     _sid = current_session(session)
     proj = current_project(project)
     if storage_backend() == "wiki":
+        wt = _wiki_topics()
+        g_idx = wt.read_index_md("global", "")
+        p_idx = wt.read_index_md("project", proj) if proj else ""
+        idx_parts = []
+        if g_idx:
+            idx_parts.append(g_idx)
+        if p_idx:
+            idx_parts.append(p_idx)
+        if idx_parts:
+            combined_idx = "\n\n".join(idx_parts)
+            header = "[memory snapshot]\n"
+            max_body = 900 - len(header)
+            if len(combined_idx) > max_body:
+                combined_idx = combined_idx[:max_body - 1].rstrip() + "…"
+            # Return topic ids so pre-step recall avoids immediately duplicating the same index items.
+            t_ids = [t["id"] for t in (wt.list_topics(scope="global").get("topics") or [])]
+            if proj:
+                t_ids += [t["id"] for t in (wt.list_topics(scope="project", project=proj).get("topics") or [])]
+            return {"ok": True, "text": header + combined_idx, "ids": t_ids, "source": "index_md"}
         rows = _wiki().top_snapshot(project=proj, global_limit=8, project_limit=6)
     else:
         g_doc = json.loads(list_all(limit=8, scope="global", session=_sid, project=""))
@@ -2160,6 +2197,187 @@ def start_vector_backfill(limit: int = 0, batch_size: int = 24, sync: bool = Fal
 
     threading.Thread(target=_runner, daemon=True, name="mem0-wiki-vec-backfill").start()
     return {"ok": True, "stats": _wiki().vector_stats(), **snap}
+
+
+_LINT_LOCK = threading.Lock()
+_LINT_CANCEL = threading.Event()
+_LINT_STATE: dict = {
+    "running": False,
+    "done": False,
+    "scanned_memories": 0,
+    "total_groups": 0,
+    "scanned_groups": 0,
+    "issues_count": 0,
+    "issues": [],
+    "error": "",
+    "started_at": 0.0,
+    "finished_at": 0.0,
+}
+
+
+def lint_job_status() -> dict:
+    with _LINT_LOCK:
+        return {"ok": True, **dict(_LINT_STATE)}
+
+
+def start_lint_job(project: str = "", scope: str = "", limit: int = 120, sync: bool = False) -> dict:
+    if storage_backend() != "wiki":
+        return {"ok": False, "error": "仅 Markdown LLM Wiki 后端支持知识体检"}
+    if sync:
+        return _wiki_topics().lint_memories(project=project, scope=scope, limit=limit)
+    with _LINT_LOCK:
+        if _LINT_STATE.get("running"):
+            return {"ok": True, "already_running": True, **dict(_LINT_STATE)}
+        _LINT_CANCEL.clear()
+        _LINT_STATE.update({
+            "running": True,
+            "done": False,
+            "scanned_memories": 0,
+            "total_groups": 0,
+            "scanned_groups": 0,
+            "issues_count": 0,
+            "issues": [],
+            "error": "",
+            "started_at": time.time(),
+            "finished_at": 0.0,
+        })
+        snap = dict(_LINT_STATE)
+
+    def _on_prog(p: dict) -> None:
+        with _LINT_LOCK:
+            for k in ("total_groups", "scanned_groups", "issues_count"):
+                if k in p:
+                    _LINT_STATE[k] = int(p[k])
+
+    def _runner() -> None:
+        try:
+            res = _wiki_topics().lint_memories(
+                project=project, scope=scope, limit=limit,
+                progress_cb=_on_prog, cancel_event=_LINT_CANCEL,
+            )
+            with _LINT_LOCK:
+                _LINT_STATE.update({
+                    "running": False,
+                    "done": True,
+                    "scanned_memories": int(res.get("scanned_memories") or 0),
+                    "scanned_groups": int(res.get("scanned_groups") or 0),
+                    "issues_count": len(res.get("issues") or []),
+                    "issues": res.get("issues") or [],
+                    "error": "" if res.get("ok") else str(res.get("error") or "lint failed"),
+                    "finished_at": time.time(),
+                })
+        except Exception as exc:
+            with _LINT_LOCK:
+                _LINT_STATE.update({
+                    "running": False,
+                    "done": False,
+                    "error": type(exc).__name__ + ": " + str(exc),
+                    "finished_at": time.time(),
+                })
+
+    threading.Thread(target=_runner, daemon=True, name="mem0-wiki-lint").start()
+    return {"ok": True, **snap}
+
+
+_TOPIC_LOCK = threading.Lock()
+_TOPIC_CANCEL = threading.Event()
+_TOPIC_STATE: dict = {
+    "running": False,
+    "done": False,
+    "scope": "",
+    "project": "",
+    "stage": "",
+    "facts": 0,
+    "compiled": 0,
+    "total_topics": 0,
+    "current": "",
+    "topics": [],
+    "error": "",
+    "started_at": 0.0,
+    "finished_at": 0.0,
+}
+
+
+def topic_compile_status() -> dict:
+    with _TOPIC_LOCK:
+        return {"ok": True, **dict(_TOPIC_STATE)}
+
+
+def start_topic_compile(scope: str = "project", project: str = "", max_topics: int = 6,
+                        sync: bool = False, on_done=None) -> dict:
+    if storage_backend() != "wiki":
+        return {"ok": False, "error": "仅 Markdown LLM Wiki 后端支持主题百科编译"}
+    if sync:
+        res = _wiki_topics().compile_topics(scope=scope, project=project, max_topics=max_topics)
+        if res.get("ok") and callable(on_done):
+            try:
+                on_done()
+            except Exception:
+                pass
+        return res
+    with _TOPIC_LOCK:
+        if _TOPIC_STATE.get("running"):
+            return {"ok": True, "already_running": True, **dict(_TOPIC_STATE)}
+        _TOPIC_CANCEL.clear()
+        _TOPIC_STATE.update({
+            "running": True,
+            "done": False,
+            "scope": str(scope or "project"),
+            "project": str(project or ""),
+            "stage": "starting",
+            "facts": 0,
+            "compiled": 0,
+            "total_topics": 0,
+            "current": "",
+            "topics": [],
+            "error": "",
+            "started_at": time.time(),
+            "finished_at": 0.0,
+        })
+        snap = dict(_TOPIC_STATE)
+
+    def _on_prog(p: dict) -> None:
+        with _TOPIC_LOCK:
+            for k in ("stage", "current"):
+                if k in p:
+                    _TOPIC_STATE[k] = str(p[k])
+            for k in ("facts", "compiled", "total_topics"):
+                if k in p:
+                    _TOPIC_STATE[k] = int(p[k])
+
+    def _runner() -> None:
+        try:
+            res = _wiki_topics().compile_topics(
+                scope=scope, project=project, max_topics=max_topics,
+                progress_cb=_on_prog, cancel_event=_TOPIC_CANCEL,
+            )
+            with _TOPIC_LOCK:
+                _TOPIC_STATE.update({
+                    "running": False,
+                    "done": bool(res.get("ok")),
+                    "stage": "done" if res.get("ok") else "error",
+                    "compiled": int(res.get("compiled") or 0),
+                    "topics": res.get("topics") or [],
+                    "error": "" if res.get("ok") else str(res.get("error") or "compile failed"),
+                    "finished_at": time.time(),
+                })
+            if res.get("ok") and callable(on_done):
+                try:
+                    on_done()
+                except Exception:
+                    pass
+        except Exception as exc:
+            with _TOPIC_LOCK:
+                _TOPIC_STATE.update({
+                    "running": False,
+                    "done": False,
+                    "stage": "error",
+                    "error": type(exc).__name__ + ": " + str(exc),
+                    "finished_at": time.time(),
+                })
+
+    threading.Thread(target=_runner, daemon=True, name="mem0-wiki-topics").start()
+    return {"ok": True, **snap}
 
 
 def wiki_compact(days: int = 30, yes: bool = False) -> dict:
@@ -2470,6 +2688,25 @@ def _start_http_api() -> int:
                     return self._send(200, enrich_job_status())
                 if parsed.path == "/wiki/vectors/status":
                     return self._send(200, vector_backfill_status())
+                if parsed.path == "/wiki/lint/status":
+                    return self._send(200, lint_job_status())
+                if parsed.path == "/wiki/topics":
+                    if storage_backend() != "wiki":
+                        return self._send(200, {"ok": False, "error": "仅 Markdown LLM Wiki 后端支持主题百科"})
+                    return self._send(200, _wiki_topics().list_topics(
+                        scope=(params.get("scope") or [""])[0],
+                        project=(params.get("project") or [""])[0],
+                    ))
+                if parsed.path == "/wiki/topics/status":
+                    return self._send(200, topic_compile_status())
+                if parsed.path == "/wiki/log":
+                    if storage_backend() != "wiki":
+                        return self._send(200, {"ok": False, "error": "仅 Markdown LLM Wiki 后端支持演进日志"})
+                    return self._send(200, _wiki_topics().read_log(
+                        scope=(params.get("scope") or ["global"])[0],
+                        project=(params.get("project") or [""])[0],
+                        limit=_int_param(params, "limit", 80),
+                    ))
                 if parsed.path == "/wiki/page":
                     return self._send(200, wiki_page((params.get("id") or [""])[0]))
                 if parsed.path == "/wiki/graph":
@@ -2600,6 +2837,61 @@ def _start_http_api() -> int:
                         sync=bool(payload.get("sync")),
                     )
                     return self._send(200, out)
+                if parsed.path == "/wiki/lint/start":
+                    out = start_lint_job(
+                        project=str(payload.get("project") or ""),
+                        scope=str(payload.get("scope") or ""),
+                        limit=int(payload.get("limit") or 120),
+                        sync=bool(payload.get("sync")),
+                    )
+                    return self._send(200, out)
+                if parsed.path == "/wiki/lint/apply":
+                    if storage_backend() != "wiki":
+                        return self._send(200, {"ok": False, "error": "仅 Markdown LLM Wiki 后端支持知识体检"})
+                    out = _wiki_topics().apply_lint(payload.get("items") or [])
+                    if out.get("ok") and out.get("applied"):
+                        cli._invalidate_panel_cache()
+                    return self._send(200, out)
+                if parsed.path == "/wiki/topics/compile":
+                    out = start_topic_compile(
+                        scope=str(payload.get("scope") or "project"),
+                        project=str(payload.get("project") or ""),
+                        max_topics=int(payload.get("max_topics") or 6),
+                        sync=bool(payload.get("sync")),
+                        on_done=cli._invalidate_panel_cache,
+                    )
+                    return self._send(200, out)
+                if parsed.path == "/wiki/topics/save":
+                    if storage_backend() != "wiki":
+                        return self._send(200, {"ok": False, "error": "仅 Markdown LLM Wiki 后端支持主题百科"})
+                    out = _wiki_topics().save_topic_page(
+                        str(payload.get("id") or ""),
+                        title=payload.get("title"),
+                        body=str(payload.get("body") or ""),
+                        tags=payload.get("tags"),
+                    )
+                    if out.get("ok"):
+                        cli._invalidate_panel_cache()
+                    return self._send(200, out)
+                if parsed.path == "/wiki/promote/suggest":
+                    if storage_backend() != "wiki":
+                        return self._send(200, {"ok": False, "error": "仅 Markdown LLM Wiki 后端支持会话晋升建议"})
+                    out = _wiki_topics().suggest_promotions(
+                        project=str(payload.get("project") or ""),
+                        session=str(payload.get("session") or ""),
+                        limit=int(payload.get("limit") or 30),
+                    )
+                    return self._send(200, out)
+                if parsed.path == "/wiki/promote/apply":
+                    if storage_backend() != "wiki":
+                        return self._send(200, {"ok": False, "error": "仅 Markdown LLM Wiki 后端支持会话晋升"})
+                    out = _wiki_topics().apply_promotions(
+                        payload.get("items") or [],
+                        reconcile=_wiki_reconcile_enabled(),
+                    )
+                    if out.get("ok") and out.get("promoted"):
+                        cli._invalidate_panel_cache()
+                    return self._send(200, out)
                 if parsed.path == "/wiki/compact":
                     days_val = 30 if payload.get("days") is None else int(payload.get("days"))
                     out = wiki_compact(
@@ -2632,7 +2924,7 @@ def _start_http_api() -> int:
                         return self._send(code, updated)
                     items = (updated.get("result") or {}).get("results") or [{}]
                     meta_doc = items[0].get("metadata") or {}
-                    cache_patch = {k: meta_doc.get(k) for k in ("scope", "project", "about", "source") if k in meta_doc}
+                    cache_patch = {k: meta_doc.get(k) for k in ("scope", "project", "about", "source", "kind", "status", "superseded_by", "title") if k in meta_doc}
                     if payload.get("text"):
                         cache_patch["memory"] = str(payload.get("text"))
                     if cache_patch:

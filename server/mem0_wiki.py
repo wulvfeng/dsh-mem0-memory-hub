@@ -212,9 +212,10 @@ def _find_path(memory_id: str) -> str:
     stem = str(memory_id) + ".md"
     for scope in SCOPES:
         if scope == "global":
-            candidate = os.path.join(base, "global", stem)
-            if os.path.isfile(candidate):
-                return candidate
+            for sub in ("", "topics"):
+                candidate = os.path.join(base, "global", sub, stem) if sub else os.path.join(base, "global", stem)
+                if os.path.isfile(candidate):
+                    return candidate
             continue
         top = os.path.join(base, scope)
         if not os.path.isdir(top):
@@ -225,9 +226,10 @@ def _find_path(memory_id: str) -> str:
             except OSError:
                 continue
             for bucket in buckets:
-                candidate = os.path.join(top, bucket, stem)
-                if os.path.isfile(candidate):
-                    return candidate
+                for sub in ("", "topics"):
+                    candidate = os.path.join(top, bucket, sub, stem) if sub else os.path.join(top, bucket, stem)
+                    if os.path.isfile(candidate):
+                        return candidate
             continue
         try:
             buckets = os.listdir(top)
@@ -399,6 +401,10 @@ def _connect() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    # Keep SQLite temp sort tables in RAM: Windows Low-IL sandboxed Python
+    # processes cannot create temp files in Medium-IL %TEMP%, which made large
+    # ORDER BY queries fail with 'unable to open database file'.
+    conn.execute("PRAGMA temp_store=MEMORY")
     _ensure_schema(conn)
     return conn
 
@@ -421,7 +427,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             strength    REAL NOT NULL DEFAULT 1.0,
             last_hit    REAL NOT NULL DEFAULT 0,
             turn        TEXT NOT NULL DEFAULT '',
-            tags        TEXT NOT NULL DEFAULT ''
+            tags        TEXT NOT NULL DEFAULT '',
+            kind        TEXT NOT NULL DEFAULT 'fact',
+            status      TEXT NOT NULL DEFAULT 'active',
+            superseded_by TEXT NOT NULL DEFAULT '',
+            title       TEXT NOT NULL DEFAULT ''
         )
         """
     )
@@ -430,9 +440,16 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # sync_index only re-reads files whose mtime changed - so an existing vault
     # would keep losing turn/tags forever. The backfill below repairs that.
     added = False
-    for column in ("turn", "tags"):
+    for column, default_sql in (
+        ("turn", "''"),
+        ("tags", "''"),
+        ("kind", "'fact'"),
+        ("status", "'active'"),
+        ("superseded_by", "''"),
+        ("title", "''"),
+    ):
         try:
-            conn.execute("ALTER TABLE memories ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''")
+            conn.execute(f"ALTER TABLE memories ADD COLUMN {column} TEXT NOT NULL DEFAULT {default_sql}")
             added = True
         except sqlite3.OperationalError:
             pass
@@ -495,6 +512,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         )
     conn.execute("CREATE INDEX IF NOT EXISTS turns_session ON turns(session)")
     conn.execute("CREATE INDEX IF NOT EXISTS turns_created ON turns(created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS memories_scope_created ON memories(scope, created_at DESC)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS vectors (
@@ -576,7 +594,7 @@ def _resolve_target(conn: sqlite3.Connection, target: str, self_id: str = "",
         return str(ordered[0]["id"]) if ordered else ""
 
     if _valid_id(target):
-        params = [target]
+        params = [target] + list(vis_params)
         sql = "SELECT id, scope FROM memories WHERE id = ?" + vis_sql
         if exclude:
             sql += " AND id != ?"
@@ -584,6 +602,15 @@ def _resolve_target(conn: sqlite3.Connection, target: str, self_id: str = "",
         row = conn.execute(sql, params).fetchone()
         if row is not None:
             return str(row["id"])
+    # Match topic page titles exactly so [[主题标题]] always resolves cleanly.
+    t_params = [target] + list(vis_params)
+    t_sql = "SELECT id, scope FROM memories WHERE title = ? AND title != '' AND COALESCE(status, 'active') != 'superseded'" + vis_sql
+    if exclude:
+        t_sql += " AND id != ?"
+        t_params.append(exclude)
+    t_rows = conn.execute(t_sql, t_params).fetchall()
+    if t_rows:
+        return _best(t_rows)
     params = [target] + vis_params
     sql = "SELECT id, scope FROM memories WHERE body = ?" + vis_sql
     if exclude:
@@ -673,8 +700,14 @@ def backfill_frontmatter_columns(conn: sqlite3.Connection) -> int:
         tags = _normalize_tags(meta.get("tags"))
         tag_text = ",".join(tags)
         turn = str(meta.get("turn") or "")
-        conn.execute("UPDATE memories SET turn = ?, tags = ? WHERE id = ?",
-                     (turn, tag_text, str(row["id"])))
+        kind = str(meta.get("kind") or ("topic" if (os.sep + "topics" + os.sep) in path else "fact"))
+        status = str(meta.get("status") or "active")
+        superseded_by = str(meta.get("superseded_by") or "")
+        title = str(meta.get("title") or "")
+        conn.execute(
+            "UPDATE memories SET turn = ?, tags = ?, kind = ?, status = ?, superseded_by = ?, title = ? WHERE id = ?",
+            (turn, tag_text, kind, status, superseded_by, title, str(row["id"])),
+        )
         updated += 1
     if updated:
         conn.commit()
@@ -694,14 +727,17 @@ def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: f
     conn.execute(
         """
         INSERT INTO memories (id, path, scope, project, session, about, body, source,
-                              created_at, updated_at, mtime, turn, tags)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              created_at, updated_at, mtime, turn, tags,
+                              kind, status, superseded_by, title)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             path=excluded.path, scope=excluded.scope, project=excluded.project,
             session=excluded.session, about=excluded.about, body=excluded.body,
             source=excluded.source, created_at=excluded.created_at,
             updated_at=excluded.updated_at, mtime=excluded.mtime,
-            turn=excluded.turn, tags=excluded.tags
+            turn=excluded.turn, tags=excluded.tags,
+            kind=excluded.kind, status=excluded.status,
+            superseded_by=excluded.superseded_by, title=excluded.title
         """,
         (
             memory_id,
@@ -717,6 +753,10 @@ def _upsert(conn: sqlite3.Connection, meta: dict, body: str, path: str, mtime: f
             mtime,
             str(meta.get("turn") or ""),
             tag_text,
+            str(meta.get("kind") or ("topic" if (os.sep + "topics" + os.sep) in path else "fact")),
+            str(meta.get("status") or "active"),
+            str(meta.get("superseded_by") or ""),
+            str(meta.get("title") or ""),
         ),
     )
     # If a memory changed bucket/project, incoming links may no longer be
@@ -755,6 +795,9 @@ def _all_files() -> list[tuple[str, str, float]]:
     for dirpath, _dirnames, filenames in os.walk(base):
         for name in filenames:
             if not name.endswith(".md"):
+                continue
+            low_name = name.lower()
+            if low_name in ("index.md", "log.md", "schema.md"):
                 continue
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, base)
@@ -990,6 +1033,8 @@ def write_memory(text: str, scope: str, project: str, session: str, about: str,
     if scope == "global":
         meta["project"] = ""
     directory = _dir_for(scope, str(meta.get("project") or ""), session)
+    if str(meta.get("kind") or "fact") == "topic" and scope in ("global", "project"):
+        directory = os.path.join(directory, "topics")
     with _WRITE_LOCK, _file_lock(_db_path()):
         path = os.path.join(directory, meta["id"] + ".md")
         _atomic_write(path, render_markdown(meta, body))
@@ -1035,6 +1080,22 @@ def update_memory(memory_id: str, text: str | None = None, patch: dict | None = 
         if requested_scope and requested_scope not in SCOPES:
             raise ValueError("invalid scope: " + requested_scope)
         for key, value in patch.items():
+            if key in ("status", "superseded_by", "kind", "title"):
+                if value is None:
+                    continue
+                if key == "status":
+                    st_val = str(value).strip().lower()
+                    if st_val in ("active", "superseded"):
+                        meta["status"] = st_val
+                        if st_val == "active":
+                            meta["superseded_by"] = ""
+                elif key == "kind":
+                    kd_val = str(value).strip().lower()
+                    if kd_val in ("fact", "topic"):
+                        meta["kind"] = kd_val
+                else:
+                    meta[key] = str(value)
+                continue
             if value in (None, ""):
                 continue
             if key == "tags":
@@ -1064,6 +1125,8 @@ def update_memory(memory_id: str, text: str | None = None, patch: dict | None = 
             meta["project"] = ""
         meta["updated_at"] = _now()
         target_dir = _dir_for(str(meta["scope"]), str(meta.get("project") or ""), session)
+        if str(meta.get("kind") or "fact") == "topic" and str(meta["scope"]) in ("global", "project"):
+            target_dir = os.path.join(target_dir, "topics")
         new_path = os.path.join(target_dir, str(meta["id"]) + ".md")
         moved = os.path.abspath(new_path) != os.path.abspath(current["path"])
         _atomic_write(new_path, render_markdown(meta, body))
@@ -1118,7 +1181,7 @@ def find_by_text(text: str, session: str, project: str, about: str = "") -> dict
     conn = _connect()
     try:
         sql = (
-            "SELECT id, body FROM memories WHERE body = ? AND ("
+            "SELECT id, body FROM memories WHERE body = ? AND COALESCE(status, 'active') != 'superseded' AND ("
             " (scope = 'global') OR (scope = 'project' AND project = ?) OR"
             " (scope = 'session' AND project = ? AND session = ?))"
         )
@@ -1203,13 +1266,23 @@ def _row_to_result(row, score: float | None = None) -> dict:
     keys = row.keys() if hasattr(row, "keys") else ()
     turn = str(row["turn"] or "") if "turn" in keys else ""
     tag_text = str(row["tags"] or "") if "tags" in keys else ""
+    kind = str(row["kind"] or "fact") if "kind" in keys else "fact"
+    status = str(row["status"] or "active") if "status" in keys else "active"
+    superseded_by = str(row["superseded_by"] or "") if "superseded_by" in keys else ""
+    title = str(row["title"] or "") if "title" in keys else ""
     metadata = {
         "scope": row["scope"],
         "project": row["project"],
         "session_id": row["session"],
         "about": row["about"],
         "source": row["source"],
+        "kind": kind,
+        "status": status,
     }
+    if superseded_by:
+        metadata["superseded_by"] = superseded_by
+    if title:
+        metadata["title"] = title
     # turn and tags live in the frontmatter; surfacing them here is what makes
     # an export/import round trip able to restore them.
     if turn:
@@ -1782,7 +1855,8 @@ def _apply_strength(items: list[dict]) -> None:
 
 
 def search(query: str, scope: str, project: str, session: str, limit: int = 5,
-           about: str = "", foreign_project: bool = False, remember: bool = True) -> list[dict]:
+           about: str = "", foreign_project: bool = False, remember: bool = True,
+           include_superseded: bool = False) -> list[dict]:
     """Multi-strategy recall: keyword + wikilink graph + temporal, RRF-fused.
 
     Every result carries ``via`` (which strategies surfaced it) and
@@ -1795,7 +1869,7 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
         return []
     use_hybrid = hybrid_vector_enabled()
     cache_key = ("search", str(query), scope, project or "", session or "", int(limit),
-                 about or "", bool(foreign_project), bool(remember), use_hybrid)
+                 about or "", bool(foreign_project), bool(remember), use_hybrid, bool(include_superseded))
     cached = _SEARCH_CACHE.get(cache_key)
     if cached is not None:
         _CACHE_HITS["count"] += 1
@@ -1809,6 +1883,8 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
         return items
     _CACHE_MISSES["count"] += 1
     where, params = _build_where(filters, about, project)
+    if not include_superseded:
+        where = "(" + where + ") AND COALESCE(status, 'active') != 'superseded'"
     conn = _connect()
     try:
         pool = max(limit * 4, 20)
@@ -1858,6 +1934,10 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
                    for item in ranked]
     _SEARCH_CACHE.put(cache_key, cache_items)
     _apply_strength(ranked)
+    # Topic wiki pages synthesize many facts; give them a modest authority lift over raw fragments.
+    for item in ranked:
+        if (item.get("metadata") or {}).get("kind") == "topic":
+            item["score"] = round(float(item.get("score") or 0.0) * 1.25, 4)
     # Rank by the strength-adjusted score so a repeatedly used memory wins ties.
     ranked.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
     if remember and ranked:
@@ -1866,12 +1946,15 @@ def search(query: str, scope: str, project: str, session: str, limit: int = 5,
 
 
 def list_recent(scope: str, project: str, session: str, limit: int = 50,
-                about: str = "", foreign_project: bool = False) -> list[dict]:
+                about: str = "", foreign_project: bool = False,
+                include_superseded: bool = False) -> list[dict]:
     sync_index()
     filters = _filters_for(scope, project, session, foreign_project)
     if not filters:
         return []
     where, params = _build_where(filters, about, project)
+    if not include_superseded:
+        where = "(" + where + ") AND COALESCE(status, 'active') != 'superseded'"
     conn = _connect()
     try:
         rows = conn.execute(
@@ -1929,7 +2012,7 @@ def list_everything(limit: int = 5000, contains: str = "", scope: str = "", abou
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT * FROM memories" + where + " ORDER BY created_at DESC LIMIT ?",
+            "SELECT * FROM memories" + where + " ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'project' THEN 1 ELSE 2 END, created_at DESC LIMIT ?",
             params + [max(1, int(limit))],
         ).fetchall()
     finally:
@@ -2036,7 +2119,7 @@ def graph_overview(
     focus_id = str(focus_id or "").strip()
     conn = _connect()
     try:
-        clauses: list[str] = []
+        clauses: list[str] = ["COALESCE(status, 'active') != 'superseded'"]
         params: list = []
         if project:
             clauses.append("(project = ? OR scope = 'global')")
@@ -2050,8 +2133,8 @@ def graph_overview(
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         total = conn.execute("SELECT COUNT(*) AS n FROM memories " + where, params).fetchone()["n"]
         all_rows = conn.execute(
-            "SELECT id, scope, project, session, about, body, source, tags, strength, created_at, updated_at "
-            "FROM memories " + where + " ORDER BY strength DESC, updated_at DESC",
+            "SELECT id, scope, project, session, about, body, source, tags, strength, created_at, updated_at, kind, title "
+            "FROM memories " + where + " ORDER BY CASE WHEN kind = 'topic' THEN 0 ELSE 1 END, strength DESC, updated_at DESC",
             params,
         ).fetchall()
         link_rows = conn.execute(
@@ -2243,10 +2326,14 @@ def graph_overview(
         raw_tags = str(row["tags"] or "").strip()
         tags = _parse_tag_list("[" + raw_tags + "]") if raw_tags else []
         body = str(row["body"] or "")
+        is_topic = str(row["kind"] or "fact") == "topic"
+        row_title = str(row["title"] or "").strip()
         nodes.append({
             "id": mid,
             "kind": "memory",
-            "label": _short_label(body),
+            "isTopic": is_topic,
+            "title": row_title,
+            "label": (row_title if is_topic and row_title else _short_label(body)),
             "memory": body,
             "scope": str(row["scope"] or "project"),
             "project": str(row["project"] or ""),
@@ -2894,15 +2981,15 @@ def top_snapshot(project: str = "", global_limit: int = 8, project_limit: int = 
     conn = _connect()
     try:
         g_rows = conn.execute(
-            "SELECT * FROM memories WHERE scope = 'global' "
-            "ORDER BY strength DESC, updated_at DESC, created_at DESC LIMIT ?",
+            "SELECT * FROM memories WHERE scope = 'global' AND COALESCE(status, 'active') != 'superseded' "
+            "ORDER BY CASE WHEN kind = 'topic' THEN 0 ELSE 1 END, strength DESC, updated_at DESC, created_at DESC LIMIT ?",
             (max(0, int(global_limit)),),
         ).fetchall()
         p_rows = []
         if project:
             p_rows = conn.execute(
-                "SELECT * FROM memories WHERE scope = 'project' AND project = ? "
-                "ORDER BY strength DESC, updated_at DESC, created_at DESC LIMIT ?",
+                "SELECT * FROM memories WHERE scope = 'project' AND project = ? AND COALESCE(status, 'active') != 'superseded' "
+                "ORDER BY CASE WHEN kind = 'topic' THEN 0 ELSE 1 END, strength DESC, updated_at DESC, created_at DESC LIMIT ?",
                 (str(project), max(0, int(project_limit))),
             ).fetchall()
     finally:

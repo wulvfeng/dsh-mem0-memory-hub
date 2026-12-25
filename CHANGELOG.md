@@ -1,5 +1,21 @@
 # 更新日志
 
+## [0.5.0] - 2026-12-25
+
+### 新增（三层适配型 LLM Wiki 架构）
+
+- **状态演进与写入冲突合并（`wikiReconcile`，默认开启）**：`memories` 表与 frontmatter 新增 `kind`（`fact|topic`）、`status`（`active|superseded`）、`superseded_by` 与 `title`（支持旧库热迁移）；自动提炼入库前在同作用域比对相似事实，执行 `ADD / UPDATE / SUPERSEDE / SKIP`，并追加记录到对应 `log.md`，避免过时旧账反噬；默认检索隐藏已过时条目，面板支持「含已过时」切换与一键恢复。
+- **项目级 & 全局级主题百科（`server/wiki_topics.py`）**：支持按 `global` 和每个 `project/<项目>` 独立编译 `topics/*.md`（含跨主题 `[[双链]]` 与来源引用 `[[id]]`）并自动维护 `index.md` 总目录；新会话 `/tools/snapshot` 优先注入已编译 `index.md` 目录概览，`search()` 为主题页提供 `1.25x` 权威加权。
+- **知识体检（Lint）与会话干货晋升（Promote）**：新增 `POST /wiki/lint/start|apply`、`GET /wiki/lint/status`（先扫描报告、确认后非破坏性标为已过时）与 `POST /wiki/promote/suggest|apply`（先生成可勾选建议清单、确认后再合并晋升至项目/全局层）。
+- **侧边栏「百科」视图、`mem0` 隔离与后端切换动效**：顶部新增「百科」弹窗（浏览 `index.md`、阅读/编辑保存主题页、触发编译与查看 `log.md`）；切到 `mem0` 后端时自动隐藏图谱与百科入口并优雅降级；切换 `Markdown LLM Wiki` ↔ `mem0` 增加平滑过渡横幅与脉冲动效。
+
+### 性能与修复
+
+- **知识图谱 Canvas 2D 高性能重构**：将 `GraphView` 由 600–800 个 SVG DOM 节点迁移至单张 HiDPI `<canvas>` 2D + 扁平化 `Float64Array` 物理引擎（`stepForceFlat`）与静默预收敛，消除动画/缩放/拖拽/悬停时的 React 重绘与 `getScreenCTM()` 强制回流（400 节点 + 1,000 边布局约 42 ms），同时将主题百科渲染为双圈枢纽节点。
+- **修复全局记忆在面板中不显示的问题**：`_connect()` 增加 `PRAGMA temp_store=MEMORY` 解决 Windows Low-IL 沙箱下 SQLite 排序写 `%TEMP%` 报 `unable to open database file`（500）的隐患；`list_everything()` 与 `mem0` 列表按 `global → project → session` 优先排序且 `panel_payload` 上限提升至 `5000`，顶部统计栏新增「全局」筛选卡。
+- **修复 `[[20位id]]` 双链解析缺少可见性参数绑定**的问题，并新增按 `[[主题标题]]` 精确解析双链。
+- **测试**：新增 `server/selftest_llmwiki.py`，全量自动化自测扩展至 19 项（10 Python + 9 Node）。
+
 ## [0.4.5] - 2026-12-24
 
 ### 优化与新增

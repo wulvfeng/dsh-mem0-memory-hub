@@ -82,7 +82,7 @@ const S = {
     background: T.accent, color: T.onAccent, fontSize: '12px', fontWeight: 600, cursor: 'pointer',
     boxShadow: '0 1px 2px rgba(0, 0, 0, 0.14)', transition: 'filter .14s ease, transform .1s ease',
   },
-  statRow: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '7px' },
+  statRow: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '6px' },
   statCard: {
     display: 'flex', flexDirection: 'column', gap: '1px', padding: '7px 10px 8px',
     borderRadius: '9px', border: '1px solid ' + T.border, background: T.surface,
@@ -370,6 +370,9 @@ function StyleSheet() {
     '@keyframes mem0-fade-in { from { opacity: 0 } to { opacity: 1 } }',
     '@keyframes mem0-pop-in { from { opacity: 0; transform: translateY(6px) scale(.985) } to { opacity: 1; transform: none } }',
     '@keyframes mem0-slide-in { from { opacity: 0; transform: translateX(14px) } to { opacity: 1; transform: none } }',
+    '@keyframes mem0-backend-pulse { 0% { box-shadow: 0 0 0 0 var(--mem0-accent-line); } 50% { box-shadow: 0 0 0 6px var(--mem0-accent-soft); } 100% { box-shadow: 0 0 0 0 transparent; } }',
+    '.mem0-switch-fx { animation: mem0-pop-in .28s cubic-bezier(.22,1,.36,1); }',
+    '.mem0-backend-banner { animation: mem0-pop-in .26s ease-out, mem0-backend-pulse .85s ease-out; }',
     '@media (prefers-reduced-motion: reduce) {',
     '  * { animation-duration: .01ms !important; transition-duration: .01ms !important; }',
     '}',
@@ -983,9 +986,13 @@ function MemoryRow(props) {
         style: { marginTop: '3px', cursor: 'pointer', accentColor: T.accent, width: '13px', height: '13px', flex: 'none' },
       }),
       h('div', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' } },
-        h('div', { style: S.text }, highlight(row.memory, props.query)),
+        h('div', { style: Object.assign({}, S.text, row.status === 'superseded' ? { textDecoration: 'line-through', color: T.dim } : null) },
+          row.kind === 'topic' && row.title ? h('strong', { style: { color: T.accent, marginRight: '6px' } }, '【百科】' + row.title) : null,
+          highlight(row.memory, props.query)),
         h('div', { style: S.meta },
           h(ScopeChip, { scope: row.scope }),
+          row.kind === 'topic' ? h(Chip, { tone: 'accent' }, '主题页') : null,
+          row.status === 'superseded' ? h(Chip, { tone: 'warn', title: row.superseded_by ? ('已被 ' + row.superseded_by + ' 替代') : '已被更新的事实替代' }, '已过时') : null,
           h('span', null, sourceLabel(row.source)),
           h('span', { style: { opacity: 0.5 } }, '·'),
           h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, String(row.created_at || '').slice(0, 10)),
@@ -994,6 +1001,9 @@ function MemoryRow(props) {
             ? h(Chip, { tone: 'neutral', title: '遗忘曲线强度，越接近 1 越新鲜' }, '强度 ' + row.strength)
             : null)),
       h('div', { style: { display: 'flex', gap: '2px', flex: 'none', alignItems: 'center' } },
+        (row.status === 'superseded' && props.onRestore)
+          ? h(Button, { kind: 'ghost', size: 'xs', icon: 'rotate', title: '恢复为生效记忆', onClick: function () { props.onRestore(row.id) } }, '恢复')
+          : null,
         h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', title: '编辑这条记忆', onClick: function () { props.onEdit(row) } }),
         h(Button, {
           kind: 'ghost', size: 'xs', icon: 'copy', title: '复制内容',
@@ -1640,6 +1650,7 @@ function Settings(props) {
   const [policy, setPolicy] = useState('delete')
   const [autoAgentNote, setAutoAgentNote] = useState(false)
   const [wikiDistill, setWikiDistill] = useState(true)
+  const [wikiReconcile, setWikiReconcile] = useState(true)
   const [autoInject, setAutoInject] = useState(true)
   const [preStepRecall, setPreStepRecall] = useState(true)
   const [enrichBusy, setEnrichBusy] = useState(false)
@@ -1647,6 +1658,14 @@ function Settings(props) {
   const [enrichJob, setEnrichJob] = useState(null)
   const [compactBusy, setCompactBusy] = useState(false)
   const [compactResult, setCompactResult] = useState(null)
+  const [lintJob, setLintJob] = useState(null)
+  const [lintBusy, setLintBusy] = useState(false)
+  const [lintMsg, setLintMsg] = useState('')
+  const [promoteBusy, setPromoteBusy] = useState(false)
+  const [promoteItems, setPromoteItems] = useState(null)
+  const [promoteSelected, setPromoteSelected] = useState({})
+  const [promoteMsg, setPromoteMsg] = useState('')
+  const [switchBanner, setSwitchBanner] = useState(null)
   const [hybridBusy, setHybridBusy] = useState(false)
   const [vecJob, setVecJob] = useState(null)
   const [vecBusy, setVecBusy] = useState(false)
@@ -1747,11 +1766,21 @@ function Settings(props) {
       // path and dependency status come from GET /storage. Merging instead of
       // replacing kept the old fields visible until the refresh lands.
       setStorage(function (prev) { return Object.assign({}, prev || {}, res) })
-      setStorageMsg(backend === 'wiki' ? '已切换到 Markdown 记忆库' : '已切换到 mem0 向量库')
+      const isWiki = backend === 'wiki'
+      setStorageMsg(isWiki ? '已切换到 Markdown LLM Wiki 记忆库' : '已切换到 mem0 向量库（无图谱/百科视图）')
+      setSwitchBanner({
+        backend: backend,
+        ts: Date.now(),
+        title: isWiki ? '已切换至 Markdown LLM Wiki 模式' : '已切换至 mem0 向量检索模式',
+        detail: isWiki
+          ? '已启用：主题百科（index.md / topics）、双链知识图谱、冲突合并与演进日志。'
+          : '已启用：Qdrant 向量语义召回；注意 mem0 模式不含知识图谱与主题百科。',
+      })
+      if (props.onBackendChanged) props.onBackendChanged(backend)
       loadStorage()
       loadEmbed()
     })
-  }, [switching, storage, loadStorage, loadEmbed])
+  }, [switching, storage, loadStorage, loadEmbed, props])
 
   const runMigrate = useCallback(function () {
     setMigrating(true)
@@ -1894,6 +1923,7 @@ function Settings(props) {
       setPolicy(res.policy || 'delete')
       setAutoAgentNote(res.autoAgentNote === true)
       setWikiDistill(res.wikiDistill !== false)
+      setWikiReconcile(res.wikiReconcile !== false)
       setAutoInject(res.autoInject !== false)
       setPreStepRecall(res.preStepRecall !== false)
     })
@@ -2077,7 +2107,88 @@ function Settings(props) {
   useEffect(function () {
     loadEnrichStatus()
     loadVecStatus()
+    get('/wiki/lint/status').then(function (res) { if (res && res.ok) setLintJob(res) })
   }, [loadEnrichStatus, loadVecStatus])
+
+  const startLint = useCallback(function () {
+    if (lintBusy || (lintJob && lintJob.running)) return
+    setLintBusy(true)
+    setLintMsg('')
+    setActionError('')
+    post('/wiki/lint/start', { limit: 160 }).then(function (res) {
+      setLintBusy(false)
+      if (!res || !res.ok) {
+        setActionError('启动知识体检失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      setLintJob(res)
+    })
+  }, [lintBusy, lintJob])
+
+  useEffect(function () {
+    if (!lintJob || !lintJob.running) return
+    const timer = setInterval(function () {
+      get('/wiki/lint/status').then(function (res) {
+        if (res && res.ok) setLintJob(res)
+      })
+    }, 1500)
+    return function () { clearInterval(timer) }
+  }, [lintJob && lintJob.running])
+
+  const applyLintIssues = useCallback(function () {
+    const issues = (lintJob && Array.isArray(lintJob.issues)) ? lintJob.issues : []
+    if (!issues.length || lintBusy) return
+    setLintBusy(true)
+    setActionError('')
+    post('/wiki/lint/apply', { items: issues }).then(function (res) {
+      setLintBusy(false)
+      if (!res || !res.ok) {
+        setActionError('应用体检清理失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      setLintMsg('已将 ' + (res.applied || 0) + ' 条过时/重复记忆标为已过时（可在列表随时恢复）')
+      setLintJob(function (prev) { return prev ? Object.assign({}, prev, { issues: [], issues_count: 0 }) : prev })
+      if (props.onSaved) props.onSaved()
+    })
+  }, [lintJob, lintBusy, props])
+
+  const runPromoteSuggest = useCallback(function () {
+    if (promoteBusy) return
+    setPromoteBusy(true)
+    setPromoteMsg('')
+    setActionError('')
+    post('/wiki/promote/suggest', { project: project === '未命名项目' ? '' : (project || ''), limit: 35 }).then(function (res) {
+      setPromoteBusy(false)
+      if (!res || !res.ok) {
+        setActionError('生成晋升建议失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      const list = Array.isArray(res.suggestions) ? res.suggestions : []
+      setPromoteItems(list)
+      const sel = {}
+      list.forEach(function (it) { if (it && it.id) sel[it.id] = true })
+      setPromoteSelected(sel)
+      if (!list.length) setPromoteMsg('已扫描 ' + (res.scanned || 0) + ' 条会话记忆，暂未发现需晋升条目')
+    })
+  }, [promoteBusy, project])
+
+  const applyPromoteSelected = useCallback(function () {
+    const chosen = (promoteItems || []).filter(function (it) { return it && promoteSelected[it.id] })
+    if (!chosen.length || promoteBusy) return
+    setPromoteBusy(true)
+    setActionError('')
+    post('/wiki/promote/apply', { items: chosen }).then(function (res) {
+      setPromoteBusy(false)
+      if (!res || !res.ok) {
+        setActionError('执行晋升失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      setPromoteMsg('已晋升 ' + (res.promoted || 0) + ' 条高价值记忆到项目/全局层')
+      setPromoteItems(null)
+      setPromoteSelected({})
+      if (props.onSaved) props.onSaved()
+    })
+  }, [promoteItems, promoteSelected, promoteBusy, props])
 
   useEffect(function () {
     if (!enrichJob || !enrichJob.running) return
@@ -2337,6 +2448,10 @@ function Settings(props) {
         hint: '在后台提炼与写入时自动拆解事实并生成主题标签与 [[双链]]。',
       }, h(Toggle, { checked: wikiDistill, onChange: function (v) { toggleGlobalSetting('wikiDistill', v, setWikiDistill, wikiDistill, '自动提炼事实与标签') } })),
       h(SettingRow, {
+        title: '写入时冲突合并与过时替代（wikiReconcile）', icon: 'layers',
+        hint: '新事实入库前比对同域旧记忆，自动执行新增/更新/替代或去重，减少过时冲突。',
+      }, h(Toggle, { checked: wikiReconcile, onChange: function (v) { toggleGlobalSetting('wikiReconcile', v, setWikiReconcile, wikiReconcile, '写入冲突合并') } })),
+      h(SettingRow, {
         title: '新会话自动注入核心记忆（autoInject）', icon: 'globe',
         hint: '创建会话时自动注入全局与当前项目的核心记忆摘要（[memory snapshot]）。',
       }, h(Toggle, { checked: autoInject, onChange: function (v) { toggleGlobalSetting('autoInject', v, setAutoInject, autoInject, '新会话自动注入核心记忆') } })),
@@ -2394,9 +2509,15 @@ function Settings(props) {
       actions: h(Button, { icon: 'broom', onClick: runGc }, gcNotice || '立即清理'),
     }),
     h(Card, {
-      title: '历史库整理',
-      hint: '为旧 wiki 记忆批量补充标签与双链，或把超过 14 天的旧会话流水账归并成摘要页。建议先预览再确认执行。',
+      title: '历史库整理与知识体检（LLM Wiki）',
+      hint: wikiActive
+        ? '补标签、归并旧流水账、检测过时冲突（Lint），或筛选会话干货生成晋升建议清单。'
+        : '当前使用 mem0 向量后端；以下 Wiki 整理与体检工具仅在 Markdown LLM Wiki 后端下可用。',
     },
+      !wikiActive
+        ? h('div', { style: Object.assign({}, S.hint, { padding: '8px 10px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border }) },
+            '提示：mem0 模式没有 Markdown 主题页、知识图谱与 Lint 体检。可在「存储与依赖」一键切回 Markdown LLM Wiki。')
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
       h(SettingRow, {
         title: '批量补标签', icon: 'link',
         hint: (enrichJob && enrichJob.running)
@@ -2433,20 +2554,81 @@ function Settings(props) {
       (compactResult && Array.isArray(compactResult.sample) && compactResult.sample.length)
         ? h('div', { style: Object.assign({}, S.hint, { padding: '7px 10px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border }) },
             '样例：' + compactResult.sample.slice(0, 3).map(function (s) { return typeof s === 'string' ? s : (s.title || s.id || JSON.stringify(s)) }).join('；'))
-        : null))
+        : null,
+      h(SettingRow, {
+        title: '知识体检（Lint 过时与冲突）', icon: 'shield',
+        hint: (lintJob && lintJob.running)
+          ? '扫描中：' + (lintJob.scanned_groups || 0) + ' / ' + (lintJob.total_groups || '…') + ' 组 · 已发现 ' + (lintJob.issues_count || 0) + ' 项'
+          : lintMsg || (lintJob && lintJob.done
+            ? '上次扫描 ' + (lintJob.scanned_memories || 0) + ' 条，发现 ' + ((lintJob.issues && lintJob.issues.length) || 0) + ' 条过时/重复建议'
+            : '扫描同域旧版本号、已推翻结论或重复记录，确认后标为已过时（不删文件）。'),
+      },
+        h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+          h(Button, { size: 'sm', disabled: lintBusy || Boolean(lintJob && lintJob.running), onClick: startLint }, (lintJob && lintJob.running) ? '扫描中…' : '扫描冲突'),
+          (lintJob && Array.isArray(lintJob.issues) && lintJob.issues.length > 0)
+            ? h(Button, { kind: 'primary', size: 'sm', icon: 'check', disabled: lintBusy, onClick: applyLintIssues }, '确认标为已过时 (' + lintJob.issues.length + ')')
+            : null)),
+      (lintJob && Array.isArray(lintJob.issues) && lintJob.issues.length > 0)
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', maxHeight: '170px', overflowY: 'auto', padding: '7px 9px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border } },
+            lintJob.issues.slice(0, 12).map(function (iss) {
+              return h('div', { key: iss.obsolete_id, style: { fontSize: '11px', color: T.textSoft, borderBottom: '1px dashed ' + T.border, paddingBottom: '4px' } },
+                h('span', { style: { color: T.warn, fontWeight: 600, marginRight: '5px' } }, iss.kind === 'duplicate' ? '[重复]' : '[过时]'),
+                h('span', null, (iss.obsolete_preview || iss.obsolete_id) + ' → 保留 ' + (iss.keep_preview || iss.keep_id).slice(0, 42)),
+                iss.reason ? h('div', { style: { color: T.dim, marginTop: '2px' } }, '理由：' + iss.reason) : null)
+            }))
+        : null,
+      h(SettingRow, {
+        title: '会话干货晋升（Promote 建议清单）', icon: 'arrowUp',
+        hint: promoteMsg || '扫描会话级临时记录，先给出高价值晋升建议清单，勾选确认后再写入项目/全局层。',
+      },
+        h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+          h(Button, { size: 'sm', disabled: promoteBusy, onClick: runPromoteSuggest }, promoteBusy ? '分析中…' : '生成晋升建议'),
+          (promoteItems && promoteItems.length > 0)
+            ? h(Button, { kind: 'primary', size: 'sm', icon: 'check', disabled: promoteBusy, onClick: applyPromoteSelected }, '确认晋升所选')
+            : null)),
+      (promoteItems && promoteItems.length > 0)
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', maxHeight: '200px', overflowY: 'auto', padding: '7px 9px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border } },
+            promoteItems.map(function (it) {
+              const checked = Boolean(promoteSelected[it.id])
+              return h('label', { key: it.id, style: { display: 'flex', alignItems: 'flex-start', gap: '7px', fontSize: '11.2px', color: T.textSoft, cursor: 'pointer', paddingBottom: '4px', borderBottom: '1px dashed ' + T.border } },
+                h('input', { type: 'checkbox', checked: checked, onChange: function () { setPromoteSelected(function (prev) { const n = Object.assign({}, prev); n[it.id] = !prev[it.id]; return n }) } }),
+                h('div', { style: { flex: 1, minWidth: 0 } },
+                  h('span', { style: { color: it.target_scope === 'global' ? T.accent : T.success, fontWeight: 600, marginRight: '5px' } }, it.target_scope === 'global' ? '[→ 全局]' : '[→ 项目]'),
+                  h('span', null, it.suggested_text),
+                  it.reason ? h('div', { style: { color: T.dim, marginTop: '2px' } }, '理由：' + it.reason) : null))
+            }))
+        : null)))
 
   const paneStorage = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, { title: '存储后端', hint: '两种后端提供同一套记忆工具与面板，可以随时切换，无需重启。' },
+      switchBanner
+        ? h('div', {
+            key: switchBanner.ts,
+            className: 'mem0-backend-banner',
+            style: {
+              padding: '9px 11px', borderRadius: '9px',
+              border: '1px solid ' + (switchBanner.backend === 'wiki' ? T.success : T.accentLine),
+              background: switchBanner.backend === 'wiki' ? T.successSoft : T.accentSoft,
+              display: 'flex', flexDirection: 'column', gap: '3px',
+            },
+          },
+            h('div', { style: { fontSize: '12px', fontWeight: 650, color: T.text, display: 'flex', alignItems: 'center', gap: '6px' } },
+              h(Icon, { name: switchBanner.backend === 'wiki' ? 'sparkles' : 'database', size: 12 }),
+              switchBanner.title),
+            h('div', { style: { fontSize: '11px', color: T.textSoft } }, switchBanner.detail))
+        : null,
       h(Segmented, {
         value: storage && storage.backend ? (wikiActive ? 'wiki' : 'mem0') : '',
         onChange: switchStorage,
         style: { width: '100%' },
         options: [
-          { value: 'wiki', label: 'Markdown 记忆库', icon: 'file', disabled: switching || !(storage && storage.backend) },
+          { value: 'wiki', label: 'Markdown LLM Wiki', icon: 'file', disabled: switching || !(storage && storage.backend) },
           { value: 'mem0', label: 'mem0 向量库', icon: 'database', disabled: switching || !(storage && storage.backend) },
         ],
       }),
       h('div', {
+        key: 'backend-cards-' + (wikiActive ? 'wiki' : 'mem0'),
+        className: 'mem0-switch-fx',
         style: {
           display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '7px',
         },
@@ -2454,7 +2636,7 @@ function Settings(props) {
         h('div', { style: { padding: '9px 11px', borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken } },
           h('div', { style: { fontSize: '11.5px', fontWeight: 600, marginBottom: '3px', display: 'flex', alignItems: 'center', gap: '5px' } },
             h(Icon, { name: 'search', size: 11 }), '检索方式'),
-          h('div', { style: S.hint }, wikiActive ? 'SQLite FTS5 全文索引 + 双链图谱，中文按子串匹配' : 'embedding + 余弦相似度召回')),
+          h('div', { style: S.hint }, wikiActive ? 'FTS5 全文 + 主题百科 + 双链图谱 + 冲突合并' : 'embedding + Qdrant 向量余弦召回（无图谱/百科）')),
         h('div', { style: { padding: '9px 11px', borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken } },
           h('div', { style: { fontSize: '11.5px', fontWeight: 600, marginBottom: '3px', display: 'flex', alignItems: 'center', gap: '5px' } },
             h(Icon, { name: 'cpu', size: 11 }), '依赖'),
@@ -2915,54 +3097,98 @@ function initialGraphPositions(nodes, width, height, spread) {
 }
 
 function stepForceGraph(list, edgeList, pos, vel, alpha, width, height, pinnedId) {
-  const cx = width / 2
-  const cy = height / 2
-  const repulseK = list.length > 200 ? 1150 : 1800
-  for (let i = 0; i < list.length; i++) {
-    const a = list[i]
-    const pa = pos[a.id]
-    if (!pa) continue
-    for (let j = i + 1; j < list.length; j++) {
-      const b = list[j]
-      const pb = pos[b.id]
-      if (!pb) continue
-      let dx = pa.x - pb.x
-      let dy = pa.y - pb.y
+  const n = list.length
+  if (!n) return
+  const idToIdx = Object.create(null)
+  const xs = new Float64Array(n)
+  const ys = new Float64Array(n)
+  const vxs = new Float64Array(n)
+  const vys = new Float64Array(n)
+  let pinnedIdx = -1
+  for (let i = 0; i < n; i++) {
+    const id = list[i].id
+    idToIdx[id] = i
+    const p = pos[id] || { x: width / 2, y: height / 2 }
+    const v = vel[id] || { vx: 0, vy: 0 }
+    xs[i] = p.x; ys[i] = p.y; vxs[i] = v.vx; vys[i] = v.vy
+    if (pinnedId && id === pinnedId) pinnedIdx = i
+  }
+  const m = edgeList.length
+  const eSrc = new Int32Array(m)
+  const eDst = new Int32Array(m)
+  const eKind = new Uint8Array(m)
+  let ec = 0
+  for (let i = 0; i < m; i++) {
+    const e = edgeList[i]
+    const si = idToIdx[e.source]
+    const di = idToIdx[e.target]
+    if (si === undefined || di === undefined) continue
+    eSrc[ec] = si; eDst[ec] = di
+    eKind[ec] = e.kind === 'hierarchy' ? 0 : (e.kind === 'link' ? 1 : (e.kind === 'tag' ? 2 : 3))
+    ec++
+  }
+  stepForceFlat(n, xs, ys, vxs, vys, ec, eSrc, eDst, eKind, alpha, width, height, pinnedIdx)
+  for (let i = 0; i < n; i++) {
+    const id = list[i].id
+    pos[id] = { x: xs[i], y: ys[i] }
+    vel[id] = { vx: vxs[i], vy: vys[i] }
+  }
+}
+
+function stepForceFlat(n, xs, ys, vxs, vys, ec, eSrc, eDst, eKind, alpha, width, height, pinnedIdx) {
+  const cx = width * 0.5
+  const cy = height * 0.5
+  const repulseK = (n > 200 ? 1100 : 1750) * alpha
+  const maxD2 = n > 240 ? 26000 : 38000
+  for (let i = 0; i < n; i++) {
+    const xi = xs[i]
+    const yi = ys[i]
+    let fxAcc = 0
+    let fyAcc = 0
+    for (let j = i + 1; j < n; j++) {
+      let dx = xi - xs[j]
+      let dy = yi - ys[j]
       let d2 = dx * dx + dy * dy
-      if (d2 < 1) { dx = (i % 2 ? 1 : -1) * 1.5; dy = (j % 2 ? -1 : 1) * 1.5; d2 = 4.5 }
-      if (d2 > 38000) continue
-      const dist = Math.sqrt(d2)
-      const f = (repulseK / d2) * alpha
-      const fx = (dx / dist) * f
-      const fy = (dy / dist) * f
-      vel[a.id].vx += fx; vel[a.id].vy += fy
-      vel[b.id].vx -= fx; vel[b.id].vy -= fy
+      if (d2 > maxD2) continue
+      if (d2 < 1) { dx = (i & 1 ? 1.5 : -1.5); dy = (j & 1 ? -1.5 : 1.5); d2 = 4.5 }
+      const invDist = 1 / Math.sqrt(d2)
+      const f = (repulseK / d2) * invDist
+      const fx = dx * f
+      const fy = dy * f
+      fxAcc += fx; fyAcc += fy
+      vxs[j] -= fx; vys[j] -= fy
     }
+    vxs[i] += fxAcc; vys[i] += fyAcc
   }
-  for (const e of edgeList) {
-    const pa = pos[e.source]
-    const pb = pos[e.target]
-    if (!pa || !pb) continue
-    const dx = pb.x - pa.x
-    const dy = pb.y - pa.y
+  for (let k = 0; k < ec; k++) {
+    const s = eSrc[k]
+    const d = eDst[k]
+    const dx = xs[d] - xs[s]
+    const dy = ys[d] - ys[s]
     const dist = Math.sqrt(dx * dx + dy * dy) || 1
-    const targetLen = e.kind === 'hierarchy' ? 56 : (e.kind === 'link' ? 84 : 98)
-    const strength = e.kind === 'link' ? 0.085 : (e.kind === 'hierarchy' ? 0.055 : 0.038)
-    const pull = (dist - targetLen) * strength * alpha
-    const fx = (dx / dist) * pull
-    const fy = (dy / dist) * pull
-    vel[e.source].vx += fx; vel[e.source].vy += fy
-    vel[e.target].vx -= fx; vel[e.target].vy -= fy
+    const kd = eKind[k]
+    const targetLen = kd === 0 ? 58 : (kd === 1 ? 86 : 102)
+    const strength = kd === 1 ? 0.085 : (kd === 0 ? 0.055 : 0.036)
+    const pull = ((dist - targetLen) * strength * alpha) / dist
+    const fx = dx * pull
+    const fy = dy * pull
+    vxs[s] += fx; vys[s] += fy
+    vxs[d] -= fx; vys[d] -= fy
   }
-  for (const n of list) {
-    const p = pos[n.id]
-    const v = vel[n.id]
-    if (!p || !v) continue
-    if (pinnedId && n.id === pinnedId) { v.vx = 0; v.vy = 0; continue }
-    v.vx = (v.vx + (cx - p.x) * 0.012 * alpha) * 0.74
-    v.vy = (v.vy + (cy - p.y) * 0.012 * alpha) * 0.74
-    p.x = Math.max(36, Math.min(width - 36, p.x + Math.max(-18, Math.min(18, v.vx))))
-    p.y = Math.max(36, Math.min(height - 36, p.y + Math.max(-18, Math.min(18, v.vy))))
+  const gravity = 0.012 * alpha
+  const maxX = width - 36
+  const maxY = height - 36
+  for (let i = 0; i < n; i++) {
+    if (i === pinnedIdx) { vxs[i] = 0; vys[i] = 0; continue }
+    const vx = (vxs[i] + (cx - xs[i]) * gravity) * 0.74
+    const vy = (vys[i] + (cy - ys[i]) * gravity) * 0.74
+    vxs[i] = vx; vys[i] = vy
+    const stepX = vx > 18 ? 18 : (vx < -18 ? -18 : vx)
+    const stepY = vy > 18 ? 18 : (vy < -18 ? -18 : vy)
+    const nx = xs[i] + stepX
+    const ny = ys[i] + stepY
+    xs[i] = nx < 36 ? 36 : (nx > maxX ? maxX : nx)
+    ys[i] = ny < 36 ? 36 : (ny > maxY ? maxY : ny)
   }
 }
 
@@ -2979,12 +3205,36 @@ function layoutGraph(nodes, edges, layoutMode, width, height) {
   const pos = initialGraphPositions(list, width, height, 1)
   if (layoutMode === 'cluster' || list.length <= 1) return pos
   const edgeList = Array.isArray(edges) ? edges : []
-  const vel = {}
-  for (const n of list) vel[n.id] = { vx: 0, vy: 0 }
-  const iters = list.length > 220 ? 55 : 95
-  for (let step = 0; step < iters; step++) {
-    stepForceGraph(list, edgeList, pos, vel, 1 - step / (iters + 10), width, height, '')
+  const n = list.length
+  const idToIdx = Object.create(null)
+  const xs = new Float64Array(n)
+  const ys = new Float64Array(n)
+  const vxs = new Float64Array(n)
+  const vys = new Float64Array(n)
+  for (let i = 0; i < n; i++) {
+    idToIdx[list[i].id] = i
+    const p = pos[list[i].id] || { x: width / 2, y: height / 2 }
+    xs[i] = p.x; ys[i] = p.y
   }
+  const m = edgeList.length
+  const eSrc = new Int32Array(m)
+  const eDst = new Int32Array(m)
+  const eKind = new Uint8Array(m)
+  let ec = 0
+  for (let i = 0; i < m; i++) {
+    const e = edgeList[i]
+    const si = idToIdx[e.source]
+    const di = idToIdx[e.target]
+    if (si === undefined || di === undefined) continue
+    eSrc[ec] = si; eDst[ec] = di
+    eKind[ec] = e.kind === 'hierarchy' ? 0 : (e.kind === 'link' ? 1 : (e.kind === 'tag' ? 2 : 3))
+    ec++
+  }
+  const iters = n > 220 ? 55 : 90
+  for (let step = 0; step < iters; step++) {
+    stepForceFlat(n, xs, ys, vxs, vys, ec, eSrc, eDst, eKind, 1 - step / (iters + 10), width, height, -1)
+  }
+  for (let i = 0; i < n; i++) pos[list[i].id] = { x: xs[i], y: ys[i] }
   return pos
 }
 
@@ -2999,17 +3249,29 @@ function GraphView(props) {
   const [error, setError] = useState('')
   const [saveMsg, setSaveMsg] = useState('')
   const [selectedId, setSelectedId] = useState(props.initialFocusId || '')
-  const [hoverId, setHoverId] = useState('')
-  const [positions, setPositions] = useState({})
-  const [view, setView] = useState({ x: 0, y: 0, zoom: 1 })
   const seqRef = useRef(0)
   const configSyncedRef = useRef(false)
   const dragRef = useRef(null)
-  const svgRef = useRef(null)
   const canvasRef = useRef(null)
-  const simRef = useRef({ pos: {}, vel: {}, alpha: 0, raf: 0, layout: 'force' })
-  const viewRef = useRef(view)
-  viewRef.current = view
+  const boxRef = useRef(null)
+  const viewRef = useRef({ x: 0, y: 0, zoom: 1 })
+  const sizeRef = useRef({ w: 920, h: 560, dpr: 1 })
+  const selectedIdRef = useRef(selectedId)
+  selectedIdRef.current = selectedId
+  const focusIdRef = useRef(focusId)
+  focusIdRef.current = focusId
+  const hoverIdxRef = useRef(-1)
+  const paletteRef = useRef(null)
+  const simRef = useRef({
+    n: 0, nodes: [], idToIdx: Object.create(null),
+    xs: new Float64Array(0), ys: new Float64Array(0),
+    vxs: new Float64Array(0), vys: new Float64Array(0),
+    txs: new Float64Array(0), tys: new Float64Array(0),
+    radii: new Float32Array(0),
+    ec: 0, eSrc: new Int32Array(0), eDst: new Int32Array(0), eKind: new Uint8Array(0),
+    adj: [],
+    alpha: 0, raf: 0, drawRaf: 0, layout: 'force',
+  })
 
   useEscape(props.onClose)
 
@@ -3053,137 +3315,441 @@ function GraphView(props) {
   const W = 920
   const H = 560
 
-  const clientToSvg = function (svg, clientX, clientY) {
-    if (!svg) return { x: W / 2, y: H / 2 }
-    if (typeof svg.createSVGPoint === 'function' && typeof svg.getScreenCTM === 'function') {
-      const ctm = svg.getScreenCTM()
-      if (ctm && typeof ctm.inverse === 'function') {
-        const pt = svg.createSVGPoint()
-        pt.x = clientX
-        pt.y = clientY
-        const m = pt.matrixTransform(ctm.inverse())
-        if (Number.isFinite(m.x) && Number.isFinite(m.y)) return { x: m.x, y: m.y }
+  const readPalette = useCallback(function () {
+    const el = boxRef.current || canvasRef.current
+    const fallback = {
+      accent: '#4f6ef7', success: '#0f9d6e', warn: '#b7791f',
+      border: 'rgba(128,128,128,0.35)', text: '#111827', textSoft: '#6b7280', surface: '#ffffff',
+    }
+    if (!el || typeof window === 'undefined' || typeof document === 'undefined' || typeof document.createElement !== 'function' || typeof window.getComputedStyle !== 'function') {
+      paletteRef.current = fallback
+      return fallback
+    }
+    try {
+      const probe = document.createElement('span')
+      probe.style.position = 'absolute'
+      probe.style.visibility = 'hidden'
+      probe.style.pointerEvents = 'none'
+      el.appendChild(probe)
+      const resolveColor = function (expr, def) {
+        probe.style.color = ''
+        probe.style.color = expr
+        const out = String(window.getComputedStyle(probe).color || '').trim()
+        return out || def
+      }
+      const pal = {
+        accent: resolveColor('var(--mem0-accent, #4f6ef7)', fallback.accent),
+        success: resolveColor('var(--mem0-success, #0f9d6e)', fallback.success),
+        warn: resolveColor('var(--mem0-warn, #b7791f)', fallback.warn),
+        border: resolveColor('var(--mem0-border-strong, rgba(128,128,128,0.35))', fallback.border),
+        text: resolveColor('var(--mem0-text, #111827)', fallback.text),
+        textSoft: resolveColor('var(--mem0-text-soft, #6b7280)', fallback.textSoft),
+        surface: resolveColor('var(--mem0-surface, #ffffff)', fallback.surface),
+      }
+      if (probe.parentNode) probe.parentNode.removeChild(probe)
+      paletteRef.current = pal
+      return pal
+    } catch (e) {
+      paletteRef.current = fallback
+      return fallback
+    }
+  }, [])
+
+  const drawGraph = useCallback(function () {
+    const canvas = canvasRef.current
+    if (!canvas || typeof canvas.getContext !== 'function') return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const sim = simRef.current
+    const sz = sizeRef.current
+    const pal = paletteRef.current || readPalette()
+    const v = viewRef.current
+    const dpr = sz.dpr || 1
+    const cw = sz.w || W
+    const ch = sz.h || H
+    const scaleX = cw / W
+    const scaleY = ch / H
+    const fit = Math.min(scaleX, scaleY)
+    const offX = (cw - W * fit) * 0.5
+    const offY = (ch - H * fit) * 0.5
+
+    ctx.save()
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, cw, ch)
+    if (!sim.n) { ctx.restore(); return }
+
+    ctx.translate(offX + v.x * fit, offY + v.y * fit)
+    ctx.scale(v.zoom * fit, v.zoom * fit)
+
+    const selIdx = selectedIdRef.current ? (sim.idToIdx[selectedIdRef.current] !== undefined ? sim.idToIdx[selectedIdRef.current] : -1) : -1
+    const hovIdx = hoverIdxRef.current
+    const activeIdx = hovIdx >= 0 ? hovIdx : selIdx
+    const activeNeighbors = activeIdx >= 0 ? (sim.adj[activeIdx] || null) : null
+    const isDragging = Boolean(dragRef.current)
+    const xs = sim.xs
+    const ys = sim.ys
+
+    // 1. Batched edges by kind (0=hierarchy, 1=link, 2=tag, 3=similar) for minimal canvas state switches.
+    const edgeStyles = [
+      { color: pal.border, width: 1.0, dash: null, alpha: 0.45 },
+      { color: pal.accent, width: 1.8, dash: null, alpha: 0.88 },
+      { color: pal.success, width: 1.1, dash: [5, 3], alpha: 0.52 },
+      { color: pal.warn, width: 1.1, dash: [2, 3], alpha: 0.48 },
+    ]
+    const ec = sim.ec
+    const eSrc = sim.eSrc
+    const eDst = sim.eDst
+    const eKind = sim.eKind
+
+    for (let pass = 0; pass < 2; pass++) {
+      // pass 0: dimmed/normal edges; pass 1: highlighted edges connected to activeIdx
+      if (pass === 1 && activeIdx < 0) break
+      for (let kd = 0; kd < 4; kd++) {
+        const st = edgeStyles[kd]
+        ctx.beginPath()
+        ctx.strokeStyle = st.color
+        ctx.lineWidth = (pass === 1 ? st.width * 1.35 : st.width) / Math.max(0.6, Math.sqrt(v.zoom))
+        ctx.globalAlpha = pass === 1 ? Math.min(1, st.alpha + 0.28) : (activeIdx >= 0 ? 0.11 : st.alpha)
+        if (st.dash && !isDragging) ctx.setLineDash(st.dash)
+        else ctx.setLineDash([])
+        let hasAny = false
+        for (let k = 0; k < ec; k++) {
+          if (eKind[k] !== kd) continue
+          const s = eSrc[k]
+          const d = eDst[k]
+          const isRel = activeIdx >= 0 && (s === activeIdx || d === activeIdx)
+          if ((pass === 1) !== isRel) continue
+          ctx.moveTo(xs[s], ys[s])
+          ctx.lineTo(xs[d], ys[d])
+          hasAny = true
+        }
+        if (hasAny) ctx.stroke()
       }
     }
-    const rect = svg.getBoundingClientRect()
-    return {
-      x: ((clientX - rect.left) / Math.max(1, rect.width)) * W,
-      y: ((clientY - rect.top) / Math.max(1, rect.height)) * H,
+    ctx.setLineDash([])
+
+    // Draw small arrowheads for [[wikilink]] edges (kd === 1)
+    if (v.zoom >= 0.65) {
+      ctx.fillStyle = pal.accent
+      for (let k = 0; k < ec; k++) {
+        if (eKind[k] !== 1) continue
+        const s = eSrc[k]
+        const d = eDst[k]
+        const isRel = activeIdx >= 0 && (s === activeIdx || d === activeIdx)
+        if (activeIdx >= 0 && !isRel) continue
+        const dx = xs[d] - xs[s]
+        const dy = ys[d] - ys[s]
+        const len = Math.sqrt(dx * dx + dy * dy)
+        if (len < 16) continue
+        const ux = dx / len
+        const uy = dy / len
+        const tr = sim.radii[d] + 3
+        const ax = xs[d] - ux * tr
+        const ay = ys[d] - uy * tr
+        const szA = 5.5
+        ctx.globalAlpha = isRel ? 0.98 : 0.82
+        ctx.beginPath()
+        ctx.moveTo(ax, ay)
+        ctx.lineTo(ax - ux * szA - uy * 2.8, ay - uy * szA + ux * 2.8)
+        ctx.lineTo(ax - ux * szA + uy * 2.8, ay - uy * szA - ux * 2.8)
+        ctx.closePath()
+        ctx.fill()
+      }
     }
-  }
+
+    // 2. Nodes
+    const list = sim.nodes
+    const radii = sim.radii
+    const focId = focusIdRef.current
+    for (let i = 0; i < sim.n; i++) {
+      const n = list[i]
+      const x = xs[i]
+      const y = ys[i]
+      const isGroup = n.kind === 'group'
+      const isTopic = Boolean(n.isTopic)
+      const isSel = i === selIdx
+      const isHov = i === hovIdx
+      const isHot = activeIdx < 0 || i === activeIdx || (activeNeighbors && activeNeighbors.has(i))
+      const col = n.scope === 'global' ? pal.accent : (n.scope === 'project' ? pal.success : pal.warn)
+      const r = radii[i] + (isSel ? 2.4 : (isHov ? 1.4 : 0))
+      ctx.globalAlpha = isHot ? 1 : 0.18
+
+      if (isTopic) {
+        ctx.beginPath()
+        ctx.arc(x, y, r + 4, 0, Math.PI * 2)
+        ctx.strokeStyle = col
+        ctx.lineWidth = 1.4
+        ctx.globalAlpha = isHot ? 0.55 : 0.12
+        ctx.stroke()
+        ctx.globalAlpha = isHot ? 1 : 0.18
+      }
+
+      ctx.beginPath()
+      ctx.arc(x, y, r, 0, Math.PI * 2)
+      ctx.fillStyle = isGroup ? pal.surface : col
+      ctx.fill()
+      if (isGroup) {
+        ctx.setLineDash([3, 2])
+        ctx.strokeStyle = isSel ? pal.text : col
+        ctx.lineWidth = 2
+        ctx.stroke()
+        ctx.setLineDash([])
+      } else if (isSel || isTopic || isHov) {
+        ctx.strokeStyle = isSel ? pal.text : pal.surface
+        ctx.lineWidth = isSel ? 2.2 : 1.8
+        ctx.stroke()
+      }
+    }
+
+    // 3. Labels (LOD by zoom & interaction so dense graphs stay crisp and 60fps)
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'top'
+    const showAllLabels = !isDragging && ((sim.n <= 45 && v.zoom >= 0.75) || v.zoom >= 1.55)
+    for (let i = 0; i < sim.n; i++) {
+      const n = list[i]
+      const isGroup = n.kind === 'group'
+      const isTopic = Boolean(n.isTopic)
+      const isSel = i === selIdx
+      const isHov = i === hovIdx
+      const isFoc = Boolean(focId && n.id === focId)
+      const isHot = activeIdx < 0 || i === activeIdx || (activeNeighbors && activeNeighbors.has(i))
+      const shouldDraw = isSel || isHov || isFoc || isTopic
+        || (isGroup && v.zoom >= 0.5)
+        || (showAllLabels && isHot)
+      if (!shouldDraw) continue
+      ctx.globalAlpha = isHot ? 0.96 : 0.22
+      ctx.font = (isGroup || isTopic || isSel ? '600 ' : '400 ') + (isGroup || isTopic ? '10.5px' : '9.6px') + ' system-ui, -apple-system, sans-serif'
+      ctx.fillStyle = isSel || isHov ? pal.text : pal.textSoft
+      ctx.fillText(String(n.label || ''), xs[i], ys[i] + radii[i] + 4)
+    }
+
+    ctx.restore()
+  }, [readPalette])
+
+  const scheduleDraw = useCallback(function () {
+    const sim = simRef.current
+    if (sim.drawRaf || typeof requestAnimationFrame !== 'function') {
+      if (typeof requestAnimationFrame !== 'function') drawGraph()
+      return
+    }
+    sim.drawRaf = requestAnimationFrame(function () {
+      sim.drawRaf = 0
+      drawGraph()
+    })
+  }, [drawGraph])
+
+  const syncCanvasSize = useCallback(function () {
+    const canvas = canvasRef.current
+    const box = boxRef.current
+    if (!canvas || !box || typeof box.getBoundingClientRect !== 'function') return
+    const rect = box.getBoundingClientRect()
+    const w = Math.max(200, Math.floor(rect.width || W))
+    const h = Math.max(200, Math.floor(rect.height || H))
+    const dpr = Math.min(2, (typeof window !== 'undefined' && window.devicePixelRatio) || 1)
+    if (sizeRef.current.w !== w || sizeRef.current.h !== h || sizeRef.current.dpr !== dpr) {
+      sizeRef.current = { w: w, h: h, dpr: dpr }
+      canvas.width = Math.floor(w * dpr)
+      canvas.height = Math.floor(h * dpr)
+      readPalette()
+    }
+    drawGraph()
+  }, [drawGraph, readPalette])
+
+  const clientToWorld = useCallback(function (clientX, clientY) {
+    const canvas = canvasRef.current
+    if (!canvas || typeof canvas.getBoundingClientRect !== 'function') return { sx: W / 2, sy: H / 2, gx: W / 2, gy: H / 2 }
+    const rect = canvas.getBoundingClientRect()
+    const cw = Math.max(1, rect.width || sizeRef.current.w || W)
+    const ch = Math.max(1, rect.height || sizeRef.current.h || H)
+    const fit = Math.min(cw / W, ch / H)
+    const offX = (cw - W * fit) * 0.5
+    const offY = (ch - H * fit) * 0.5
+    const sx = (clientX - rect.left - offX) / fit
+    const sy = (clientY - rect.top - offY) / fit
+    const v = viewRef.current
+    return { sx: sx, sy: sy, gx: (sx - v.x) / v.zoom, gy: (sy - v.y) / v.zoom }
+  }, [])
+
+  const hitTestNode = useCallback(function (gx, gy) {
+    const sim = simRef.current
+    const pad = 5 / Math.max(0.5, viewRef.current.zoom)
+    for (let i = sim.n - 1; i >= 0; i--) {
+      const dx = gx - sim.xs[i]
+      const dy = gy - sim.ys[i]
+      const hitR = sim.radii[i] + pad
+      if (dx * dx + dy * dy <= hitR * hitR) return i
+    }
+    return -1
+  }, [])
 
   const startAnimation = useCallback(function (nodeList, edgeList, layoutMode, reseed) {
     const sim = simRef.current
-    if (sim.raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(sim.raf)
+    if (sim.raf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(sim.raf); sim.raf = 0 }
     const list = Array.isArray(nodeList) ? nodeList : []
     const eList = Array.isArray(edgeList) ? edgeList : []
+    const n = list.length
     const targetCluster = initialGraphPositions(list, W, H, 1)
-    const seeded = initialGraphPositions(list, W, H, reseed ? 0.55 : 1)
-    const nextPos = {}
-    const nextVel = {}
-    for (const n of list) {
-      const prevP = !reseed && sim.pos[n.id]
-      nextPos[n.id] = prevP ? { x: prevP.x, y: prevP.y } : (seeded[n.id] || { x: W / 2, y: H / 2 })
-      nextVel[n.id] = { vx: 0, vy: 0 }
+    const idToIdx = Object.create(null)
+    const xs = new Float64Array(n)
+    const ys = new Float64Array(n)
+    const vxs = new Float64Array(n)
+    const vys = new Float64Array(n)
+    const txs = new Float64Array(n)
+    const tys = new Float64Array(n)
+    const radii = new Float32Array(n)
+    const adj = new Array(n)
+    const focId = focusIdRef.current
+
+    for (let i = 0; i < n; i++) {
+      const nd = list[i]
+      idToIdx[nd.id] = i
+      adj[i] = new Set()
+      const tc = targetCluster[nd.id] || { x: W / 2, y: H / 2 }
+      txs[i] = tc.x; tys[i] = tc.y
+      const prevIdx = !reseed && sim.idToIdx && sim.idToIdx[nd.id]
+      if (prevIdx !== false && prevIdx !== undefined && prevIdx < sim.n) {
+        xs[i] = sim.xs[prevIdx]; ys[i] = sim.ys[prevIdx]
+      } else {
+        xs[i] = tc.x; ys[i] = tc.y
+      }
+      const isGroup = nd.kind === 'group'
+      const isTopic = Boolean(nd.isTopic)
+      radii[i] = isGroup ? (nd.scope === 'session' ? 9 : 13) : (isTopic ? 11.5 : (nd.id === focId ? 9.5 : Math.min(9, 5.2 + (nd.degree || 0) * 0.45)))
     }
-    sim.pos = nextPos
-    sim.vel = nextVel
-    sim.alpha = 1.0
+
+    const m = eList.length
+    const eSrc = new Int32Array(m)
+    const eDst = new Int32Array(m)
+    const eKind = new Uint8Array(m)
+    let ec = 0
+    for (let i = 0; i < m; i++) {
+      const e = eList[i]
+      const si = idToIdx[e.source]
+      const di = idToIdx[e.target]
+      if (si === undefined || di === undefined) continue
+      eSrc[ec] = si; eDst[ec] = di
+      eKind[ec] = e.kind === 'hierarchy' ? 0 : (e.kind === 'link' ? 1 : (e.kind === 'tag' ? 2 : 3))
+      adj[si].add(di); adj[di].add(si)
+      ec++
+    }
+
+    // Silent pre-convergence in flat arrays (<5ms) so the graph opens settled instead of jittering for 2+ seconds.
+    if (layoutMode !== 'cluster' && n > 1 && reseed) {
+      const preIters = n > 240 ? 35 : 50
+      for (let s = 0; s < preIters; s++) {
+        stepForceFlat(n, xs, ys, vxs, vys, ec, eSrc, eDst, eKind, 0.9 - s / (preIters + 12), W, H, -1)
+      }
+    }
+
+    sim.n = n; sim.nodes = list; sim.idToIdx = idToIdx
+    sim.xs = xs; sim.ys = ys; sim.vxs = vxs; sim.vys = vys; sim.txs = txs; sim.tys = tys
+    sim.radii = radii; sim.ec = ec; sim.eSrc = eSrc; sim.eDst = eDst; sim.eKind = eKind; sim.adj = adj
     sim.layout = layoutMode
-    setPositions(Object.assign({}, nextPos))
-    if (!list.length || typeof requestAnimationFrame !== 'function') return
+    sim.alpha = layoutMode === 'cluster' ? 1.0 : 0.24
+    hoverIdxRef.current = -1
+    drawGraph()
+    if (!n || typeof requestAnimationFrame !== 'function') return
 
     const tick = function () {
-      const draggingNode = dragRef.current && dragRef.current.type === 'node' ? dragRef.current.id : ''
+      const dragIdx = dragRef.current && dragRef.current.type === 'node' ? dragRef.current.idx : -1
       if (sim.layout === 'cluster') {
         let moved = 0
-        for (const n of list) {
-          if (n.id === draggingNode) continue
-          const p = sim.pos[n.id]
-          const t = targetCluster[n.id]
-          if (!p || !t) continue
-          const dx = t.x - p.x
-          const dy = t.y - p.y
-          p.x += dx * 0.18
-          p.y += dy * 0.18
+        for (let i = 0; i < sim.n; i++) {
+          if (i === dragIdx) continue
+          const dx = sim.txs[i] - sim.xs[i]
+          const dy = sim.tys[i] - sim.ys[i]
+          sim.xs[i] += dx * 0.22
+          sim.ys[i] += dy * 0.22
           moved += Math.abs(dx) + Math.abs(dy)
         }
-        setPositions(Object.assign({}, sim.pos))
-        if (moved > 0.8 || draggingNode) sim.raf = requestAnimationFrame(tick)
+        drawGraph()
+        if (moved > 0.8 || dragIdx >= 0) sim.raf = requestAnimationFrame(tick)
         else sim.raf = 0
         return
       }
-      stepForceGraph(list, eList, sim.pos, sim.vel, sim.alpha, W, H, draggingNode)
-      sim.alpha = draggingNode ? Math.max(sim.alpha * 0.985, 0.28) : sim.alpha * 0.97
-      setPositions(Object.assign({}, sim.pos))
-      if (sim.alpha > 0.012 || draggingNode) sim.raf = requestAnimationFrame(tick)
+      stepForceFlat(sim.n, sim.xs, sim.ys, sim.vxs, sim.vys, sim.ec, sim.eSrc, sim.eDst, sim.eKind, sim.alpha, W, H, dragIdx)
+      sim.alpha = dragIdx >= 0 ? Math.max(sim.alpha * 0.96, 0.22) : sim.alpha * 0.92
+      drawGraph()
+      if (sim.alpha > 0.015 || dragIdx >= 0) sim.raf = requestAnimationFrame(tick)
       else sim.raf = 0
     }
     sim.raf = requestAnimationFrame(tick)
-  }, [])
+  }, [drawGraph])
 
   const reheat = useCallback(function (minAlpha) {
     const sim = simRef.current
-    const list = (graph && graph.nodes) || []
-    const eList = (graph && graph.edges) || []
-    if (!list.length || typeof requestAnimationFrame !== 'function') return
-    sim.alpha = Math.max(sim.alpha || 0, minAlpha || 0.35)
+    if (!sim.n || typeof requestAnimationFrame !== 'function') return
+    sim.alpha = Math.max(sim.alpha || 0, minAlpha || 0.26)
     if (sim.raf) return
     const tick = function () {
-      const draggingNode = dragRef.current && dragRef.current.type === 'node' ? dragRef.current.id : ''
-      if (sim.layout === 'cluster') { sim.raf = 0; return }
-      stepForceGraph(list, eList, sim.pos, sim.vel, sim.alpha, W, H, draggingNode)
-      sim.alpha = draggingNode ? Math.max(sim.alpha * 0.985, 0.28) : sim.alpha * 0.965
-      setPositions(Object.assign({}, sim.pos))
-      if (sim.alpha > 0.012 || draggingNode) sim.raf = requestAnimationFrame(tick)
+      const dragIdx = dragRef.current && dragRef.current.type === 'node' ? dragRef.current.idx : -1
+      if (sim.layout === 'cluster') { sim.raf = 0; drawGraph(); return }
+      stepForceFlat(sim.n, sim.xs, sim.ys, sim.vxs, sim.vys, sim.ec, sim.eSrc, sim.eDst, sim.eKind, sim.alpha, W, H, dragIdx)
+      sim.alpha = dragIdx >= 0 ? Math.max(sim.alpha * 0.96, 0.22) : sim.alpha * 0.92
+      drawGraph()
+      if (sim.alpha > 0.015 || dragIdx >= 0) sim.raf = requestAnimationFrame(tick)
       else sim.raf = 0
     }
     sim.raf = requestAnimationFrame(tick)
-  }, [graph])
+  }, [drawGraph])
 
   useEffect(function () {
     if (!graph) return undefined
+    syncCanvasSize()
     startAnimation(graph.nodes || [], graph.edges || [], config.layout, true)
     return function () {
       if (simRef.current.raf && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(simRef.current.raf)
         simRef.current.raf = 0
       }
+      if (simRef.current.drawRaf && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(simRef.current.drawRaf)
+        simRef.current.drawRaf = 0
+      }
     }
-  }, [graph, config.layout, startAnimation])
+  }, [graph, config.layout, startAnimation, syncCanvasSize])
+
+  useEffect(function () { scheduleDraw() }, [selectedId, focusId, scheduleDraw])
 
   useEffect(function () {
-    const box = canvasRef.current
+    syncCanvasSize()
+    const box = boxRef.current
+    let ro = null
+    if (box && typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(function () { syncCanvasSize() })
+      ro.observe(box)
+    }
+    const onResize = function () { syncCanvasSize() }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', onResize)
+    }
+    return function () {
+      if (ro) ro.disconnect()
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', onResize)
+      }
+    }
+  }, [syncCanvasSize])
+
+  useEffect(function () {
+    const box = boxRef.current
     if (!box || typeof box.addEventListener !== 'function') return undefined
     const onWheel = function (e) {
-      const svg = svgRef.current
-      if (!svg) return
       e.preventDefault()
-      const s = clientToSvg(svg, e.clientX, e.clientY)
+      const pt = clientToWorld(e.clientX, e.clientY)
       const factor = e.deltaY < 0 ? 1.14 : 0.88
-      setView(function (prev) { return zoomAroundPoint(prev, s.x, s.y, factor) })
+      viewRef.current = zoomAroundPoint(viewRef.current, pt.sx, pt.sy, factor)
+      scheduleDraw()
     }
     box.addEventListener('wheel', onWheel, { passive: false })
     return function () { box.removeEventListener('wheel', onWheel) }
-  }, [])
+  }, [clientToWorld, scheduleDraw])
 
   const nodeMap = useMemo(function () {
     const m = {}
     for (const n of ((graph && graph.nodes) || [])) m[n.id] = n
     return m
   }, [graph])
-
-  const activeId = hoverId || selectedId
-  const neighborSet = useMemo(function () {
-    const s = new Set()
-    if (!activeId) return s
-    s.add(activeId)
-    for (const e of ((graph && graph.edges) || [])) {
-      if (e.source === activeId) s.add(e.target)
-      else if (e.target === activeId) s.add(e.source)
-    }
-    return s
-  }, [activeId, graph])
 
   const toggleEdge = function (key) {
     setSaveMsg('')
@@ -3205,54 +3771,59 @@ function GraphView(props) {
     setConfig(normalizeGraphConfig(DEFAULT_GRAPH_CONFIG))
   }
 
-  const toGraphCoords = function (clientX, clientY) {
-    const svg = svgRef.current
-    if (!svg) return { x: W / 2, y: H / 2 }
-    const cur = viewRef.current
-    const s = clientToSvg(svg, clientX, clientY)
-    return { x: (s.x - cur.x) / cur.zoom, y: (s.y - cur.y) / cur.zoom }
+  const onMouseDown = function (e) {
+    const pt = clientToWorld(e.clientX, e.clientY)
+    const idx = hitTestNode(pt.gx, pt.gy)
+    const sim = simRef.current
+    if (idx >= 0) {
+      dragRef.current = { type: 'node', idx: idx, offsetX: pt.gx - sim.xs[idx], offsetY: pt.gy - sim.ys[idx] }
+      const nd = sim.nodes[idx]
+      if (nd) setSelectedId(nd.id)
+      reheat(0.18)
+      scheduleDraw()
+    } else {
+      dragRef.current = { type: 'pan', startSx: pt.sx, startSy: pt.sy, origX: viewRef.current.x, origY: viewRef.current.y }
+      if (canvasRef.current) canvasRef.current.style.cursor = 'grabbing'
+    }
   }
 
   const onMouseMove = function (e) {
     const d = dragRef.current
-    if (!d) return
+    const pt = clientToWorld(e.clientX, e.clientY)
+    if (!d) {
+      const idx = hitTestNode(pt.gx, pt.gy)
+      if (idx !== hoverIdxRef.current) {
+        hoverIdxRef.current = idx
+        if (canvasRef.current) canvasRef.current.style.cursor = idx >= 0 ? 'pointer' : 'grab'
+        scheduleDraw()
+      }
+      return
+    }
     if (d.type === 'pan') {
-      const svg = svgRef.current
-      const p0 = clientToSvg(svg, d.startX, d.startY)
-      const p1 = clientToSvg(svg, e.clientX, e.clientY)
-      setView(function (prev) { return { x: d.origX + (p1.x - p0.x), y: d.origY + (p1.y - p0.y), zoom: prev.zoom } })
+      viewRef.current = { x: d.origX + (pt.sx - d.startSx), y: d.origY + (pt.sy - d.startSy), zoom: viewRef.current.zoom }
+      scheduleDraw()
     } else if (d.type === 'node') {
-      const pt = toGraphCoords(e.clientX, e.clientY)
-      const nx = pt.x - d.offsetX
-      const ny = pt.y - d.offsetY
-      simRef.current.pos[d.id] = { x: nx, y: ny }
-      if (simRef.current.vel[d.id]) { simRef.current.vel[d.id].vx = 0; simRef.current.vel[d.id].vy = 0 }
-      setPositions(Object.assign({}, simRef.current.pos))
-      reheat(0.32)
+      const sim = simRef.current
+      if (d.idx >= 0 && d.idx < sim.n) {
+        sim.xs[d.idx] = pt.gx - d.offsetX
+        sim.ys[d.idx] = pt.gy - d.offsetY
+        sim.vxs[d.idx] = 0; sim.vys[d.idx] = 0
+        reheat(0.24)
+        scheduleDraw()
+      }
     }
   }
 
   const stopDrag = function () {
     const wasNode = dragRef.current && dragRef.current.type === 'node'
     dragRef.current = null
-    if (wasNode) reheat(0.22)
+    if (canvasRef.current) canvasRef.current.style.cursor = hoverIdxRef.current >= 0 ? 'pointer' : 'grab'
+    if (wasNode) reheat(0.18)
+    scheduleDraw()
   }
   const selectedNode = selectedId ? nodeMap[selectedId] : null
   const nodes = (graph && graph.nodes) || []
   const edges = (graph && graph.edges) || []
-
-  const nodeColor = function (n) {
-    if (n.scope === 'global') return T.accent
-    if (n.scope === 'project') return T.success
-    return T.warn
-  }
-
-  const edgeStyle = function (e) {
-    if (e.kind === 'link') return { stroke: T.accent, width: 1.8, dash: null, op: 0.9, marker: 'url(#mem0-arrow)' }
-    if (e.kind === 'tag') return { stroke: T.success, width: 1.25, dash: '5 3', op: 0.65, marker: null }
-    if (e.kind === 'similar') return { stroke: T.warn, width: 1.2, dash: '2 3', op: 0.6, marker: null }
-    return { stroke: T.borderStrong, width: 1, dash: null, op: 0.55, marker: null }
-  }
 
   return h(Modal, {
     title: '知识图谱', icon: 'graph', label: '知识图谱',
@@ -3277,7 +3848,7 @@ function GraphView(props) {
           h('option', { value: 'session' }, '会话级')),
         h('span', { style: S.spacer }),
         h(Button, { size: 'xs', icon: 'sliders', kind: showConfig ? 'primary' : 'ghost', onClick: function () { setShowConfig(!showConfig) } }, '图谱配置'),
-        h(Button, { size: 'xs', kind: 'ghost', onClick: function () { setView({ x: 0, y: 0, zoom: 1 }); if (graph) startAnimation(graph.nodes || [], graph.edges || [], config.layout, true) } }, '重置视图'),
+        h(Button, { size: 'xs', kind: 'ghost', onClick: function () { viewRef.current = { x: 0, y: 0, zoom: 1 }; if (graph) startAnimation(graph.nodes || [], graph.edges || [], config.layout, true); else scheduleDraw() } }, '重置视图'),
         h(Button, { size: 'xs', kind: 'ghost', icon: 'refresh', disabled: loading, onClick: function () { fetchGraph(config, project, scopeFilter, focusId) } }, '刷新')),
       showConfig
         ? h('div', { style: { padding: '9px 11px', borderRadius: '10px', border: '1px solid ' + T.border, background: T.sunken, display: 'flex', flexDirection: 'column', gap: '8px' } },
@@ -3326,73 +3897,19 @@ function GraphView(props) {
         : null,
       error ? h(ErrorBox, null, error) : null,
       h('div', { style: { display: 'flex', gap: '10px', flex: 1, minHeight: 0 } },
-        h('div', { ref: canvasRef, style: { flex: 1, minWidth: 0, position: 'relative', borderRadius: '11px', border: '1px solid ' + T.border, background: T.sunken, overflow: 'hidden' } },
+        h('div', { ref: boxRef, style: { flex: 1, minWidth: 0, position: 'relative', borderRadius: '11px', border: '1px solid ' + T.border, background: T.sunken, overflow: 'hidden' } },
           loading && !nodes.length ? h('div', { style: S.empty }, '图谱计算中…') : null,
           !loading && !nodes.length
             ? h(EmptyState, { icon: 'graph', title: '当前条件下没有可展示的节点', hint: '尝试切回「全部项目」或勾选「归属骨架 / 显示孤立节点」。' })
-            : h('svg', {
-                ref: svgRef, viewBox: '0 0 ' + W + ' ' + H,
+            : h('canvas', {
+                ref: canvasRef,
+                'data-mem0-graph': 'canvas',
                 style: { width: '100%', height: '100%', display: 'block', cursor: 'grab', userSelect: 'none' },
-                onMouseDown: function (e) {
-                  if (e.target && e.target.getAttribute && e.target.getAttribute('data-node')) return
-                  dragRef.current = { type: 'pan', startX: e.clientX, startY: e.clientY, origX: view.x, origY: view.y }
-                },
-                onMouseMove: onMouseMove, onMouseUp: stopDrag, onMouseLeave: stopDrag,
-              },
-                h('defs', null,
-                  h('marker', { id: 'mem0-arrow', viewBox: '0 0 10 10', refX: 16, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' },
-                    h('path', { d: 'M 0 1.5 L 9 5 L 0 8.5 z', fill: T.accent }))),
-                h('g', { transform: 'translate(' + view.x + ',' + view.y + ') scale(' + view.zoom + ')' },
-                  edges.map(function (e, i) {
-                    const a = positions[e.source]
-                    const b = positions[e.target]
-                    if (!a || !b) return null
-                    const st = edgeStyle(e)
-                    const dim = activeId && e.source !== activeId && e.target !== activeId
-                    return h('line', {
-                      key: i, x1: a.x, y1: a.y, x2: b.x, y2: b.y,
-                      stroke: st.stroke, strokeWidth: st.width,
-                      strokeDasharray: st.dash || undefined,
-                      markerEnd: st.marker || undefined,
-                      opacity: dim ? 0.12 : st.op,
-                    })
-                  }),
-                  nodes.map(function (n) {
-                    const p = positions[n.id]
-                    if (!p) return null
-                    const isGroup = n.kind === 'group'
-                    const isSel = selectedId === n.id
-                    const isHot = !activeId || neighborSet.has(n.id)
-                    const col = nodeColor(n)
-                    const r = isGroup ? (n.scope === 'session' ? 9 : 13) : (n.id === focusId ? 9.5 : Math.min(9, 5.2 + (n.degree || 0) * 0.45))
-                    const showLabel = isGroup || isSel || hoverId === n.id || nodes.length <= 45 || n.id === focusId
-                    return h('g', {
-                      key: n.id, transform: 'translate(' + p.x + ',' + p.y + ')',
-                      style: { cursor: 'pointer', opacity: isHot ? 1 : 0.2 },
-                      onMouseEnter: function () { setHoverId(n.id) },
-                      onMouseLeave: function () { setHoverId('') },
-                      onMouseDown: function (ev) {
-                        ev.stopPropagation()
-                        const pt = toGraphCoords(ev.clientX, ev.clientY)
-                        dragRef.current = { type: 'node', id: n.id, offsetX: pt.x - p.x, offsetY: pt.y - p.y }
-                        setSelectedId(n.id)
-                        reheat(0.18)
-                      },
-                    },
-                      h('circle', {
-                        'data-node': n.id, r: r + (isSel ? 2.5 : 0),
-                        fill: isGroup ? T.surface : col,
-                        stroke: isSel ? T.text : col,
-                        strokeWidth: isGroup ? 2 : (isSel ? 2.2 : 1.2),
-                        strokeDasharray: isGroup ? '3 2' : undefined,
-                      }),
-                      showLabel
-                        ? h('text', {
-                            y: r + 11, textAnchor: 'middle', fontSize: isGroup ? 10.5 : 9.8,
-                            fontWeight: isGroup || isSel ? 650 : 450, fill: T.textSoft, pointerEvents: 'none',
-                          }, n.label)
-                        : null)
-                  }))),
+                onMouseDown: onMouseDown,
+                onMouseMove: onMouseMove,
+                onMouseUp: stopDrag,
+                onMouseLeave: function () { hoverIdxRef.current = -1; stopDrag() },
+              }),
           h('div', {
             style: {
               position: 'absolute', left: '10px', bottom: '10px', padding: '5px 9px', borderRadius: '8px',
@@ -3400,12 +3917,12 @@ function GraphView(props) {
               display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap',
             },
           },
-            h('span', null, '● 蓝=全局 · 绿=项目 · 橙=会话 · 虚圈=分组'),
+            h('span', null, '● 蓝=全局 · 绿=项目 · 橙=会话 · ◎双圈=主题百科 · 虚圈=分组'),
             h('span', null, '— 双链 · - - 标签 · ··· 相似'),
             graph && graph.truncated ? h('span', { style: { color: T.warn } }, '已截断前 ' + graph.shown + ' 条（可调大上限）') : null),
           h('div', { style: { position: 'absolute', right: '10px', bottom: '10px', display: 'flex', gap: '4px' } },
-            h(Button, { size: 'xs', onClick: function () { setView(function (prev) { return zoomAroundPoint(prev, W / 2, H / 2, 1.22) }) } }, '+'),
-            h(Button, { size: 'xs', onClick: function () { setView(function (prev) { return zoomAroundPoint(prev, W / 2, H / 2, 0.82) }) } }, '−'))),
+            h(Button, { size: 'xs', onClick: function () { viewRef.current = zoomAroundPoint(viewRef.current, W / 2, H / 2, 1.22); scheduleDraw() } }, '+'),
+            h(Button, { size: 'xs', onClick: function () { viewRef.current = zoomAroundPoint(viewRef.current, W / 2, H / 2, 0.82); scheduleDraw() } }, '−'))),
         h('div', {
           className: 'mem0-scroll',
           style: { width: '256px', flex: 'none', borderRadius: '11px', border: '1px solid ' + T.border, background: T.surface, padding: '11px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px' },
@@ -3437,6 +3954,199 @@ function GraphView(props) {
             : h('div', { style: S.empty }, '点击任意节点查看详情；拖拽节点可带动邻居弹性响应，滚轮以鼠标为中心缩放，拖空白处平移。')))))
 }
 
+function WikiView(props) {
+  const initProj = props.initialProject || ((props.projects || [])[0] || '')
+  const [wikiScope, setWikiScope] = useState(initProj ? 'project' : 'global')
+  const [wikiProject, setWikiProject] = useState(initProj)
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [selectedId, setSelectedId] = useState('')
+  const [editing, setEditing] = useState(false)
+  const [draftTitle, setDraftTitle] = useState('')
+  const [draftTags, setDraftTags] = useState('')
+  const [draftBody, setDraftBody] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [compileJob, setCompileJob] = useState(null)
+  const [showLog, setShowLog] = useState(false)
+  const [logData, setLogData] = useState(null)
+
+  const loadWiki = useCallback(function (sc, proj) {
+    setLoading(true)
+    setError('')
+    const qs = '?scope=' + encodeURIComponent(sc) + (sc === 'project' && proj ? '&project=' + encodeURIComponent(proj) : '')
+    get('/wiki/topics' + qs).then(function (res) {
+      setLoading(false)
+      if (!res || !res.ok) { setError(errorText(res, '加载主题百科失败')); return }
+      setData(res)
+      const list = res.topics || []
+      if (list.length) {
+        setSelectedId(function (prev) {
+          return list.some(function (t) { return t.id === prev }) ? prev : list[0].id
+        })
+      } else {
+        setSelectedId('')
+      }
+    })
+  }, [])
+
+  const loadLog = useCallback(function (sc, proj) {
+    const qs = '?scope=' + encodeURIComponent(sc) + (sc === 'project' && proj ? '&project=' + encodeURIComponent(proj) : '')
+    get('/wiki/log' + qs).then(function (res) {
+      if (res && res.ok) setLogData(res)
+    })
+  }, [])
+
+  useEffect(function () {
+    loadWiki(wikiScope, wikiProject)
+    if (showLog) loadLog(wikiScope, wikiProject)
+  }, [wikiScope, wikiProject, showLog, loadWiki, loadLog])
+
+  useEffect(function () {
+    get('/wiki/topics/status').then(function (res) { if (res && res.ok) setCompileJob(res) })
+  }, [])
+
+  useEffect(function () {
+    if (!compileJob || !compileJob.running) return
+    const timer = setInterval(function () {
+      get('/wiki/topics/status').then(function (res) {
+        if (!res || !res.ok) return
+        setCompileJob(res)
+        if (!res.running) {
+          loadWiki(wikiScope, wikiProject)
+          if (props.onSaved) props.onSaved()
+        }
+      })
+    }, 1500)
+    return function () { clearInterval(timer) }
+  }, [compileJob && compileJob.running, wikiScope, wikiProject, loadWiki, props])
+
+  const startCompile = function () {
+    if (compileJob && compileJob.running) return
+    if (wikiScope === 'project' && !wikiProject) { setError('请先选择一个项目'); return }
+    setError('')
+    post('/wiki/topics/compile', { scope: wikiScope, project: wikiScope === 'project' ? wikiProject : '', max_topics: 6 }).then(function (res) {
+      if (!res || !res.ok) { setError('启动百科编译失败：' + errorText(res, '请稍后重试')); return }
+      setCompileJob(res)
+    })
+  }
+
+  const topics = (data && data.topics) || []
+  const activeTopic = topics.filter(function (t) { return t.id === selectedId })[0] || null
+
+  const beginEdit = function () {
+    if (!activeTopic) return
+    setDraftTitle(activeTopic.title || '')
+    setDraftTags((activeTopic.tags || []).join(', '))
+    setDraftBody(activeTopic.body || '')
+    setEditing(true)
+  }
+
+  const saveEdit = function () {
+    if (!activeTopic || saving) return
+    setSaving(true)
+    setError('')
+    const tags = draftTags.split(/[,，]/).map(function (x) { return x.trim() }).filter(Boolean)
+    post('/wiki/topics/save', { id: activeTopic.id, title: draftTitle, body: draftBody, tags: tags }).then(function (res) {
+      setSaving(false)
+      if (!res || !res.ok) { setError('保存主题页失败：' + errorText(res, '请稍后重试')); return }
+      setEditing(false)
+      loadWiki(wikiScope, wikiProject)
+      if (props.onSaved) props.onSaved()
+    })
+  }
+
+  const projectOptions = Array.from(new Set([].concat(props.projects || [], (data && data.projects) || []).filter(Boolean)))
+
+  return h(Modal, {
+    title: 'LLM Wiki 主题百科', icon: 'file', label: 'LLM Wiki 主题百科',
+    style: { width: 'min(980px, 95vw)', height: 'min(680px, 90vh)' },
+    onClose: props.onClose,
+    headExtra: h(Chip, { tone: 'success' }, (wikiScope === 'global' ? '全局百科' : ('项目：' + (wikiProject || '未选'))) + ' · ' + topics.length + ' 篇'),
+  },
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px', flex: 1, minHeight: 0, padding: '12px 16px 16px' } },
+      h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+        h(Segmented, {
+          value: wikiScope,
+          onChange: function (v) { setEditing(false); setWikiScope(v) },
+          options: [
+            { value: 'global', label: '全局百科', icon: 'globe' },
+            { value: 'project', label: '项目百科', icon: 'folder' },
+          ],
+        }),
+        wikiScope === 'project'
+          ? h('select', { style: S.select, value: wikiProject, onChange: function (e) { setEditing(false); setWikiProject(e.target.value) } },
+              h('option', { value: '' }, '选择项目…'),
+              projectOptions.map(function (p) { return h('option', { key: p, value: p }, p) }))
+          : null,
+        h('span', { style: S.spacer }),
+        h(Button, { size: 'xs', kind: showLog ? 'primary' : 'ghost', icon: 'history', onClick: function () { setShowLog(!showLog) } }, showLog ? '返回百科' : '演进日志 log.md'),
+        h(Button, { size: 'xs', kind: 'primary', icon: 'sparkles', disabled: Boolean(compileJob && compileJob.running), onClick: startCompile },
+          (compileJob && compileJob.running) ? ('编译中 ' + (compileJob.compiled || 0) + '/' + (compileJob.total_topics || '…')) : '编译 / 更新百科')),
+      (compileJob && compileJob.running)
+        ? h('div', { style: { padding: '7px 10px', borderRadius: '8px', background: T.accentSoft, border: '1px solid ' + T.accentLine, fontSize: '11.5px', color: T.text } },
+            '正在编译：' + (compileJob.current || compileJob.stage || '规划主题中…') + '（' + (compileJob.compiled || 0) + '/' + (compileJob.total_topics || '?') + '）')
+        : null,
+      error ? h(ErrorBox, null, error) : null,
+      showLog
+        ? h('div', { className: 'mem0-scroll', style: { flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px', borderRadius: '10px', border: '1px solid ' + T.border, background: T.sunken } },
+            (logData && logData.lines && logData.lines.length)
+              ? logData.lines.map(function (ln, idx) { return h('div', { key: idx, style: { fontSize: '11.5px', padding: '4px 0', borderBottom: '1px dashed ' + T.border, color: T.textSoft } }, ln) })
+              : h('div', { style: S.hint }, '暂无演进日志记录。冲突合并、百科编译或知识体检后会自动追加到这里。'))
+        : h('div', { style: { display: 'grid', gridTemplateColumns: '250px minmax(0, 1fr)', gap: '12px', flex: 1, minHeight: 0 } },
+            h('div', { className: 'mem0-scroll', style: { display: 'flex', flexDirection: 'column', gap: '8px', overflowY: 'auto', paddingRight: '4px' } },
+              (data && data.index_md)
+                ? h('div', { style: { padding: '8px 10px', borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken, fontSize: '11px', color: T.textSoft, whiteSpace: 'pre-wrap' } }, data.index_md)
+                : null,
+              loading ? h('div', { style: S.hint }, '加载中…') : null,
+              (!loading && !topics.length)
+                ? h('div', { style: Object.assign({}, S.hint, { padding: '12px', textAlign: 'center', borderRadius: '9px', border: '1px dashed ' + T.border }) },
+                    '当前范围尚未编译主题页。点击右上角「编译 / 更新百科」即可按标签与内容自动汇总成可读专题页。')
+                : topics.map(function (tp) {
+                    const on = tp.id === selectedId
+                    return h('button', {
+                      key: tp.id, type: 'button', className: 'mem0-row',
+                      onClick: function () { setEditing(false); setSelectedId(tp.id) },
+                      style: {
+                        textAlign: 'left', padding: '9px 10px', borderRadius: '9px', cursor: 'pointer', fontFamily: 'inherit',
+                        border: '1px solid ' + (on ? T.accentLine : T.border),
+                        background: on ? T.accentSoft : T.surface,
+                      },
+                    },
+                      h('div', { style: { fontSize: '12.3px', fontWeight: 600, color: T.text } }, tp.title || tp.id),
+                      h('div', { style: { fontSize: '11px', color: T.dim, marginTop: '3px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, tp.summary || ''),
+                      (tp.tags && tp.tags.length)
+                        ? h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '5px' } },
+                            tp.tags.slice(0, 3).map(function (tg) { return h(Chip, { key: tg, tone: 'neutral' }, '#' + tg) }))
+                        : null)
+                  })),
+            h('div', { className: 'mem0-scroll', style: { display: 'flex', flexDirection: 'column', gap: '8px', overflowY: 'auto', padding: '12px 14px', borderRadius: '10px', border: '1px solid ' + T.border, background: T.surface } },
+              !activeTopic
+                ? h('div', { style: Object.assign({}, S.hint, { padding: '24px', textAlign: 'center' }) }, '在左侧选择一篇主题页阅读或编辑，或先点击「编译 / 更新百科」。')
+                : editing
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', flex: 1 } },
+                      h('input', { style: S.input, value: draftTitle, placeholder: '主题标题', onChange: function (e) { setDraftTitle(e.target.value) } }),
+                      h('input', { style: S.input, value: draftTags, placeholder: '标签（逗号分隔）', onChange: function (e) { setDraftTags(e.target.value) } }),
+                      h('textarea', { style: Object.assign({}, S.textarea, { flex: 1, minHeight: '280px', fontFamily: 'ui-monospace, monospace', fontSize: '12px' }), value: draftBody, onChange: function (e) { setDraftBody(e.target.value) } }),
+                      h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
+                        h(Button, { size: 'sm', onClick: function () { setEditing(false) } }, '取消'),
+                        h(Button, { kind: 'primary', size: 'sm', icon: 'check', disabled: saving, onClick: saveEdit }, saving ? '保存中…' : '保存主题页')))
+                  : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                        h('h3', { style: { margin: 0, fontSize: '14.5px', fontWeight: 650, color: T.text, flex: 1 } }, activeTopic.title),
+                        props.onOpenGraph ? h(Button, { kind: 'ghost', size: 'xs', icon: 'graph', onClick: function () { props.onOpenGraph(activeTopic.id) } }, '在图谱中定位') : null,
+                        h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', onClick: beginEdit }, '编辑')),
+                      (activeTopic.tags && activeTopic.tags.length)
+                        ? h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
+                            activeTopic.tags.map(function (tg) { return h(Chip, { key: tg, tone: 'accent' }, '#' + tg) }))
+                        : null,
+                      h('div', { style: { fontSize: '12.5px', lineHeight: 1.65, color: T.text, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, activeTopic.body),
+                      (activeTopic.links && activeTopic.links.length)
+                        ? h('div', { style: Object.assign({}, S.hint, { paddingTop: '8px', borderTop: '1px solid ' + T.border }) },
+                            '页面双链：' + activeTopic.links.map(function (lk) { return '[[' + lk + ']]' }).join(' · '))
+                        : null)))))
+}
+
 function MemoryPanel() {
   const [rows, setRows] = useState([])
   const [query, setQuery] = useState('')
@@ -3465,6 +4175,9 @@ function MemoryPanel() {
   const [transcriptFor, setTranscriptFor] = useState(null)
   const [drawerRow, setDrawerRow] = useState(null)
   const [graphFor, setGraphFor] = useState(null)
+  const [showWiki, setShowWiki] = useState(false)
+  const [showSuperseded, setShowSuperseded] = useState(false)
+  const [backendNotice, setBackendNotice] = useState(null)
   const initialized = useRef(false)
   const deletedSet = useRef(new Set())
   const pendingPatches = useRef(new Map())
@@ -3569,6 +4282,40 @@ function MemoryPanel() {
       }
     }).finally(function () { if (seq === loadSeq.current) setLoading(false) })
   }, [])
+
+  const handleBackendChanged = useCallback(function (nextBackend) {
+    const isWiki = nextBackend === 'wiki'
+    if (!isWiki) {
+      setGraphFor(null)
+      setShowWiki(false)
+      setPageFor('')
+    }
+    setStorage(function (prev) { return Object.assign({}, prev || {}, { backend: nextBackend }) })
+    setBackendNotice({
+      backend: nextBackend,
+      ts: Date.now(),
+      text: isWiki
+        ? '已切换至 Markdown LLM Wiki：已解锁「百科」与「图谱」视图'
+        : '已切换至 mem0 向量库：图谱与主题百科已隐藏（仅 Wiki 后端支持）',
+    })
+    loadStorage()
+    load()
+  }, [loadStorage, load])
+
+  useEffect(function () {
+    if (!backendNotice) return undefined
+    const timer = setTimeout(function () { setBackendNotice(null) }, 4500)
+    return function () { clearTimeout(timer) }
+  }, [backendNotice])
+
+  const restoreMemory = useCallback(function (id) {
+    if (!id) return
+    setActionError('')
+    post('/wiki/restore', { id: id }).then(function (res) {
+      if (!res || !res.ok) { setActionError('恢复记忆失败：' + errorText(res, '请稍后重试')); return }
+      load()
+    })
+  }, [load])
 
   useEffect(function () {
     try {
@@ -3686,13 +4433,20 @@ function MemoryPanel() {
   const filtered = useMemo(function () {
     const q = query.trim().toLowerCase()
     return rows.filter(function (row) {
+      if (!showSuperseded && row.status === 'superseded') return false
       if (level !== 'all' && (row.scope || 'project') !== level) return false
       if (about !== 'all' && (row.about || 'user') !== about) return false
       if (project && (row.project || '') !== project) return false
       if (q && String(row.memory || '').toLowerCase().indexOf(q) === -1) return false
       return true
     })
-  }, [rows, project, query, about, level])
+  }, [rows, project, query, about, level, showSuperseded])
+
+  const supersededCount = useMemo(function () {
+    let n = 0
+    for (const row of rows) if (row.status === 'superseded') n += 1
+    return n
+  }, [rows])
 
   const counts = useMemo(function () {
     const out = { all: rows.length, global: 0, project: 0, session: 0 }
@@ -4004,6 +4758,7 @@ function MemoryPanel() {
     onRemove: remove, onPromote: promote, onEdit: function (row) { setDrawerRow(row) },
     onPage: wikiActive ? function (id) { setPageFor(id) } : null,
     onTranscript: wikiActive ? function (id) { setTranscriptFor(id) } : null,
+    onRestore: wikiActive ? restoreMemory : null,
   }
 
   const tab = function (id, icon, label, count) {
@@ -4126,10 +4881,11 @@ function MemoryPanel() {
         storage
           ? h(Chip, {
               tone: wikiActive ? 'success' : 'accent',
-              title: wikiActive ? 'Markdown 记忆库：全文检索，不需要 embedding 接口' : 'mem0 向量库：语义检索',
-            }, h(Icon, { name: wikiActive ? 'file' : 'database', size: 9 }), wikiActive ? 'Markdown' : 'mem0')
+              title: wikiActive ? 'Markdown LLM Wiki：主题百科、全文检索与双链图谱' : 'mem0 向量库：语义检索（无图谱/百科）',
+            }, h(Icon, { name: wikiActive ? 'file' : 'database', size: 9 }), wikiActive ? 'LLM Wiki' : 'mem0')
           : null,
         h('span', { style: S.spacer }),
+        wikiActive ? h(Button, { kind: 'ghost', size: 'sm', icon: 'file', title: '主题百科（index.md / topics / log.md）', onClick: function () { setShowWiki(true) } }, '百科') : null,
         wikiActive ? h(Button, { kind: 'ghost', size: 'sm', icon: 'graph', title: '知识图谱（可配置）', onClick: function () { setGraphFor('') } }, '图谱') : null,
         h(Button, { kind: 'ghost', size: 'sm', icon: 'refresh', title: '刷新', disabled: loading, onClick: function () { setActionError(''); loadStorage(); load() } }),
         h(Button, {
@@ -4137,8 +4893,10 @@ function MemoryPanel() {
           onClick: function () { setSettingsFor(''); setShowSettings(true) },
         })),
       h('div', { style: S.statRow },
-        h(StatCard, { value: counts.all, label: '全部记忆', icon: 'layers', color: T.text, active: level === 'all',
+        h(StatCard, { value: counts.all, label: '全部', icon: 'layers', color: T.text, active: level === 'all',
           onClick: function () { setLevel('all'); setAbout('all'); setProject('') } }),
+        h(StatCard, { value: counts.global, label: '全局', icon: 'globe', color: T.accent, active: level === 'global',
+          onClick: function () { setAbout('all'); setProject(''); setLevel(level === 'global' ? 'all' : 'global') } }),
         h(StatCard, { value: counts.project, label: '项目级', icon: 'folder', color: T.success, active: level === 'project',
           onClick: function () { setAbout('all'); setLevel(level === 'project' ? 'all' : 'project') } }),
         h(StatCard, { value: counts.session, label: '会话级', icon: 'message', color: T.warn, active: level === 'session',
@@ -4178,7 +4936,26 @@ function MemoryPanel() {
         scope === 'all'
           ? h(Button, { kind: 'ghost', size: 'xs', onClick: function () { collapseAll(allKeys) } }, '全部折叠')
           : null,
+        (scope === 'all' && wikiActive && supersededCount > 0)
+          ? h(Button, { kind: showSuperseded ? 'primary' : 'ghost', size: 'xs', onClick: function () { setShowSuperseded(!showSuperseded) } },
+              (showSuperseded ? '隐藏已过时' : '含已过时') + ' (' + supersededCount + ')')
+          : null,
         h(Button, { kind: 'primary', size: 'sm', icon: 'plus', onClick: function () { setShowAdd(true) } }, '新建')),
+      backendNotice
+        ? h('div', {
+            key: backendNotice.ts,
+            className: 'mem0-backend-banner',
+            style: {
+              display: 'flex', alignItems: 'center', gap: '7px', padding: '7px 10px', borderRadius: '8px',
+              background: backendNotice.backend === 'wiki' ? T.successSoft : T.accentSoft,
+              border: '1px solid ' + (backendNotice.backend === 'wiki' ? T.success : T.accentLine),
+              fontSize: '11.5px', color: T.text,
+            },
+          },
+            h(Icon, { name: backendNotice.backend === 'wiki' ? 'sparkles' : 'database', size: 12 }),
+            h('span', { style: { flex: 1 } }, backendNotice.text),
+            h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setBackendNotice(null) } }, '知道了'))
+        : null,
       backfill.state === 'running'
         ? h('div', {
             style: {
@@ -4192,7 +4969,7 @@ function MemoryPanel() {
             h(Button, { kind: 'ghost', size: 'xs', onClick: stopBackfill }, '停止'))
         : null),
 
-    h('div', { className: 'mem0-scroll', style: S.body },
+    h('div', { key: 'body-' + (wikiActive ? 'wiki' : 'mem0'), className: 'mem0-scroll mem0-switch-fx', style: S.body },
       selectedCount
         ? h('div', { style: S.selBar },
             h(Icon, { name: 'check', size: 12 }),
@@ -4245,10 +5022,19 @@ function MemoryPanel() {
     showSettings ? h(Settings, {
       sessions: sessions, titles: titles, backfill: backfill, initialSession: settingsFor,
       onStart: startBackfill, onStop: stopBackfill, onSaved: load,
+      onBackendChanged: handleBackendChanged,
       onClose: function () { setShowSettings(false) },
     }) : null,
+    (showWiki && wikiActive)
+      ? h(WikiView, {
+          projects: projectNames, initialProject: project,
+          onClose: function () { setShowWiki(false) },
+          onSaved: load,
+          onOpenGraph: function (id) { setShowWiki(false); setGraphFor(id || '') },
+        })
+      : null,
     pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') }, onOpenGraph: function (id) { setPageFor(''); setGraphFor(id) } }) : null,
-    graphFor !== null
+    (graphFor !== null && wikiActive)
       ? h(GraphView, {
           projects: projectNames, initialProject: project, initialFocusId: graphFor || '',
           onClose: function () { setGraphFor(null) },
@@ -4278,7 +5064,7 @@ Object.assign(exports, {
   TranscriptView: TranscriptView, PageView: PageView, MemoryPanel: MemoryPanel,
   MemoryRow: MemoryRow, MemoryDrawer: MemoryDrawer, Button: Button, Segmented: Segmented,
   SessionsView: SessionsView, AssistView: AssistView, Modal: Modal,
-  embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse, GraphView: GraphView, DEFAULT_GRAPH_CONFIG: DEFAULT_GRAPH_CONFIG, normalizeGraphConfig: normalizeGraphConfig, layoutGraph: layoutGraph, zoomAroundPoint: zoomAroundPoint,
+  embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse, GraphView: GraphView, WikiView: WikiView, DEFAULT_GRAPH_CONFIG: DEFAULT_GRAPH_CONFIG, normalizeGraphConfig: normalizeGraphConfig, layoutGraph: layoutGraph, zoomAroundPoint: zoomAroundPoint,
 })
 
 exports.apply = function apply(ctx) {

@@ -670,6 +670,7 @@ export function apply(ctx, config = {}) {
       autoInject: raw.autoInject !== false,
       preStepRecall: raw.preStepRecall !== false,
       wikiDistill: raw.wikiDistill !== false,
+      wikiReconcile: raw.wikiReconcile !== false,
     })
   }
 
@@ -1743,12 +1744,13 @@ export function apply(ctx, config = {}) {
                 autoInject: settings.autoInject !== false,
                 preStepRecall: settings.preStepRecall !== false,
                 wikiDistill: settings.wikiDistill !== false,
+                wikiReconcile: settings.wikiReconcile !== false,
               })
             }
             const body = await readBody(req)
             if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             const hasGlobalField = body.policy !== undefined || body.autoAgentNote !== undefined
-              || body.autoInject !== undefined || body.preStepRecall !== undefined || body.wikiDistill !== undefined
+              || body.autoInject !== undefined || body.preStepRecall !== undefined || body.wikiDistill !== undefined || body.wikiReconcile !== undefined
             if (hasGlobalField) {
               if (body.policy !== undefined && !['delete', 'delete-all', 'promote', 'keep'].includes(String(body.policy))) {
                 return send(res, 400, { ok: false, error: 'bad policy' })
@@ -1756,7 +1758,7 @@ export function apply(ctx, config = {}) {
               if (body.autoAgentNote !== undefined && typeof body.autoAgentNote !== 'boolean') {
                 return send(res, 400, { ok: false, error: 'bad autoAgentNote' })
               }
-              for (const key of ['autoInject', 'preStepRecall', 'wikiDistill']) {
+              for (const key of ['autoInject', 'preStepRecall', 'wikiDistill', 'wikiReconcile']) {
                 if (body[key] !== undefined && typeof body[key] !== 'boolean') {
                   return send(res, 400, { ok: false, error: 'bad ' + key })
                 }
@@ -1767,6 +1769,7 @@ export function apply(ctx, config = {}) {
               if (body.autoInject !== undefined) settings.autoInject = body.autoInject
               if (body.preStepRecall !== undefined) settings.preStepRecall = body.preStepRecall
               if (body.wikiDistill !== undefined) settings.wikiDistill = body.wikiDistill
+              if (body.wikiReconcile !== undefined) settings.wikiReconcile = body.wikiReconcile
               const ok = writeJson(globalSettingsPath, settings)
               return send(res, ok ? 200 : 500, {
                 ok: ok,
@@ -1775,6 +1778,7 @@ export function apply(ctx, config = {}) {
                 autoInject: settings.autoInject !== false,
                 preStepRecall: settings.preStepRecall !== false,
                 wikiDistill: settings.wikiDistill !== false,
+                wikiReconcile: settings.wikiReconcile !== false,
               })
             }
             if (!body.session) return send(res, 400, { ok: false, error: 'session required' })
@@ -2131,6 +2135,99 @@ export function apply(ctx, config = {}) {
           if (path === '/wiki/vectors/status') {
             const data = await httpJsonAll('/wiki/vectors/status', 15000)
             return send(res, data ? 200 : 502, data || { ok: false, error: 'vector status unavailable' })
+          }
+          if (path === '/wiki/lint/start' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const payload = {}
+            if (typeof body.project === 'string' && body.project) payload.project = body.project
+            if (typeof body.scope === 'string' && body.scope) payload.scope = body.scope
+            if (body.limit !== undefined && Number.isFinite(Number(body.limit)) && Number(body.limit) >= 1) payload.limit = Math.floor(Number(body.limit))
+            if (body.sync === true) payload.sync = true
+            const data = await httpJsonPostAll('/wiki/lint/start', payload, body.sync === true ? 120000 : 15000)
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki lint start failed' })
+          }
+          if (path === '/wiki/lint/status') {
+            const data = await httpJsonAll('/wiki/lint/status', 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'wiki lint status unavailable' })
+          }
+          if (path === '/wiki/lint/apply' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const items = Array.isArray(body.items) ? body.items : []
+            const data = await httpJsonPostAll('/wiki/lint/apply', { items: items }, 30000)
+            if (data && data.ok && data.applied) invalidatePanel()
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki lint apply failed' })
+          }
+          if (path === '/wiki/topics') {
+            const qs = new URLSearchParams()
+            for (const key of ['scope', 'project']) {
+              const v = url.searchParams.get(key)
+              if (v) qs.set(key, v)
+            }
+            const data = await httpJsonAll('/wiki/topics' + (qs.toString() ? '?' + qs.toString() : ''), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'wiki topics unavailable' })
+          }
+          if (path === '/wiki/topics/compile' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const payload = {
+              scope: body.scope === 'global' ? 'global' : 'project',
+            }
+            if (typeof body.project === 'string' && body.project) payload.project = body.project
+            if (body.max_topics !== undefined && Number.isFinite(Number(body.max_topics))) payload.max_topics = Math.floor(Number(body.max_topics))
+            if (body.sync === true) payload.sync = true
+            const data = await httpJsonPostAll('/wiki/topics/compile', payload, body.sync === true ? 120000 : 15000)
+            if (data && data.ok && body.sync === true) invalidatePanel()
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki topics compile failed' })
+          }
+          if (path === '/wiki/topics/status') {
+            const data = await httpJsonAll('/wiki/topics/status', 15000)
+            if (data && data.ok && data.done) invalidatePanel()
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'wiki topics status unavailable' })
+          }
+          if (path === '/wiki/topics/save' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const data = await httpJsonPostAll('/wiki/topics/save', body, 20000)
+            if (data && data.ok) invalidatePanel()
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki topic save failed' })
+          }
+          if (path === '/wiki/log') {
+            const qs = new URLSearchParams()
+            for (const key of ['scope', 'project', 'limit']) {
+              const v = url.searchParams.get(key)
+              if (v) qs.set(key, v)
+            }
+            const data = await httpJsonAll('/wiki/log' + (qs.toString() ? '?' + qs.toString() : ''), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'wiki log unavailable' })
+          }
+          if (path === '/wiki/promote/suggest' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const payload = {}
+            if (typeof body.project === 'string' && body.project) payload.project = body.project
+            if (typeof body.session === 'string' && body.session) payload.session = body.session
+            if (body.limit !== undefined && Number.isFinite(Number(body.limit))) payload.limit = Math.floor(Number(body.limit))
+            const data = await httpJsonPostAll('/wiki/promote/suggest', payload, 60000)
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki promote suggest failed' })
+          }
+          if (path === '/wiki/promote/apply' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const items = Array.isArray(body.items) ? body.items : []
+            const data = await httpJsonPostAll('/wiki/promote/apply', { items: items }, 60000)
+            if (data && data.ok && data.promoted) invalidatePanel()
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki promote apply failed' })
+          }
+          if (path === '/wiki/restore' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const id = String(body.id || '').trim()
+            if (!id) return send(res, 400, { ok: false, error: 'id required' })
+            const data = await httpJsonPostAll('/wiki/update', { id: id, patch: { status: 'active' } }, 15000)
+            if (data && data.ok) invalidatePanel()
+            return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'wiki restore failed' })
           }
           if (path === '/wiki/compact' && req.method === 'POST') {
             const body = await readBody(req)
