@@ -153,8 +153,13 @@ const S = {
   meta: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '10.8px', color: T.faint, flexWrap: 'wrap' },
   actions: { display: 'flex', gap: '4px', justifyContent: 'flex-end', marginTop: '1px', flexWrap: 'wrap' },
   grid: {
-    display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))',
-    gap: '9px', paddingBottom: '4px',
+    display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))',
+    gap: '10px', padding: '4px 0 12px',
+  },
+  gridBox: {
+    display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))',
+    gap: '10px', padding: '10px 12px 12px', background: T.sunken,
+    borderTop: '1px solid ' + T.border,
   },
   gcard: {
     border: '1px solid ' + T.border, borderRadius: '11px', padding: '11px 12px',
@@ -274,6 +279,9 @@ const ICONS = {
   close: ['M6 6l12 12', 'M18 6L6 18'],
   server: ['M4 5h16v6H4z', 'M4 13h16v6H4z', 'M7.5 8h.01', 'M7.5 16h.01'],
   graph: ['M6 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z', 'M18 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z', 'M12 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z', 'M8.2 6.6l7.6-1.2', 'M7.4 7.6l3.4 9', 'M16.6 7.6l-3.4 9'],
+  eye: ['M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z'],
+  book: ['M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16.5H6.5A2.5 2.5 0 0 0 4 21z', 'M4 5.5V21', 'M8 7h8', 'M8 11h6'],
+  code: ['M8.5 7L3.5 12l5 5', 'M15.5 7l5 5-5 5', 'M13.5 5l-3 14'],
 }
 
 function Icon(props) {
@@ -373,6 +381,49 @@ function StyleSheet() {
     '@keyframes mem0-backend-pulse { 0% { box-shadow: 0 0 0 0 var(--mem0-accent-line); } 50% { box-shadow: 0 0 0 6px var(--mem0-accent-soft); } 100% { box-shadow: 0 0 0 0 transparent; } }',
     '.mem0-switch-fx { animation: mem0-pop-in .28s cubic-bezier(.22,1,.36,1); }',
     '.mem0-backend-banner { animation: mem0-pop-in .26s ease-out, mem0-backend-pulse .85s ease-out; }',
+    // Markdown typography shared by WikiView, PageView, MemoryDrawer, and expanded home cards.
+    '.mem0-md { font-size: 12.8px; line-height: 1.68; color: var(--mem0-text); word-break: break-word; }',
+    '.mem0-md > :first-child { margin-top: 0 !important; }',
+    '.mem0-md > :last-child { margin-bottom: 0 !important; }',
+    '.mem0-md h1 { font-size: 16.5px; font-weight: 700; margin: 14px 0 8px; padding-bottom: 5px; border-bottom: 1px solid var(--mem0-border); letter-spacing: -0.015em; }',
+    '.mem0-md h2 { font-size: 14.2px; font-weight: 660; margin: 14px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--mem0-border); color: var(--mem0-text); }',
+    '.mem0-md h3 { font-size: 13.2px; font-weight: 640; margin: 11px 0 5px; color: var(--mem0-text); }',
+    '.mem0-md h4 { font-size: 12.5px; font-weight: 620; margin: 9px 0 4px; color: var(--mem0-text-soft); }',
+    '.mem0-md p { margin: 0 0 8px; }',
+    '.mem0-md ul, .mem0-md ol { margin: 0 0 9px; padding-left: 19px; }',
+    '.mem0-md li { margin: 3px 0; }',
+    '.mem0-md li > p { margin: 0; }',
+    '.mem0-md blockquote { margin: 8px 0; padding: 6px 11px; border-left: 3px solid var(--mem0-accent); background: var(--mem0-sunken); border-radius: 0 7px 7px 0; color: var(--mem0-text-soft); }',
+    '.mem0-md code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.9em; padding: 1px 5px; border-radius: 4px; background: var(--mem0-sunken); border: 1px solid var(--mem0-border); }',
+    '.mem0-md pre { margin: 8px 0; padding: 9px 11px; border-radius: 8px; background: var(--mem0-sunken); border: 1px solid var(--mem0-border); overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; line-height: 1.55; }',
+    '.mem0-md pre code { padding: 0; border: none; background: transparent; font-size: inherit; }',
+    '.mem0-md hr { border: none; border-top: 1px solid var(--mem0-border); margin: 11px 0; }',
+    '.mem0-md table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12px; }',
+    '.mem0-md th, .mem0-md td { border: 1px solid var(--mem0-border); padding: 5px 8px; text-align: left; vertical-align: top; }',
+    '.mem0-md th { background: var(--mem0-sunken); font-weight: 620; }',
+    '.mem0-md a { color: var(--mem0-accent); text-decoration: none; }',
+    '.mem0-md a:hover { text-decoration: underline; }',
+    '.mem0-md details { margin: 6px 0; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--mem0-border); background: var(--mem0-sunken); }',
+    '.mem0-md summary { cursor: pointer; font-size: 11.5px; font-weight: 600; color: var(--mem0-text-soft); user-select: none; }',
+    '.mem0-md-compact { font-size: 12.2px; line-height: 1.58; }',
+    '.mem0-md-compact h1 { font-size: 14px; margin: 8px 0 4px; }',
+    '.mem0-md-compact h2 { font-size: 13px; margin: 8px 0 4px; }',
+    '.mem0-md-compact h3, .mem0-md-compact h4 { font-size: 12.3px; margin: 6px 0 3px; }',
+    '.mem0-md-compact p, .mem0-md-compact ul, .mem0-md-compact ol { margin-bottom: 5px; }',
+    '.mem0-wikilink { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; margin: 0 1px; border-radius: 5px; border: 1px solid var(--mem0-accent-line); background: var(--mem0-accent-soft); color: var(--mem0-accent); font-size: 0.92em; font-weight: 560; line-height: 1.45; font-family: inherit; vertical-align: baseline; }',
+    'button.mem0-wikilink { cursor: pointer; transition: filter .12s ease, background .12s ease; }',
+    'button.mem0-wikilink:hover { filter: brightness(1.06); }',
+    '.mem0-wikilink-ref { border-color: var(--mem0-border); background: var(--mem0-sunken); color: var(--mem0-dim); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.84em; font-weight: 500; }',
+    'button.mem0-wikilink-ref:hover { color: var(--mem0-accent); border-color: var(--mem0-accent-line); }',
+    '.mem0-expand-btn { display: inline-flex; align-items: center; gap: 3px; border: none; background: transparent; color: var(--mem0-accent); font-size: 11.2px; font-weight: 560; font-family: inherit; padding: 1px 4px; margin-left: 4px; border-radius: 4px; cursor: pointer; }',
+    '.mem0-expand-btn:hover { background: var(--mem0-accent-soft); }',
+    '.mem0-memcard { transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease, background .16s ease; }',
+    '.mem0-memcard:hover { border-color: var(--mem0-accent-line) !important; box-shadow: var(--mem0-shadow-md) !important; transform: translateY(-1px); }',
+    '.mem0-memcard .mem0-card-tools { opacity: 0.58; transition: opacity .15s ease; }',
+    '.mem0-memcard:hover .mem0-card-tools, .mem0-memcard:focus-within .mem0-card-tools { opacity: 1; }',
+    '.mem0-clamp-3 { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; text-overflow: ellipsis; }',
+    '.mem0-detail-btn { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--mem0-accent-line); background: var(--mem0-accent-soft); color: var(--mem0-accent); font-size: 11px; font-weight: 580; font-family: inherit; cursor: pointer; transition: filter .14s ease, background .14s ease; flex: none; }',
+    '.mem0-detail-btn:hover { filter: brightness(1.07); }',
     '@media (prefers-reduced-motion: reduce) {',
     '  * { animation-duration: .01ms !important; transition-duration: .01ms !important; }',
     '}',
@@ -858,6 +909,315 @@ function highlight(text, query) {
   return parts
 }
 
+const HEX_ID_RE = /^[a-f0-9]{16,32}$/i
+
+function isHexId(value) {
+  return HEX_ID_RE.test(String(value || '').trim())
+}
+
+/** Strip inline Markdown punctuation for clean single-line subtitles/cards. */
+function stripMdInline(text) {
+  return String(text || '')
+    .replace(/<details>[\s\S]*?<\/details>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\[\[([^\]]+)\]\]/g, function (_, t) { return isHexId(t) ? '' : t })
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/(^|\s)\*([^*\s][^*]*?)\*(?=\s|$|[.,;:!?，。；：！？])/g, '$1$2')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Extract a concise preview for compact home-list cards while reporting
+ * whether the full entry contains long or multi-block Markdown content.
+ */
+function summarizeMarkdown(raw, maxChars) {
+  const limit = maxChars || 160
+  const src = String(raw || '').replace(/\r\n?/g, '\n')
+  const withoutFront = src.replace(/^---\n[\s\S]*?\n---\n?/, '')
+  const hasDetails = /<details>[\s\S]*?<\/details>/i.test(withoutFront)
+  const clean = withoutFront.replace(/<details>[\s\S]*?<\/details>/gi, '').trim()
+  const lines = clean.split('\n')
+  const nonEmpty = lines.filter(function (l) { return l.trim().length > 0 })
+  const hasBlockMd = hasDetails || /(?:^|\n)\s*(?:#{1,4}\s+|```|>\s+|[-*+]\s+|\d+[.)]\s+|\|[^\n]+\|)/.test(clean)
+  // Pick the first substantive paragraph/list lead (skip bare headings & reference footers).
+  const picked = []
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim()
+    if (!t) {
+      if (picked.length) break
+      continue
+    }
+    if (/^#{1,6}\s+/.test(t)) {
+      if (picked.length) break
+      continue
+    }
+    if (/^参考来源[:：]/.test(t) || /^---+$/.test(t) || /^```/.test(t)) {
+      if (picked.length) break
+      continue
+    }
+    picked.push(t.replace(/^[-*+]\s+/, '').replace(/^\d+[.)]\s+/, '').replace(/^>\s?/, ''))
+    if (picked.join(' ').length >= limit) break
+  }
+  let lead = picked.join(' ').trim()
+  if (!lead) lead = stripMdInline(clean)
+  let truncated = false
+  if (lead.length > limit) {
+    lead = lead.slice(0, limit).replace(/\s+\S*$/, function (m) { return m.length < 18 ? '' : m }) + '…'
+    truncated = true
+  } else if (clean.length > lead.length + 18 || hasDetails || nonEmpty.length > picked.length) {
+    truncated = true
+  }
+  return {
+    text: lead,
+    truncated: truncated,
+    charCount: withoutFront.trim().length,
+    lineCount: nonEmpty.length,
+    hasBlockMd: hasBlockMd,
+  }
+}
+
+/** Safe, zero-dependency inline Markdown renderer using React elements. */
+function renderInlineMd(text, opts, keyPrefix) {
+  const str = String(text || '')
+  if (!str) return null
+  const options = opts || {}
+  const prefix = keyPrefix || 'in'
+  const tokenRe = /`([^`\n]+)`|\[\[([^\]\n]+)\]\]|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|~~([^~\n]+?)~~|\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*/g
+  const out = []
+  let last = 0
+  let idx = 0
+  let m
+  while ((m = tokenRe.exec(str)) !== null) {
+    if (m.index > last) {
+      out.push(highlight(str.slice(last, m.index), options.query))
+    }
+    const k = prefix + '-' + (idx++)
+    if (m[1] !== undefined) {
+      out.push(h('code', { key: k }, highlight(m[1], options.query)))
+    } else if (m[2] !== undefined) {
+      const target = m[2].trim()
+      const isRef = isHexId(target)
+      const label = isRef ? ('#' + target.slice(0, 6)) : target
+      const cls = isRef ? 'mem0-wikilink mem0-wikilink-ref' : 'mem0-wikilink'
+      if (typeof options.onWikiLink === 'function') {
+        out.push(h('button', {
+          key: k, type: 'button', className: cls,
+          title: isRef ? ('查看引用记忆：' + target) : ('跳转到主题：' + target),
+          onClick: function (e) { e.stopPropagation(); options.onWikiLink(target, isRef) },
+        }, isRef ? null : h(Icon, { name: 'link', size: 9 }), label))
+      } else {
+        out.push(h('span', { key: k, className: cls, title: target }, label))
+      }
+    } else if (m[3] !== undefined && m[4] !== undefined) {
+      out.push(h('a', { key: k, href: m[4], target: '_blank', rel: 'noopener noreferrer', onClick: function (e) { e.stopPropagation() } }, highlight(m[3], options.query)))
+    } else if (m[5] !== undefined || m[6] !== undefined) {
+      const inner = m[5] !== undefined ? m[5] : m[6]
+      out.push(h('strong', { key: k }, renderInlineMd(inner, options, k + 'b')))
+    } else if (m[7] !== undefined) {
+      out.push(h('del', { key: k }, renderInlineMd(m[7], options, k + 'd')))
+    } else if (m[8] !== undefined) {
+      out.push(h('em', { key: k }, renderInlineMd(m[8], options, k + 'i')))
+    }
+    last = tokenRe.lastIndex
+  }
+  if (last < str.length) {
+    out.push(highlight(str.slice(last), options.query))
+  }
+  return out.length === 1 ? out[0] : out
+}
+
+function parseMdTableRow(line) {
+  return String(line || '').trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(function (c) { return c.trim() })
+}
+
+function renderMdBlocks(src, opts, keyPrefix) {
+  const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n')
+  const blocks = []
+  let i = 0
+  let bk = 0
+  const nextKey = function (tag) { return (keyPrefix || 'md') + '-' + tag + '-' + (bk++) }
+  const isTableSep = function (line) {
+    return /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(String(line || '').trim())
+  }
+  const isBlockStart = function (line, nextLine) {
+    const t = String(line || '').trim()
+    if (!t) return true
+    if (/^```/.test(t)) return true
+    if (/^#{1,4}\s+/.test(t)) return true
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(t)) return true
+    if (/^>\s?/.test(t)) return true
+    if (/^[-*+]\s+/.test(t)) return true
+    if (/^\d+[.)]\s+/.test(t)) return true
+    if (t.indexOf('|') !== -1 && isTableSep(nextLine)) return true
+    return false
+  }
+
+  while (i < lines.length) {
+    const rawLine = lines[i]
+    const trimmed = rawLine.trim()
+    if (!trimmed) { i++; continue }
+
+    // Fenced code block
+    if (/^```/.test(trimmed)) {
+      const lang = trimmed.slice(3).trim()
+      const codeLines = []
+      i++
+      while (i < lines.length && !/^```\s*$/.test(lines[i].trim())) {
+        codeLines.push(lines[i])
+        i++
+      }
+      if (i < lines.length) i++
+      blocks.push(h('pre', { key: nextKey('pre'), 'data-lang': lang || undefined }, h('code', null, codeLines.join('\n'))))
+      continue
+    }
+
+    // Headings H1..H4
+    const hm = trimmed.match(/^(#{1,4})\s+(.+)$/)
+    if (hm) {
+      const tag = 'h' + hm[1].length
+      const k = nextKey(tag)
+      blocks.push(h(tag, { key: k }, renderInlineMd(hm[2], opts, k)))
+      i++
+      continue
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push(h('hr', { key: nextKey('hr') }))
+      i++
+      continue
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const qLines = []
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ''))
+        i++
+      }
+      const k = nextKey('bq')
+      blocks.push(h('blockquote', { key: k }, renderMdBlocks(qLines.join('\n'), opts, k)))
+      continue
+    }
+
+    // Pipe table
+    if (trimmed.indexOf('|') !== -1 && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = parseMdTableRow(rawLine)
+      i += 2
+      const rows = []
+      while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') !== -1) {
+        rows.push(parseMdTableRow(lines[i]))
+        i++
+      }
+      const k = nextKey('tbl')
+      blocks.push(h('table', { key: k },
+        h('thead', null, h('tr', null, headers.map(function (c, ci) { return h('th', { key: ci }, renderInlineMd(c, opts, k + 'h' + ci)) }))),
+        h('tbody', null, rows.map(function (r, ri) {
+          return h('tr', { key: ri }, headers.map(function (_, ci) { return h('td', { key: ci }, renderInlineMd(r[ci] || '', opts, k + 'r' + ri + 'c' + ci)) }))
+        }))))
+      continue
+    }
+
+    // Unordered list
+    if (/^\s*[-*+]\s+/.test(rawLine)) {
+      const items = []
+      while (i < lines.length) {
+        const lm = lines[i].match(/^\s*[-*+]\s+(.+)$/)
+        if (lm) {
+          items.push(lm[1])
+          i++
+        } else if (items.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*\d+[.)]\s+/.test(lines[i])) {
+          items[items.length - 1] += '\n' + lines[i].trim()
+          i++
+        } else {
+          break
+        }
+      }
+      const k = nextKey('ul')
+      blocks.push(h('ul', { key: k }, items.map(function (it, ii) {
+        const parts = it.split('\n')
+        return h('li', { key: ii }, parts.map(function (pt, pi) {
+          return pi === 0 ? renderInlineMd(pt, opts, k + 'i' + ii + 'p' + pi) : [h('br', { key: 'br' + pi }), renderInlineMd(pt, opts, k + 'i' + ii + 'p' + pi)]
+        }))
+      })))
+      continue
+    }
+
+    // Ordered list
+    if (/^\s*\d+[.)]\s+/.test(rawLine)) {
+      const items = []
+      while (i < lines.length) {
+        const lm = lines[i].match(/^\s*\d+[.)]\s+(.+)$/)
+        if (lm) {
+          items.push(lm[1])
+          i++
+        } else if (items.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*[-*+]\s+/.test(lines[i])) {
+          items[items.length - 1] += '\n' + lines[i].trim()
+          i++
+        } else {
+          break
+        }
+      }
+      const k = nextKey('ol')
+      blocks.push(h('ol', { key: k }, items.map(function (it, ii) {
+        const parts = it.split('\n')
+        return h('li', { key: ii }, parts.map(function (pt, pi) {
+          return pi === 0 ? renderInlineMd(pt, opts, k + 'i' + ii + 'p' + pi) : [h('br', { key: 'br' + pi }), renderInlineMd(pt, opts, k + 'i' + ii + 'p' + pi)]
+        }))
+      })))
+      continue
+    }
+
+    // Paragraph
+    const pLines = []
+    while (i < lines.length) {
+      if (pLines.length && isBlockStart(lines[i], lines[i + 1])) break
+      pLines.push(lines[i])
+      i++
+    }
+    const pk = nextKey('p')
+    blocks.push(h('p', { key: pk }, pLines.map(function (pl, pi) {
+      return pi === 0 ? renderInlineMd(pl, opts, pk + 'l' + pi) : [h('br', { key: 'br' + pi }), renderInlineMd(pl, opts, pk + 'l' + pi)]
+    })))
+  }
+  return blocks
+}
+
+/** Full Markdown block + inline renderer (with native <details> support). */
+function MarkdownView(props) {
+  const raw = String(props.text || '')
+  const opts = { query: props.query, onWikiLink: props.onWikiLink }
+  const cls = 'mem0-md' + (props.compact ? ' mem0-md-compact' : '') + (props.className ? (' ' + props.className) : '')
+  if (!raw.trim()) return h('div', { className: cls, style: props.style }, null)
+  const parts = []
+  const detRe = /<details>\s*(?:<summary>([\s\S]*?)<\/summary>)?([\s\S]*?)<\/details>/gi
+  let last = 0
+  let idx = 0
+  let m
+  while ((m = detRe.exec(raw)) !== null) {
+    if (m.index > last) {
+      parts.push(h('div', { key: 'seg-' + idx++ }, renderMdBlocks(raw.slice(last, m.index), opts, 's' + idx)))
+    }
+    const sumText = (m[1] || '展开详情').trim()
+    const bodyText = (m[2] || '').trim()
+    parts.push(h('details', { key: 'det-' + idx++ },
+      h('summary', null, sumText),
+      h('div', { style: { marginTop: '6px' } }, renderMdBlocks(bodyText, opts, 'd' + idx))))
+    last = detRe.lastIndex
+  }
+  if (last < raw.length) {
+    parts.push(h('div', { key: 'seg-' + idx++ }, renderMdBlocks(raw.slice(last), opts, 's' + idx)))
+  }
+  return h('div', { className: cls, style: props.style }, parts)
+}
+
 function sessionLabel(item, titles) {
   const title = titles && titles[item.id]
   if (title) return title
@@ -956,6 +1316,7 @@ function MemoryRow(props) {
   }, [menuOpen, menuNode])
 
   const actions = []
+  if (row.kind === 'topic' && props.onOpenWiki) actions.push({ key: 'wiki', label: '在百科中阅读', icon: 'book', run: function () { props.onOpenWiki(row) } })
   if (props.onPage) actions.push({ key: 'page', label: '页面', icon: 'file', run: function () { props.onPage(row.id) } })
   if (props.onTranscript) actions.push({ key: 'raw', label: '原文', icon: 'history', run: function () { props.onTranscript(row.id) } })
   if (row.scope !== 'project') {
@@ -972,39 +1333,70 @@ function MemoryRow(props) {
   })
   actions.push({ key: 'delete', label: pending ? '再次点击确认删除' : '删除', icon: 'trash', danger: true, run: function () { props.onRemove(row.id) } })
 
+  const isTopic = row.kind === 'topic'
+  const summary = useMemo(function () {
+    return summarizeMarkdown(row.memory, 180)
+  }, [row.memory, isTopic])
+  const isLong = isTopic || summary.truncated || summary.hasBlockMd || summary.lineCount > 3
+  const qLower = String(props.query || '').trim().toLowerCase()
+  const queryInTail = Boolean(qLower && isLong && summary.text.toLowerCase().indexOf(qLower) === -1 && String(row.memory || '').toLowerCase().indexOf(qLower) !== -1)
+  const mdOpts = { query: props.query, onWikiLink: props.onWikiLink }
+  const rowTags = Array.isArray(row.tags) ? row.tags : []
+
+  const cardStyle = {
+    position: 'relative',
+    height: '150px',
+    boxSizing: 'border-box',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+    padding: '11px 12px 9px',
+    borderRadius: '11px',
+    border: '1px solid ' + (selected ? T.accent : (isTopic ? T.accentLine : T.border)),
+    background: selected
+      ? T.accentSoft
+      : (isTopic ? 'color-mix(in srgb, var(--mem0-accent) 4%, var(--mem0-surface))' : T.surface),
+    boxShadow: isTopic ? ('inset 0 2px 0 ' + T.accent + ', ' + T.shadowSm) : T.shadowSm,
+    overflow: 'hidden',
+  }
+
   return h('div', {
-    className: 'mem0-row',
-    style: Object.assign({}, S.row, selected ? { background: T.accentSoft } : null, {
-      position: 'relative', paddingLeft: '10px',
-    }),
+    className: 'mem0-memcard',
+    style: cardStyle,
   },
-    h('div', { style: { display: 'flex', gap: '8px', alignItems: 'flex-start' } },
+    // Top header: fixed single row (checkbox + title/scope + subtle tool icons)
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minHeight: '22px', flex: 'none' } },
       h('input', {
         type: 'checkbox', checked: selected, title: '选择这条记忆',
         onClick: function (e) { e.stopPropagation() },
         onChange: function () { props.onSelect(row.id) },
-        style: { marginTop: '3px', cursor: 'pointer', accentColor: T.accent, width: '13px', height: '13px', flex: 'none' },
+        style: { margin: 0, cursor: 'pointer', accentColor: T.accent, width: '13px', height: '13px', flex: 'none' },
       }),
-      h('div', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' } },
-        h('div', { style: Object.assign({}, S.text, row.status === 'superseded' ? { textDecoration: 'line-through', color: T.dim } : null) },
-          row.kind === 'topic' && row.title ? h('strong', { style: { color: T.accent, marginRight: '6px' } }, '【百科】' + row.title) : null,
-          highlight(row.memory, props.query)),
-        h('div', { style: S.meta },
-          h(ScopeChip, { scope: row.scope }),
-          row.kind === 'topic' ? h(Chip, { tone: 'accent' }, '主题页') : null,
-          row.status === 'superseded' ? h(Chip, { tone: 'warn', title: row.superseded_by ? ('已被 ' + row.superseded_by + ' 替代') : '已被更新的事实替代' }, '已过时') : null,
-          h('span', null, sourceLabel(row.source)),
-          h('span', { style: { opacity: 0.5 } }, '·'),
-          h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, String(row.created_at || '').slice(0, 10)),
-          row.about === 'agent' ? h(Chip, { tone: 'neutral' }, '助手笔记') : null,
-          row.strength !== undefined && row.recalled
-            ? h(Chip, { tone: 'neutral', title: '遗忘曲线强度，越接近 1 越新鲜' }, '强度 ' + row.strength)
-            : null)),
-      h('div', { style: { display: 'flex', gap: '2px', flex: 'none', alignItems: 'center' } },
+      isTopic
+        ? h('button', {
+            type: 'button',
+            onClick: function (e) { e.stopPropagation(); if (props.onOpenWiki) props.onOpenWiki(row); else if (props.onEdit) props.onEdit(row) },
+            title: (row.title || '主题百科') + '（点击打开主题百科）',
+            style: {
+              display: 'inline-flex', alignItems: 'center', gap: '5px', padding: 0, border: 'none',
+              background: 'transparent', color: T.accent, fontSize: '12.6px', fontWeight: 660,
+              fontFamily: 'inherit', cursor: 'pointer', textAlign: 'left', flex: 1, minWidth: 0,
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            },
+          },
+            h(Icon, { name: 'book', size: 12, style: { flex: 'none' } }),
+            h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, row.title || '主题百科'))
+        : h('div', { style: { display: 'flex', alignItems: 'center', gap: '5px', flex: 1, minWidth: 0, overflow: 'hidden' } },
+            h(ScopeChip, { scope: row.scope }),
+            row.about === 'agent' ? h(Chip, { tone: 'neutral' }, '助手笔记') : null,
+            row.status === 'superseded' ? h(Chip, { tone: 'warn', title: row.superseded_by ? ('已被 ' + row.superseded_by + ' 替代') : '已被更新的事实替代' }, '已过时') : null,
+            row.strength !== undefined && row.recalled
+              ? h(Chip, { tone: 'neutral', title: '遗忘曲线强度，越接近 1 越新鲜' }, '强度 ' + row.strength)
+              : null),
+      h('div', { className: 'mem0-card-tools', style: { display: 'flex', gap: '2px', flex: 'none', alignItems: 'center' } },
         (row.status === 'superseded' && props.onRestore)
           ? h(Button, { kind: 'ghost', size: 'xs', icon: 'rotate', title: '恢复为生效记忆', onClick: function () { props.onRestore(row.id) } }, '恢复')
           : null,
-        h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', title: '编辑这条记忆', onClick: function () { props.onEdit(row) } }),
         h(Button, {
           kind: 'ghost', size: 'xs', icon: 'copy', title: '复制内容',
           onClick: function () { copyText(String(row.memory)).catch(function () {}) },
@@ -1015,6 +1407,36 @@ function MemoryRow(props) {
           style: menuOpen ? { background: T.surfaceActive, color: T.text } : null,
           onClick: function (e) { e.stopPropagation(); props.onMenu(menuOpen ? '' : row.id) },
         }))),
+    // Middle body: strictly clamped 3-line rendered summary so every card has identical height
+    h('div', {
+      className: 'mem0-clamp-3',
+      style: Object.assign({}, S.text, {
+        flex: 1, minHeight: 0, fontSize: '12.4px', lineHeight: 1.58,
+        color: row.status === 'superseded' ? T.dim : T.text,
+        textDecoration: row.status === 'superseded' ? 'line-through' : 'none',
+      }),
+    }, renderInlineMd(isLong ? summary.text : row.memory, mdOpts, 'row-' + row.id)),
+    // Bottom footer: aligned metadata + 百科 / 详细 action buttons
+    h('div', {
+      style: {
+        display: 'flex', alignItems: 'center', gap: '6px', paddingTop: '7px',
+        borderTop: '1px solid ' + T.border, flex: 'none', minHeight: '22px',
+      },
+    },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '5px', flex: 1, minWidth: 0, overflow: 'hidden', fontSize: '10.6px', color: T.faint, whiteSpace: 'nowrap' } },
+        isTopic ? h(Chip, { tone: 'accent' }, '主题页') : null,
+        (isTopic && rowTags.length) ? h(Chip, { tone: 'neutral' }, '#' + rowTags[0]) : null,
+        !isTopic ? h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, sourceLabel(row.source)) : null,
+        !isTopic ? h('span', { style: { opacity: 0.45 } }, '·') : null,
+        h('span', { style: { fontVariantNumeric: 'tabular-nums', flex: 'none' } }, String(row.created_at || '').slice(0, 10))),
+      (isTopic && props.onOpenWiki)
+        ? h(Button, { kind: 'ghost', size: 'xs', icon: 'book', title: '在主题百科中阅读', onClick: function (e) { e.stopPropagation(); props.onOpenWiki(row) } }, '百科')
+        : null,
+      h('button', {
+        type: 'button', className: 'mem0-detail-btn',
+        title: '查看完整渲染内容（共 ' + summary.charCount + ' 字）',
+        onClick: function (e) { e.stopPropagation(); if (props.onEdit) props.onEdit(row) },
+      }, h(Icon, { name: 'eye', size: 10 }), queryInTail ? '命中 · 详细' : '详细')),
     menuOpen
       ? h('div', {
           ref: setMenuNode,
@@ -1395,6 +1817,7 @@ function MemoryDrawer(props) {
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [confirming, setConfirming] = useState(false)
+  const [previewMode, setPreviewMode] = useState(true)
 
   useEscape(props.onClose)
 
@@ -1409,6 +1832,7 @@ function MemoryDrawer(props) {
     setMessage('')
     setError('')
     setConfirming(false)
+    setPreviewMode(true)
   }, [rowId])
 
   const dirty = Boolean(row) && (text !== saved.text || scope !== saved.scope || about !== saved.about)
@@ -1457,15 +1881,29 @@ function MemoryDrawer(props) {
 
   if (!row) return null
   return h(Modal, {
-    title: '记忆详情', icon: 'edit', label: '记忆详情',
-    style: { width: 'min(620px, 94vw)' }, onClose: props.onClose,
+    title: (row.kind === 'topic' && row.title) ? row.title : '记忆详情',
+    icon: row.kind === 'topic' ? 'book' : 'eye',
+    label: '记忆详情',
+    style: { width: 'min(740px, 94vw)' }, onClose: props.onClose,
   },
         h('div', { style: S.section },
-          h('div', { style: S.sectionTitle }, '内容'),
-          h(Textarea, {
-            value: text, autoFocus: true, style: { minHeight: '118px' },
-            onChange: function (e) { editText(e.target.value) },
-          })),
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+            h('div', { style: S.sectionTitle }, previewMode ? '内容预览' : '编辑内容（支持 Markdown 与 [[双链]]）'),
+            h(Segmented, {
+              value: previewMode ? 'preview' : 'edit',
+              onChange: function (v) { setPreviewMode(v === 'preview') },
+              options: [
+                { value: 'preview', label: '预览', icon: 'eye' },
+                { value: 'edit', label: '编辑', icon: 'edit' },
+              ],
+            })),
+          previewMode
+            ? h('div', { className: 'mem0-scroll', style: { minHeight: '140px', maxHeight: '420px', overflowY: 'auto', padding: '12px 14px', borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken } },
+                h(MarkdownView, { text: text, onWikiLink: props.onWikiLink }))
+            : h(Textarea, {
+                value: text, autoFocus: true, style: { minHeight: '220px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', fontSize: '12px', lineHeight: 1.6 },
+                onChange: function (e) { editText(e.target.value) },
+              })),
         h('div', { style: S.section },
           h('div', { style: S.sectionTitle }, '可见范围'),
           h(Segmented, {
@@ -2927,6 +3365,7 @@ function PageView(props) {
   const [health, setHealth] = useState(null)
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
+  const [showRaw, setShowRaw] = useState(false)
   const [queries, setQueries] = useState([])
   const [cache, setCache] = useState(null)
 
@@ -2970,9 +3409,15 @@ function PageView(props) {
         error ? h(ErrorBox, null, error) : null,
         page && page.page
           ? h('div', { style: S.section },
-              h('div', { style: Object.assign({}, S.text, { fontSize: '13px', fontWeight: 550 }) }, page.page.memory),
+              meta.kind === 'topic' && meta.title
+                ? h('div', { style: { fontSize: '15px', fontWeight: 680, color: T.text, display: 'flex', alignItems: 'center', gap: '6px' } },
+                    h(Icon, { name: 'book', size: 14, style: { color: T.accent } }), meta.title)
+                : null,
+              h('div', { className: 'mem0-scroll', style: { maxHeight: '340px', overflowY: 'auto', padding: '10px 12px', borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken } },
+                h(MarkdownView, { text: page.page.memory, onWikiLink: props.onWikiLink })),
               h('div', { style: S.meta },
                 h(ScopeChip, { scope: meta.scope }),
+                meta.kind === 'topic' ? h(Chip, { tone: 'accent' }, '主题页') : null,
                 meta.project ? h(Chip, { tone: 'neutral', icon: 'folder' }, meta.project) : null,
                 h(Chip, { tone: meta.about === 'agent' ? 'neutral' : 'accent' }, meta.about === 'agent' ? '助手笔记' : '关于我'),
                 h('span', null, String(page.page.created_at || '').slice(0, 19))))
@@ -2982,22 +3427,24 @@ function PageView(props) {
               h(SectionHead, {
                 title: 'Markdown 原文',
                 hint: '记忆就是文件，可以直接用编辑器或 git 管理',
-                actions: h(Button, {
-                  kind: 'ghost', size: 'xs', icon: copied ? 'check' : 'copy',
-                  onClick: function () {
-                    copyText(page.markdown).then(function () { setCopied(true); setError('') },
-                      function () { setError('复制失败，请手动选择文本复制') })
-                  },
-                }, copied ? '已复制' : '复制原文'),
+                actions: h('div', { style: { display: 'flex', gap: '4px' } },
+                  h(Button, { kind: 'ghost', size: 'xs', icon: 'code', onClick: function () { setShowRaw(!showRaw) } }, showRaw ? '收起原文' : '查看原文'),
+                  h(Button, {
+                    kind: 'ghost', size: 'xs', icon: copied ? 'check' : 'copy',
+                    onClick: function () {
+                      copyText(page.markdown).then(function () { setCopied(true); setError('') },
+                        function () { setError('复制失败，请手动选择文本复制') })
+                    },
+                  }, copied ? '已复制' : '复制原文')),
               }),
-              h('pre', {
+              showRaw ? h('pre', {
                 className: 'mem0-scroll',
                 style: Object.assign({}, S.editor, {
                   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
                   fontSize: '11.5px', whiteSpace: 'pre-wrap', minHeight: '132px', margin: 0,
                   maxHeight: '260px', overflowY: 'auto',
                 }),
-              }, page.markdown))
+              }, page.markdown) : null)
           : null,
         graph
           ? h('div', { style: S.section },
@@ -3956,13 +4403,18 @@ function GraphView(props) {
 
 function WikiView(props) {
   const initProj = props.initialProject || ((props.projects || [])[0] || '')
-  const [wikiScope, setWikiScope] = useState(initProj ? 'project' : 'global')
+  const initScope = props.initialScope || (initProj ? 'project' : 'global')
+  const [wikiScope, setWikiScope] = useState(initScope)
   const [wikiProject, setWikiProject] = useState(initProj)
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [selectedId, setSelectedId] = useState('')
+  const [selectedId, setSelectedId] = useState(props.initialTopicId || '')
   const [editing, setEditing] = useState(false)
+  const [viewMode, setViewMode] = useState('render')
+  const [editMode, setEditMode] = useState('split')
+  const [indexOpen, setIndexOpen] = useState(false)
+  const [copiedSrc, setCopiedSrc] = useState(false)
   const [draftTitle, setDraftTitle] = useState('')
   const [draftTags, setDraftTags] = useState('')
   const [draftBody, setDraftBody] = useState('')
@@ -4034,11 +4486,29 @@ function WikiView(props) {
   const topics = (data && data.topics) || []
   const activeTopic = topics.filter(function (t) { return t.id === selectedId })[0] || null
 
+  const handleWikiLink = useCallback(function (target, isRef) {
+    const needle = String(target || '').trim()
+    if (!needle) return
+    const hit = topics.filter(function (t) { return t.id === needle || t.title === needle })[0]
+    if (hit) {
+      setShowLog(false)
+      setEditing(false)
+      setSelectedId(hit.id)
+      return
+    }
+    if ((isRef || isHexId(needle)) && props.onOpenPage) {
+      props.onOpenPage(needle)
+      return
+    }
+    if (props.onWikiLink) props.onWikiLink(needle, isRef)
+  }, [topics, props])
+
   const beginEdit = function () {
     if (!activeTopic) return
     setDraftTitle(activeTopic.title || '')
     setDraftTags((activeTopic.tags || []).join(', '))
     setDraftBody(activeTopic.body || '')
+    setEditMode('split')
     setEditing(true)
   }
 
@@ -4059,8 +4529,8 @@ function WikiView(props) {
   const projectOptions = Array.from(new Set([].concat(props.projects || [], (data && data.projects) || []).filter(Boolean)))
 
   return h(Modal, {
-    title: 'LLM Wiki 主题百科', icon: 'file', label: 'LLM Wiki 主题百科',
-    style: { width: 'min(980px, 95vw)', height: 'min(680px, 90vh)' },
+    title: 'LLM Wiki 主题百科', icon: 'book', label: 'LLM Wiki 主题百科',
+    style: { width: 'min(1100px, 95vw)', height: 'min(740px, 92vh)' },
     onClose: props.onClose,
     headExtra: h(Chip, { tone: 'success' }, (wikiScope === 'global' ? '全局百科' : ('项目：' + (wikiProject || '未选'))) + ' · ' + topics.length + ' 篇'),
   },
@@ -4091,12 +4561,32 @@ function WikiView(props) {
       showLog
         ? h('div', { className: 'mem0-scroll', style: { flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px', borderRadius: '10px', border: '1px solid ' + T.border, background: T.sunken } },
             (logData && logData.lines && logData.lines.length)
-              ? logData.lines.map(function (ln, idx) { return h('div', { key: idx, style: { fontSize: '11.5px', padding: '4px 0', borderBottom: '1px dashed ' + T.border, color: T.textSoft } }, ln) })
+              ? logData.lines.map(function (ln, idx) {
+                  return h('div', { key: idx, style: { fontSize: '12px', lineHeight: 1.6, padding: '5px 0', borderBottom: '1px dashed ' + T.border, color: T.textSoft } },
+                    renderInlineMd(ln, { onWikiLink: handleWikiLink }, 'log-' + idx))
+                })
               : h('div', { style: S.hint }, '暂无演进日志记录。冲突合并、百科编译或知识体检后会自动追加到这里。'))
         : h('div', { style: { display: 'grid', gridTemplateColumns: '250px minmax(0, 1fr)', gap: '12px', flex: 1, minHeight: 0 } },
             h('div', { className: 'mem0-scroll', style: { display: 'flex', flexDirection: 'column', gap: '8px', overflowY: 'auto', paddingRight: '4px' } },
               (data && data.index_md)
-                ? h('div', { style: { padding: '8px 10px', borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken, fontSize: '11px', color: T.textSoft, whiteSpace: 'pre-wrap' } }, data.index_md)
+                ? h('div', { style: { borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken, overflow: 'hidden' } },
+                    h('button', {
+                      type: 'button',
+                      onClick: function () { setIndexOpen(!indexOpen) },
+                      style: {
+                        display: 'flex', alignItems: 'center', gap: '6px', width: '100%', padding: '7px 10px',
+                        border: 'none', background: 'transparent', color: T.textSoft, fontSize: '11.3px',
+                        fontWeight: 600, fontFamily: 'inherit', cursor: 'pointer', textAlign: 'left',
+                      },
+                    },
+                      h('span', { style: Object.assign({}, S.chevron, { transform: indexOpen ? 'rotate(90deg)' : 'none' }) }, h(Icon, { name: 'chevron', size: 10, stroke: 2 })),
+                      h(Icon, { name: 'file', size: 11, style: { color: T.accent } }),
+                      h('span', { style: { flex: 1 } }, '目录概览 index.md'),
+                      h('span', { style: { fontSize: '10.5px', color: T.faint } }, indexOpen ? '收起' : '展开')),
+                    indexOpen
+                      ? h('div', { style: { padding: '6px 10px 10px', borderTop: '1px solid ' + T.border } },
+                          h(MarkdownView, { text: data.index_md, compact: true, onWikiLink: handleWikiLink }))
+                      : null)
                 : null,
               loading ? h('div', { style: S.hint }, '加载中…') : null,
               (!loading && !topics.length)
@@ -4106,7 +4596,7 @@ function WikiView(props) {
                     const on = tp.id === selectedId
                     return h('button', {
                       key: tp.id, type: 'button', className: 'mem0-row',
-                      onClick: function () { setEditing(false); setSelectedId(tp.id) },
+                      onClick: function () { setEditing(false); setCopiedSrc(false); setSelectedId(tp.id) },
                       style: {
                         textAlign: 'left', padding: '9px 10px', borderRadius: '9px', cursor: 'pointer', fontFamily: 'inherit',
                         border: '1px solid ' + (on ? T.accentLine : T.border),
@@ -4114,36 +4604,91 @@ function WikiView(props) {
                       },
                     },
                       h('div', { style: { fontSize: '12.3px', fontWeight: 600, color: T.text } }, tp.title || tp.id),
-                      h('div', { style: { fontSize: '11px', color: T.dim, marginTop: '3px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, tp.summary || ''),
+                      h('div', { style: { fontSize: '11px', color: T.dim, marginTop: '3px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, stripMdInline(tp.summary || '')),
                       (tp.tags && tp.tags.length)
                         ? h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '5px' } },
                             tp.tags.slice(0, 3).map(function (tg) { return h(Chip, { key: tg, tone: 'neutral' }, '#' + tg) }))
                         : null)
                   })),
-            h('div', { className: 'mem0-scroll', style: { display: 'flex', flexDirection: 'column', gap: '8px', overflowY: 'auto', padding: '12px 14px', borderRadius: '10px', border: '1px solid ' + T.border, background: T.surface } },
+            h('div', { className: 'mem0-scroll', style: { display: 'flex', flexDirection: 'column', gap: '10px', overflowY: 'auto', padding: '14px 18px', borderRadius: '10px', border: '1px solid ' + T.border, background: T.surface, minHeight: 0 } },
               !activeTopic
                 ? h('div', { style: Object.assign({}, S.hint, { padding: '24px', textAlign: 'center' }) }, '在左侧选择一篇主题页阅读或编辑，或先点击「编译 / 更新百科」。')
                 : editing
-                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', flex: 1 } },
-                      h('input', { style: S.input, value: draftTitle, placeholder: '主题标题', onChange: function (e) { setDraftTitle(e.target.value) } }),
-                      h('input', { style: S.input, value: draftTags, placeholder: '标签（逗号分隔）', onChange: function (e) { setDraftTags(e.target.value) } }),
-                      h('textarea', { style: Object.assign({}, S.textarea, { flex: 1, minHeight: '280px', fontFamily: 'ui-monospace, monospace', fontSize: '12px' }), value: draftBody, onChange: function (e) { setDraftBody(e.target.value) } }),
+                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', flex: 1, minHeight: 0 } },
+                      h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+                        h('input', { style: Object.assign({}, S.input, { flex: 1, minWidth: '180px' }), value: draftTitle, placeholder: '主题标题', onChange: function (e) { setDraftTitle(e.target.value) } }),
+                        h('input', { style: Object.assign({}, S.input, { flex: 1, minWidth: '160px' }), value: draftTags, placeholder: '标签（逗号分隔）', onChange: function (e) { setDraftTags(e.target.value) } }),
+                        h(Segmented, {
+                          value: editMode, onChange: setEditMode,
+                          options: [
+                            { value: 'split', label: '分屏预览', icon: 'layers' },
+                            { value: 'edit', label: '仅编辑', icon: 'edit' },
+                            { value: 'preview', label: '仅预览', icon: 'eye' },
+                          ],
+                        })),
+                      h('div', {
+                        style: {
+                          display: 'grid',
+                          gridTemplateColumns: editMode === 'split' ? 'minmax(0, 1fr) minmax(0, 1fr)' : 'minmax(0, 1fr)',
+                          gap: '10px', flex: 1, minHeight: '320px',
+                        },
+                      },
+                        editMode !== 'preview'
+                          ? h('textarea', {
+                              className: 'mem0-scroll',
+                              style: Object.assign({}, S.textarea, { height: '100%', minHeight: '320px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', fontSize: '12px', lineHeight: 1.6, resize: 'none' }),
+                              value: draftBody, placeholder: '使用 Markdown 编写主题内容，支持 ## 标题、列表、代码块、表格与 [[双链]]…',
+                              onChange: function (e) { setDraftBody(e.target.value) },
+                            })
+                          : null,
+                        editMode !== 'edit'
+                          ? h('div', { className: 'mem0-scroll', style: { overflowY: 'auto', padding: '12px 14px', borderRadius: '9px', border: '1px solid ' + T.border, background: T.sunken, minHeight: '320px' } },
+                              draftTitle ? h('h3', { style: { margin: '0 0 10px', paddingBottom: '6px', borderBottom: '1px solid ' + T.border, fontSize: '15.5px', fontWeight: 680, color: T.text } }, draftTitle) : null,
+                              h(MarkdownView, { text: draftBody || '*（预览区：左侧输入 Markdown 将在此实时渲染）*', onWikiLink: handleWikiLink }))
+                          : null),
                       h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
                         h(Button, { size: 'sm', onClick: function () { setEditing(false) } }, '取消'),
                         h(Button, { kind: 'primary', size: 'sm', icon: 'check', disabled: saving, onClick: saveEdit }, saving ? '保存中…' : '保存主题页')))
-                  : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-                      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-                        h('h3', { style: { margin: 0, fontSize: '14.5px', fontWeight: 650, color: T.text, flex: 1 } }, activeTopic.title),
+                  : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', paddingBottom: '8px', borderBottom: '1px solid ' + T.border } },
+                        h('h3', { style: { margin: 0, fontSize: '16px', fontWeight: 680, color: T.text, flex: 1, letterSpacing: '-0.015em' } }, activeTopic.title),
+                        h(Segmented, {
+                          value: viewMode, onChange: setViewMode,
+                          options: [
+                            { value: 'render', label: '阅读', icon: 'eye' },
+                            { value: 'source', label: '源码', icon: 'code' },
+                          ],
+                        }),
                         props.onOpenGraph ? h(Button, { kind: 'ghost', size: 'xs', icon: 'graph', onClick: function () { props.onOpenGraph(activeTopic.id) } }, '在图谱中定位') : null,
                         h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', onClick: beginEdit }, '编辑')),
                       (activeTopic.tags && activeTopic.tags.length)
                         ? h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
                             activeTopic.tags.map(function (tg) { return h(Chip, { key: tg, tone: 'accent' }, '#' + tg) }))
                         : null,
-                      h('div', { style: { fontSize: '12.5px', lineHeight: 1.65, color: T.text, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, activeTopic.body),
+                      viewMode === 'source'
+                        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                            h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+                              h(Button, {
+                                kind: 'ghost', size: 'xs', icon: copiedSrc ? 'check' : 'copy',
+                                onClick: function () { copyText(activeTopic.body || '').then(function () { setCopiedSrc(true) }).catch(function () {}) },
+                              }, copiedSrc ? '已复制源码' : '复制源码')),
+                            h('pre', {
+                              className: 'mem0-scroll',
+                              style: Object.assign({}, S.editor, { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', fontSize: '12px', whiteSpace: 'pre-wrap', margin: 0 }),
+                            }, activeTopic.body || ''))
+                        : h(MarkdownView, { text: activeTopic.body, onWikiLink: handleWikiLink }),
                       (activeTopic.links && activeTopic.links.length)
-                        ? h('div', { style: Object.assign({}, S.hint, { paddingTop: '8px', borderTop: '1px solid ' + T.border }) },
-                            '页面双链：' + activeTopic.links.map(function (lk) { return '[[' + lk + ']]' }).join(' · '))
+                        ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', paddingTop: '10px', borderTop: '1px solid ' + T.border } },
+                            h('span', { style: Object.assign({}, S.hint, { marginRight: '2px' }) }, '页面双链：'),
+                            activeTopic.links.map(function (lk) {
+                              const isRef = isHexId(lk)
+                              return h('button', {
+                                key: lk, type: 'button',
+                                className: isRef ? 'mem0-wikilink mem0-wikilink-ref' : 'mem0-wikilink',
+                                title: isRef ? ('查看引用记忆：' + lk) : ('跳转到主题：' + lk),
+                                onClick: function () { handleWikiLink(lk, isRef) },
+                              }, isRef ? null : h(Icon, { name: 'link', size: 9 }), isRef ? ('#' + lk.slice(0, 6)) : lk)
+                            }))
                         : null)))))
 }
 
@@ -4175,7 +4720,7 @@ function MemoryPanel() {
   const [transcriptFor, setTranscriptFor] = useState(null)
   const [drawerRow, setDrawerRow] = useState(null)
   const [graphFor, setGraphFor] = useState(null)
-  const [showWiki, setShowWiki] = useState(false)
+  const [wikiTarget, setWikiTarget] = useState(null)
   const [showSuperseded, setShowSuperseded] = useState(false)
   const [backendNotice, setBackendNotice] = useState(null)
   const initialized = useRef(false)
@@ -4287,7 +4832,7 @@ function MemoryPanel() {
     const isWiki = nextBackend === 'wiki'
     if (!isWiki) {
       setGraphFor(null)
-      setShowWiki(false)
+      setWikiTarget(null)
       setPageFor('')
     }
     setStorage(function (prev) { return Object.assign({}, prev || {}, { backend: nextBackend }) })
@@ -4752,6 +5297,30 @@ function MemoryPanel() {
     })
   }, [rows, load])
 
+  const openTopicInWiki = useCallback(function (row) {
+    if (!row) return
+    setWikiTarget({
+      scope: row.scope === 'global' ? 'global' : 'project',
+      project: row.scope === 'global' ? '' : (row.project || project || ''),
+      topicId: row.id || '',
+    })
+  }, [project])
+
+  const handleWikiLink = useCallback(function (target, isRef) {
+    const needle = String(target || '').trim()
+    if (!needle) return
+    if (isRef || isHexId(needle)) {
+      if (wikiActive) setPageFor(needle)
+      return
+    }
+    const topicHit = rows.filter(function (r) { return r.kind === 'topic' && (r.title === needle || r.id === needle) })[0]
+    if (topicHit && wikiActive) {
+      openTopicInWiki(topicHit)
+      return
+    }
+    setQuery(needle)
+  }, [rows, wikiActive, openTopicInWiki])
+
   const rowProps = {
     pending: pending, menuFor: menuFor, onMenu: setMenuFor, query: query,
     selected: selected, onSelect: toggleSelect, onAbout: toggleAbout,
@@ -4759,6 +5328,8 @@ function MemoryPanel() {
     onPage: wikiActive ? function (id) { setPageFor(id) } : null,
     onTranscript: wikiActive ? function (id) { setTranscriptFor(id) } : null,
     onRestore: wikiActive ? restoreMemory : null,
+    onOpenWiki: wikiActive ? openTopicInWiki : null,
+    onWikiLink: wikiActive ? handleWikiLink : null,
   }
 
   const tab = function (id, icon, label, count) {
@@ -4832,9 +5403,9 @@ function MemoryPanel() {
                 h(Icon, { name: 'layers', size: 11 }),
                 h('span', null, '项目级'),
                 h(Chip, { tone: 'neutral' }, p.level.length + ' 条')),
-              levelOpen ? p.level.map(function (row) {
+              levelOpen ? h('div', { style: S.gridBox }, p.level.map(function (row) {
                 return h(MemoryRow, Object.assign({ key: row.id, row: row }, rowProps))
-              }) : null)
+              })) : null)
           : null,
         p.sessionList.map(function (session) {
           const sk = 's:' + p.name + ':' + session.id
@@ -4861,9 +5432,9 @@ function MemoryPanel() {
                   setShowSettings(true)
                 },
               }, '配置')),
-            sessionOpen ? session.items.map(function (row) {
+            sessionOpen ? h('div', { style: S.gridBox }, session.items.map(function (row) {
               return h(MemoryRow, Object.assign({ key: row.id, row: row }, rowProps))
-            }) : null)
+            })) : null)
         })
       ) : null)
   })
@@ -4885,7 +5456,7 @@ function MemoryPanel() {
             }, h(Icon, { name: wikiActive ? 'file' : 'database', size: 9 }), wikiActive ? 'LLM Wiki' : 'mem0')
           : null,
         h('span', { style: S.spacer }),
-        wikiActive ? h(Button, { kind: 'ghost', size: 'sm', icon: 'file', title: '主题百科（index.md / topics / log.md）', onClick: function () { setShowWiki(true) } }, '百科') : null,
+        wikiActive ? h(Button, { kind: 'ghost', size: 'sm', icon: 'book', title: '主题百科（index.md / topics / log.md）', onClick: function () { setWikiTarget({ scope: project ? 'project' : 'global', project: project || '', topicId: '' }) } }, '百科') : null,
         wikiActive ? h(Button, { kind: 'ghost', size: 'sm', icon: 'graph', title: '知识图谱（可配置）', onClick: function () { setGraphFor('') } }, '图谱') : null,
         h(Button, { kind: 'ghost', size: 'sm', icon: 'refresh', title: '刷新', disabled: loading, onClick: function () { setActionError(''); loadStorage(); load() } }),
         h(Button, {
@@ -5025,15 +5596,21 @@ function MemoryPanel() {
       onBackendChanged: handleBackendChanged,
       onClose: function () { setShowSettings(false) },
     }) : null,
-    (showWiki && wikiActive)
+    (wikiTarget && wikiActive)
       ? h(WikiView, {
-          projects: projectNames, initialProject: project,
-          onClose: function () { setShowWiki(false) },
+          key: [wikiTarget.scope || '', wikiTarget.project || '', wikiTarget.topicId || ''].join(':'),
+          projects: projectNames,
+          initialScope: wikiTarget.scope,
+          initialProject: wikiTarget.project || project,
+          initialTopicId: wikiTarget.topicId || '',
+          onClose: function () { setWikiTarget(null) },
           onSaved: load,
-          onOpenGraph: function (id) { setShowWiki(false); setGraphFor(id || '') },
+          onOpenGraph: function (id) { setWikiTarget(null); setGraphFor(id || '') },
+          onOpenPage: function (id) { setPageFor(id || '') },
+          onWikiLink: handleWikiLink,
         })
       : null,
-    pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') }, onOpenGraph: function (id) { setPageFor(''); setGraphFor(id) } }) : null,
+    pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') }, onOpenGraph: function (id) { setPageFor(''); setGraphFor(id) }, onWikiLink: handleWikiLink }) : null,
     (graphFor !== null && wikiActive)
       ? h(GraphView, {
           projects: projectNames, initialProject: project, initialFocusId: graphFor || '',
@@ -5046,7 +5623,7 @@ function MemoryPanel() {
       ? h(TranscriptView, { memoryId: transcriptFor || '', onClose: function () { setTranscriptFor(null) } })
       : null,
     drawerRow
-      ? h(MemoryDrawer, { row: drawerRow, onClose: function () { setDrawerRow(null) }, onChanged: load })
+      ? h(MemoryDrawer, { row: drawerRow, onClose: function () { setDrawerRow(null) }, onChanged: load, onWikiLink: wikiActive ? function (t, r) { setDrawerRow(null); handleWikiLink(t, r) } : null })
       : null
   )
 }
@@ -5064,7 +5641,7 @@ Object.assign(exports, {
   TranscriptView: TranscriptView, PageView: PageView, MemoryPanel: MemoryPanel,
   MemoryRow: MemoryRow, MemoryDrawer: MemoryDrawer, Button: Button, Segmented: Segmented,
   SessionsView: SessionsView, AssistView: AssistView, Modal: Modal,
-  embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse, GraphView: GraphView, WikiView: WikiView, DEFAULT_GRAPH_CONFIG: DEFAULT_GRAPH_CONFIG, normalizeGraphConfig: normalizeGraphConfig, layoutGraph: layoutGraph, zoomAroundPoint: zoomAroundPoint,
+  embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse, GraphView: GraphView, WikiView: WikiView, MarkdownView: MarkdownView, summarizeMarkdown: summarizeMarkdown, renderInlineMd: renderInlineMd, stripMdInline: stripMdInline, DEFAULT_GRAPH_CONFIG: DEFAULT_GRAPH_CONFIG, normalizeGraphConfig: normalizeGraphConfig, layoutGraph: layoutGraph, zoomAroundPoint: zoomAroundPoint,
 })
 
 exports.apply = function apply(ctx) {

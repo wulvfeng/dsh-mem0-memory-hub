@@ -296,7 +296,23 @@ globalThis.fetch = async (url, init = {}) => {
     return reply({ ok: true })
   }
   if (path.startsWith('/wiki/topics')) {
-    return reply({ ok: true, scope: 'project', project: 'demo', topics: [{ id: 't1', title: '架构总览', summary: '总结', body: '正文', tags: ['arch'], links: [] }], index_md: '# 目录', projects: ['demo'] })
+    return reply({
+      ok: true, scope: 'project', project: 'demo',
+      topics: [
+        {
+          id: 't1', title: '架构总览', summary: '**核心架构**采用 `wiki` 后端',
+          body: '概览段落说明 **核心设计** 与 `index.db`。\n\n## 关键决策\n- 支持 [[存储细节]] 跳转\n- 参考 [[a1b2c3d4e5f6a7b8c9d0]]',
+          tags: ['arch'], links: ['存储细节', 'a1b2c3d4e5f6a7b8c9d0'],
+        },
+        {
+          id: 't2', title: '存储细节', summary: 'SQLite FTS5 细节',
+          body: '## 存储细节\n使用 `PRAGMA temp_store=MEMORY`。',
+          tags: ['db'], links: [],
+        },
+      ],
+      index_md: '# 目录\n\n- [[架构总览]]：核心说明',
+      projects: ['demo'],
+    })
   }
   if (path.startsWith('/wiki/log')) {
     return reply({ ok: true, lines: ['- `2026-12-24` **[COMPILE]** test'] })
@@ -334,12 +350,16 @@ globalThis.fetch = async (url, init = {}) => {
     })
   }
   if (path === '/panel') {
+    const longTopicBody = '这是主题页的首段简介，用来验证首页列表默认不会把几百字原始 Markdown 全部摊开展示。\n\n## 详细规范\n- **要点一**：首页应当先展示紧凑摘要\n- **要点二**：点击展开后以 `MarkdownView` 渲染完整内容\n\n参考来源：[[a1b2c3d4e5f6a7b8c9d0]]'
     return reply({
       ok: true,
-      results: [{ id: 'm1', memory: 'hello', scope: 'global', about: 'user', project: '', session: 'sess-ui-1', created_at: '2026-12-24' }],
+      results: [
+        { id: 't-home-1', kind: 'topic', title: '全局百科示例', tags: ['偏好'], memory: longTopicBody, scope: 'global', about: 'user', project: '', session: '', created_at: '2026-12-24' },
+        { id: 'm1', memory: 'hello **world** `code`', scope: 'global', about: 'user', project: '', session: 'sess-ui-1', created_at: '2026-12-24' },
+      ],
       sessions: [{ id: 'sess-ui-1', project: 'demo', count: 1, modified: 1700000000, live: true }],
       titles: { 'sess-ui-1': 'Smoke Session' },
-      stats: { total: 1 },
+      stats: { total: 2 },
     })
   }
   if (path === '/backfill/status') return reply({ ok: true, state: 'idle' })
@@ -519,6 +539,114 @@ try {
   apiState.storage.backend = 'wiki'
 } catch (error) {
   check('mem0 backend gating test throws no errors', false, String(error))
+}
+
+// --- 5. Markdown renderer, WikiView live preview, and Home compact cards ---
+try {
+  const clickedLinks = []
+  const sampleMd = [
+    '## 标题二',
+    '',
+    '包含 **加粗**、*斜体*、`inline()`、[外链](https://example.com) 与 [[主题A]]、[[a1b2c3d4e5f6a7b8c9d0]]。',
+    '',
+    '- 列表一',
+    '- 列表二',
+    '',
+    '| 列1 | 列2 |',
+    '| --- | --- |',
+    '| 值1 | 值2 |',
+    '',
+    '```js',
+    'const x = 1',
+    '```',
+    '',
+    '<details><summary>原文折叠</summary>折叠里的 **内容**</details>',
+  ].join('\n')
+  harness.mount(exported.MarkdownView, {
+    text: sampleMd,
+    onWikiLink(target, isRef) { clickedLinks.push({ target, isRef }) },
+  })
+  await flush(10)
+  check('MarkdownView renders h2, ul, strong, code, table, pre, details',
+    findAll(harness.tree(), (n) => n.type === 'h2').length === 1
+      && findAll(harness.tree(), (n) => n.type === 'li').length === 2
+      && findAll(harness.tree(), (n) => n.type === 'strong').length >= 2
+      && findAll(harness.tree(), (n) => n.type === 'code').length >= 2
+      && findAll(harness.tree(), (n) => n.type === 'table').length === 1
+      && findAll(harness.tree(), (n) => n.type === 'pre').length === 1
+      && findAll(harness.tree(), (n) => n.type === 'details').length === 1)
+  const wikiBtns = findAll(harness.tree(), (n) => n.type === 'button' && String(n.props.className || '').includes('mem0-wikilink'))
+  check('MarkdownView renders clickable [[wikilinks]] for topic and hex id', wikiBtns.length === 2, wikiBtns.length)
+  wikiBtns[0].props.onClick({ stopPropagation() {} })
+  wikiBtns[1].props.onClick({ stopPropagation() {} })
+  check('clicking wikilinks passes target and isRef flag',
+    clickedLinks.length === 2 && clickedLinks[0].target === '主题A' && clickedLinks[0].isRef === false
+      && clickedLinks[1].target === 'a1b2c3d4e5f6a7b8c9d0' && clickedLinks[1].isRef === true,
+    clickedLinks)
+  harness.unmount()
+
+  const sum = exported.summarizeMarkdown('第一段概要内容。\n\n## 第二节\n- 很多细则<details><summary>原文</summary>超长原文</details>', 100)
+  check('summarizeMarkdown strips details/sections and marks truncated',
+    sum.text === '第一段概要内容。' && sum.truncated === true && sum.hasBlockMd === true, sum)
+
+  // WikiView: rendered reading, wikilink jump, source toggle, and split live preview editing
+  const openedPages = []
+  harness.mount(exported.WikiView, {
+    projects: ['demo'], initialProject: 'demo',
+    onClose() {}, onSaved() {}, onOpenGraph() {},
+    onOpenPage(id) { openedPages.push(id) },
+  })
+  await flush(30)
+  check('WikiView renders active topic as formatted Markdown (h2 + li)',
+    findAll(harness.tree(), (n) => n.type === 'h2' && textOf(n).includes('关键决策')).length === 1
+      && findAll(harness.tree(), (n) => n.type === 'li').length >= 2)
+  const topicJumpBtn = findAll(harness.tree(), (n) => n.type === 'button' && String(n.props.className || '').includes('mem0-wikilink') && textOf(n).includes('存储细节'))[0]
+  check('WikiView has clickable topic wikilink', Boolean(topicJumpBtn))
+  topicJumpBtn.props.onClick({ stopPropagation() {} })
+  await flush(15)
+  check('clicking topic wikilink switches active topic to 存储细节',
+    findAll(harness.tree(), (n) => n.type === 'h3' && textOf(n).includes('存储细节')).length === 1)
+  const editBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n) === '编辑')[0]
+  check('WikiView has 编辑 button', Boolean(editBtn))
+  editBtn.props.onClick()
+  await flush(15)
+  const editorArea = findAll(harness.tree(), (n) => n.type === 'textarea')[0]
+  check('WikiView edit mode defaults to split live preview (textarea + MarkdownView)',
+    Boolean(editorArea) && findAll(harness.tree(), (n) => n.type === 'h3' && textOf(n).includes('存储细节')).length === 1
+      && findAll(harness.tree(), (n) => n.type === 'h2' && textOf(n).includes('存储细节')).length === 1)
+  editorArea.props.onChange({ target: { value: '## 实时新标题\n- **即时渲染**' } })
+  await flush(15)
+  check('WikiView split editor updates rendered Markdown preview live',
+    findAll(harness.tree(), (n) => n.type === 'h2' && textOf(n).includes('实时新标题')).length === 1
+      && findAll(harness.tree(), (n) => n.type === 'strong' && textOf(n).includes('即时渲染')).length === 1)
+  harness.unmount()
+
+  // MemoryPanel: home cards stay fixed-size with 详细 button opening MemoryDrawer in rendered preview mode
+  harness.mount(exported.MemoryPanel, {})
+  await flush(40)
+  const homeCards = findAll(harness.tree(), (n) => n.type === 'div' && n.props.className === 'mem0-memcard')
+  check('Every home memory card has identical fixed height (150px)',
+    homeCards.length >= 2 && homeCards.every((c) => c.props.style && c.props.style.height === '150px'),
+    homeCards.map((c) => c.props.style && c.props.style.height))
+  check('Home panel keeps long topic card compact with 详细 button (no inline h2)',
+    findAll(harness.tree(), (n) => n.type === 'h2' && textOf(n).includes('详细规范')).length === 0
+      && findAll(harness.tree(), (n) => n.type === 'button' && textOf(n) === '详细').length >= 1)
+  const detailBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n) === '详细')[0]
+  detailBtn.props.onClick({ stopPropagation() {} })
+  await flush(15)
+  check('Clicking 详细 opens MemoryDrawer directly in rendered Markdown preview mode (no textarea yet)',
+    findAll(harness.tree(), (n) => n.type === 'h2' && textOf(n).includes('详细规范')).length === 1
+      && findAll(harness.tree(), (n) => n.type === 'li').length >= 2
+      && findAll(harness.tree(), (n) => n.type === 'textarea').length === 0)
+  const switchEditBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n) === '编辑')[0]
+  check('MemoryDrawer preview offers 编辑 toggle button', Boolean(switchEditBtn))
+  switchEditBtn.props.onClick()
+  await flush(15)
+  check('Clicking 编辑 inside MemoryDrawer switches to Markdown textarea',
+    findAll(harness.tree(), (n) => n.type === 'textarea').length === 1)
+  harness.unmount()
+} catch (error) {
+  check('Markdown & compact home interactive smoke throws no errors', false, String(error && error.stack ? error.stack : error))
 }
 
 console.log('')
