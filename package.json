@@ -1,6 +1,6 @@
 {
   "name": "dsh-llmwiki-mem0",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "description": "Markdown LLM Wiki and optional mem0 long-term memory, per-session persona, and a sidebar memory manager for DeepSeek Harness",
   "type": "module",
   "main": "./plugin/index.js",
