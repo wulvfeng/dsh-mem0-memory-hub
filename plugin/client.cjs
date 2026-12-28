@@ -1,4 +1,4 @@
-window.__ModuleLoader__.load({id:"dsh-mem0-memory-hub",factory:(require)=>{var module={exports:{}};var exports=module.exports;
+window.__ModuleLoader__.load({id:"dsh-llmwiki-mem0",factory:(require)=>{var module={exports:{}};var exports=module.exports;
 const React = require('react')
 const h = React.createElement
 const { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } = React
@@ -1753,7 +1753,7 @@ function AddDialog(props) {
                 )
               : h('input', {
                   style: Object.assign({}, S.input, { width: '100%', height: '32px' }),
-                  value: project, placeholder: '项目名，如 dsh-mem0-memory-hub',
+                  value: project, placeholder: '项目名，如 my-project',
                   onChange: function (e) { setProject(e.target.value) },
                 }))
             : null),

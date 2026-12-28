@@ -1,12 +1,12 @@
 {
   "format": 1,
   "title": {
-    "en": "dsh-mem0 Memory Hub",
-    "zh": "dsh-mem0 长期记忆中心"
+    "en": "LLM Wiki & mem0 Memory Hub",
+    "zh": "LLM Wiki + mem0 长期记忆中心"
   },
   "description": {
-    "en": "Three-tier long-term memory (session/project/global), layered personas, and a sidebar memory manager for DeepSeek Harness.",
-    "zh": "DeepSeek Harness 长期记忆（会话/项目/全局三层隔离）、分层人设注入与侧边栏记忆管理面板。"
+    "en": "Markdown LLM Wiki (default) with optional mem0 vector backend, three-tier memory scopes, layered personas, and a sidebar manager for DeepSeek Harness.",
+    "zh": "默认本地 Markdown LLM Wiki、可选 mem0 向量后端，支持会话/项目/全局三层记忆隔离、分层人设注入与侧边栏百科和记忆管理面板。"
   },
   "metadata": {
     "categories": {
@@ -20,8 +20,8 @@
     "labels": {
       "localFirst": {
         "title": {
-          "en": "Local Qdrant",
-          "zh": "本地向量库"
+          "en": "Local Markdown & SQLite",
+          "zh": "本地 Markdown 存储"
         }
       },
       "autoDistill": {
@@ -34,14 +34,14 @@
   },
   "plugins": [
     {
-      "name": "dsh-mem0-memory-hub",
+      "name": "dsh-llmwiki-mem0",
       "title": {
-        "en": "dsh-mem0 Long-Term Memory",
-        "zh": "dsh-mem0 长期记忆"
+        "en": "LLM Wiki & mem0 Long-Term Memory",
+        "zh": "LLM Wiki + mem0 长期记忆"
       },
       "description": {
-        "en": "mem0 long-term memory, per-session persona, and a sidebar memory manager for DeepSeek Harness",
-        "zh": "自动沉淀对话记忆（会话/项目/全局三层严格隔离）、分层人设管理与侧边栏可视化记忆面板。"
+        "en": "Markdown LLM Wiki and optional mem0 long-term memory, per-session persona, and a sidebar memory manager for DeepSeek Harness",
+        "zh": "Markdown LLM Wiki（默认）与可选 mem0 向量记忆，支持三层作用域隔离、主题百科与冲突合并、原文溯源、分层人设与侧边栏管理面板。"
       },
       "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9Im1lbTAgbWVtb3J5Ij4NCiAgPGRlZnM+DQogICAgPGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+DQogICAgICA8c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM0ZjdjZmYiLz4NCiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzdiNWNmZiIvPg0KICAgIDwvbGluZWFyR3JhZGllbnQ+DQogIDwvZGVmcz4NCiAgPHJlY3QgeD0iNCIgeT0iNCIgd2lkdGg9IjU2IiBoZWlnaHQ9IjU2IiByeD0iMTQiIGZpbGw9InVybCgjZykiLz4NCiAgPGcgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS13aWR0aD0iMy4yIiBvcGFjaXR5PSIwLjk1Ij4NCiAgICA8cmVjdCB4PSIxNyIgeT0iMTgiIHdpZHRoPSIzMCIgaGVpZ2h0PSI5IiByeD0iNC41Ii8+DQogICAgPHJlY3QgeD0iMTciIHk9IjI5LjUiIHdpZHRoPSIyMiIgaGVpZ2h0PSI5IiByeD0iNC41IiBvcGFjaXR5PSIwLjgiLz4NCiAgICA8cmVjdCB4PSIxNyIgeT0iNDEiIHdpZHRoPSIxNCIgaGVpZ2h0PSI3IiByeD0iMy41IiBvcGFjaXR5PSIwLjYiLz4NCiAgPC9nPg0KICA8Y2lyY2xlIGN4PSI0NSIgY3k9IjQ0LjUiIHI9IjQuNSIgZmlsbD0iI2ZmZmZmZiIgb3BhY2l0eT0iMC45MiIvPg0KPC9zdmc+DQo=",
       "author": "wulvfeng",
@@ -52,8 +52,11 @@
       "metadata": {
         "category": "memory",
         "keywords": [
+          "llmwiki",
+          "wiki",
           "mem0",
           "memory",
+          "markdown",
           "qdrant",
           "persona",
           "long-term-memory"
@@ -63,176 +66,7 @@
           "autoDistill"
         ]
       },
-      "versions": [
-        {
-          "version": "0.5.3",
-          "publishTimestamp": 1798439235,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "9f87cb201a9237b6c2b44c8470fc0dc9b5890477"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1 || ^0.4.0-rc.1"
-          }
-        },
-        {
-          "version": "0.5.2",
-          "publishTimestamp": 1798185004,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "121d2dba1c828667327d06e10af0743bd773e94c"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.5.1",
-          "publishTimestamp": 1798183804,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "e82f92109a5d873fcb988ff70b17b58b2e3575e6"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.5.0",
-          "publishTimestamp": 1798180311,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "a7015f561aee2c50609e5cadc33909286e1ac5e0"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.4.5",
-          "publishTimestamp": 1798094420,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "4bfbb3f90f75cad8652c1cbb833c4e83bd7365c6"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.4.4",
-          "publishTimestamp": 1798083815,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "6078e863ce2fc411c14adbfe479416e04e9cd986"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.4.3",
-          "publishTimestamp": 1798017473,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "e40a51891c3e2e2ca82d3da23f463a25473db76f"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.4.2",
-          "publishTimestamp": 1798015168,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "6493a860d6489af7caf1d4df90d249095155868e"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.4.0",
-          "publishTimestamp": 1797954284,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "527b07f23b0c502190115915c550462e13249dd4"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.3.7",
-          "publishTimestamp": 1797841698,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "3ded90d64c6c39730029dc1166e586676c8aa61d"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.3.6",
-          "publishTimestamp": 1797840376,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "fb79c83f8de1c620f9e017a83340f788f87c5ad7"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.3.4",
-          "publishTimestamp": 1797835235,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "691c15b23d40d4f46dd53527787ed0e468b96e0d"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.3.3",
-          "publishTimestamp": 1797834856,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "6ec4b1ef4a8615f9ecc0391eda905be970f1994b"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        },
-        {
-          "version": "0.3.2",
-          "publishTimestamp": 1797833837,
-          "source": {
-            "type": "git",
-            "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "21730ad0c0603d61275784f88a903206c0ffaad2"
-          },
-          "engines": {
-            "dsh": "^0.3.0-rc.1"
-          }
-        }
-      ]
+      "versions": []
     }
   ]
 }

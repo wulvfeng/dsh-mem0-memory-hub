@@ -64,19 +64,19 @@ function buildIndexDocument(pkg, sha, prevVersions) {
   return {
     format: 1,
     title: {
-      en: 'dsh-mem0 Memory Hub',
-      zh: 'dsh-mem0 长期记忆中心',
+      en: 'LLM Wiki & mem0 Memory Hub',
+      zh: 'LLM Wiki + mem0 长期记忆中心',
     },
     description: {
-      en: 'Three-tier long-term memory (session/project/global), layered personas, and a sidebar memory manager for DeepSeek Harness.',
-      zh: 'DeepSeek Harness 长期记忆（会话/项目/全局三层隔离）、分层人设注入与侧边栏记忆管理面板。',
+      en: 'Markdown LLM Wiki (default) with optional mem0 vector backend, three-tier memory scopes, layered personas, and a sidebar manager for DeepSeek Harness.',
+      zh: '默认本地 Markdown LLM Wiki、可选 mem0 向量后端，支持会话/项目/全局三层记忆隔离、分层人设注入与侧边栏百科和记忆管理面板。',
     },
     metadata: {
       categories: {
         memory: { title: { en: 'Memory & Persona', zh: '记忆与人设' } },
       },
       labels: {
-        localFirst: { title: { en: 'Local Qdrant', zh: '本地向量库' } },
+        localFirst: { title: { en: 'Local Markdown & SQLite', zh: '本地 Markdown 存储' } },
         autoDistill: { title: { en: 'Auto Distill', zh: '自动提炼' } },
       },
     },
@@ -84,12 +84,12 @@ function buildIndexDocument(pkg, sha, prevVersions) {
       {
         name: pkg.name,
         title: {
-          en: 'dsh-mem0 Long-Term Memory',
-          zh: 'dsh-mem0 长期记忆',
+          en: 'LLM Wiki & mem0 Long-Term Memory',
+          zh: 'LLM Wiki + mem0 长期记忆',
         },
         description: {
           en: pkg.description,
-          zh: '自动沉淀对话记忆（会话/项目/全局三层严格隔离）、分层人设管理与侧边栏可视化记忆面板。',
+          zh: 'Markdown LLM Wiki（默认）与可选 mem0 向量记忆，支持三层作用域隔离、主题百科与冲突合并、原文溯源、分层人设与侧边栏管理面板。',
         },
         icon: inlineSvgDataUrl('plugin/icon.svg'),
         author: 'wulvfeng',
@@ -97,7 +97,7 @@ function buildIndexDocument(pkg, sha, prevVersions) {
         repository: { url: REPO_HTTPS },
         metadata: {
           category: 'memory',
-          keywords: ['mem0', 'memory', 'qdrant', 'persona', 'long-term-memory'],
+          keywords: ['llmwiki', 'wiki', 'mem0', 'memory', 'markdown', 'qdrant', 'persona', 'long-term-memory'],
           labels: ['localFirst', 'autoDistill'],
         },
         versions: [entry, ...filtered],
