@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.5.3] - 2026-12-28
+
+### 适配（DeepSeek Harness 0.4.0-rc.1 最新版本）
+
+- **放宽 `engines.dsh` 支持区间**：将 `package.json` 与 `plugin/package.json` 的 `engines.dsh` 范围由 `^0.3.0-rc.1` 放宽为 `^0.3.0-rc.1 || ^0.4.0-rc.1`，消除 DSH 升级至 0.4.0-rc.1 后因严格 SemVer 校验拒绝加载插件（`is incompatible with dsh 0.4.0-rc.1`）的问题，同时保持对 DSH 0.3.x 系列版本的向下兼容。
+- **全面验证 DSH 0.4.0 运行时接口兼容性**：经官方升级指南（`upgrade-guide/v0.4.0-*`）排查与实机校验，`dsh-mem0` 插件所依赖的 Cordis 插件生命周期、`ctx.tools.register` 原生工具注册表、`ctx.agents.list()`、`webServer` HTTP 路由注入、`agent/pre-step` 与 `agent/created` 事件监听，以及客户端 slots 挂载（`main` / `sidebar.panellist`）均在 DSH 0.4.0-rc.1 中完全兼容。
+- **发布脚本同步**：`scripts/release.mjs` 中的 `engines.dsh` 回退默认值同步更新为 `^0.3.0-rc.1 || ^0.4.0-rc.1`。
+
 ## [0.5.2] - 2026-12-25
 
 ### 修复（点击设置闪烁、卡顿与无法点击）

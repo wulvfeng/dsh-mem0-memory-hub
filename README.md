@@ -117,7 +117,7 @@ mem0.cmd health                       # 断链 / 孤立页面
 
 | 组件 | 要求 |
 |---|---|
-| DeepSeek Harness | `^0.3.0-rc.1`（DSH 3.0）；提供 `locale/*.json`、`icon.svg`、`docs/` 展示元数据 |
+| DeepSeek Harness | `^0.3.0-rc.1 \|\| ^0.4.0-rc.1`（DSH 3.0 / DSH 4.0）；提供 `locale/*.json`、`icon.svg`、`docs/` 展示元数据 |
 | Node（DSH 自带运行时） | `^22.19.0 \|\| >=24.0.0` |
 | Python | 3.10+（需安装 `mem0ai`、`zstandard`、`qdrant-client` 等，见[后端依赖](#后端依赖)） |
 | mem0 | `mem0ai 2.2.1` |

@@ -58,7 +58,7 @@ function buildIndexDocument(pkg, sha, prevVersions) {
       commit: sha,
     },
     engines: {
-      dsh: (pkg.engines && pkg.engines.dsh) || '^0.3.0-rc.1',
+      dsh: (pkg.engines && pkg.engines.dsh) || '^0.3.0-rc.1 || ^0.4.0-rc.1',
     },
   }
   return {
