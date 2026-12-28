@@ -56,9 +56,9 @@ memory_add(text="本会话的决定：先改 CLI，再改面板", scope="session
 
 ## 注意
 
-1. 每次调用走一次 LLM/embedding，2–5 秒；批量写合成一句话。
+1. 默认 wiki 后端的手动记忆读写与检索为毫秒级，无需 embedding；LLM 提炼在后台进行。切到 mem0 后端后读写才走 LLM/embedding（约 2–5 秒），批量写建议合成一句话。
 2. 输出 JSON，\`"ok": true\` 为成功。
-3. 本地 Qdrant 单进程写入，脚本已做重试。
+3. Qdrant 单进程写入限制仅存在于 mem0 向量后端；wiki 后端基于 Markdown + SQLite，无此限制。
 4. 密钥自动从 \`%DSH_HOME%\.credentials.yaml\` 读；LLM/embedder 默认复用 DSH 当前模型，无需单独配置。
 5. 自动入库的对话内容只在本会话可见；不提升到 project 就"带不走"。
 6. \`<MEM0_ROOT>\` 指本插件安装目录（含 \`server/\` 与 \`mem0.cmd\`），按你的实际安装位置替换。

@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "mem0 long-term memory",
-    "description": "Adds a Memory panel to the sidebar with three-tier long-term memory (session, project, global) and per-session assistant personas. All memories groups entries by project and session, and the configure button on any session sets its persona, instructions, and private memories. The assistants view lists only sessions that have a persona. Finished turns are distilled into memories in the background. Limitation: the vector store is local Qdrant, so only one process writes at a time; restart DeepSeek Harness after host or panel changes.",
+    "title": "LLM Wiki & mem0 Memory",
+    "description": "Three-tier long-term memory (session, project, global) and per-session assistant personas for DeepSeek Harness. Defaults to a local Markdown LLM Wiki (no embeddings or external vector DB required, with topic pages, wikilinks, reconciliation, and transcript provenance) and optionally switches to the mem0 vector backend (Qdrant). Finished turns are distilled automatically; the sidebar provides memory cards, a wiki editor, knowledge lint, and promotion tools. Restart DeepSeek Harness after install or upgrade.",
     "detail": "docs/DETAIL.md"
   }
 }
