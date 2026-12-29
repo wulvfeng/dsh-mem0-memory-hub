@@ -114,9 +114,13 @@ if (typeof info === 'function') {
   check('embedding starts as checking', checking.state === 'checking', checking)
   const skipped = info({ ok: false, skipped: true, backend: 'wiki', needsConfig: false, model: 'bge-m3', candidates: [] }, false)
   check('wiki skipped is not an error', skipped.state === 'skipped' && skipped.tone !== 'danger' && skipped.formVisible === false, skipped)
-  check('wiki skipped explains no embedding needed', /不需要 embedding/.test(skipped.hint) && !/Ollama/.test(skipped.hint), skipped.hint)
+  check('wiki skipped explains optional embedding for hybridVector/mem0', /hybridVector/.test(skipped.hint) && skipped.configurable === true && !/Ollama/.test(skipped.hint), skipped.hint)
   const skippedWithStorage = info({ ok: false, skipped: true, backend: 'wiki', needsConfig: false, candidates: [] }, true)
-  check('wiki backend hides the config form', skippedWithStorage.wiki === true && skippedWithStorage.formVisible === false, skippedWithStorage)
+  check('wiki backend keeps config form collapsed by default but allows manual config', skippedWithStorage.wiki === true && skippedWithStorage.formVisible === false && skippedWithStorage.configurable === true, skippedWithStorage)
+  const wikiHybridUnready = info({ ok: false, skipped: false, backend: 'wiki', hybridVector: true, candidates: [] }, true, true, true)
+  check('wiki with hybridVector enabled shows config form when embedding is unavailable', wikiHybridUnready.wiki === true && wikiHybridUnready.state === 'unavailable' && wikiHybridUnready.formVisible === true, wikiHybridUnready)
+  const wikiReady = info({ ok: true, skipped: false, backend: 'wiki', model: 'bge-m3', candidates: [{ ok: true, provider: 'local', dims: 1024 }] }, true, true, true)
+  check('wiki with working embedding reports ready state', wikiReady.wiki === true && wikiReady.state === 'ready' && wikiReady.tone === 'success', wikiReady)
   const wikiBeforeProbe = info(null, true)
   check('known wiki backend needs no probe', wikiBeforeProbe.state === 'skipped' && wikiBeforeProbe.formVisible === false, wikiBeforeProbe)
   const staleWikiOnMem0 = info({ ok: false, skipped: true, backend: 'wiki', candidates: [] }, false, true)
@@ -199,7 +203,16 @@ if (typeof normGraph === 'function' && typeof layGraph === 'function') {
 
 // --- settings & panel component exports ---------------------------------
 check('Settings and MemoryPanel are exported',
-  typeof exported?.Settings === 'function' && typeof exported?.MemoryPanel === 'function' && typeof exported?.GraphView === 'function')
+  typeof exported?.Settings === 'function' && typeof exported?.MemoryPanel === 'function' && typeof exported?.GraphView === 'function' && typeof exported?.DotPanel === 'function' && typeof exported?.DotConfigModal === 'function')
+if (typeof exported?.isProjectWatchedByDot === 'function') {
+  const watched = exported.isProjectWatchedByDot
+  check('isProjectWatchedByDot handles all, include, and exclude cleanly',
+    watched('alpha', { scopeMode: 'all', projects: [] }) === true
+      && watched('alpha', { scopeMode: 'exclude', projects: ['beta'] }) === true
+      && watched('beta', { scopeMode: 'exclude', projects: ['beta'] }) === false
+      && watched('alpha', { scopeMode: 'include', projects: ['alpha'] }) === true
+      && watched('beta', { scopeMode: 'include', projects: ['alpha'] }) === false)
+}
 check('client bundle mentions new automation and storage controls',
   source.includes('wikiDistill') && source.includes('autoInject') && source.includes('preStepRecall')
     && source.includes('hybridVector') && source.includes('/wiki/enrich') && source.includes('/wiki/compact'))

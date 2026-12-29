@@ -226,6 +226,7 @@ const requests = []
 const apiState = {
   settings: { ok: true, policy: 'delete', autoAgentNote: false, autoInject: true, preStepRecall: true, wikiDistill: true, sessions: {} },
   storage: { ok: true, backend: 'wiki', vault: 'C:\\mock\\data\\wiki', hybridVector: false, migration: { migrated: 0 } },
+  embedReady: false,
   graphConfig: { layout: 'force', limit: 120, hops: 2, showOrphans: true, edges: { links: true, tags: true, hierarchy: true, similar: false } },
 }
 
@@ -257,7 +258,16 @@ globalThis.fetch = async (url, init = {}) => {
     if (body.hybridVector !== undefined) apiState.storage.hybridVector = Boolean(body.hybridVector)
     return reply(Object.assign({ ok: true }, apiState.storage))
   }
-  if (path === '/embed/status') return reply({ ok: false, skipped: true, backend: apiState.storage.backend })
+  if (path.startsWith('/embed/status')) {
+    const isProbe = path.includes('probe=1')
+    if (apiState.embedReady) {
+      return reply({ ok: true, skipped: false, backend: apiState.storage.backend, hybridVector: apiState.storage.hybridVector, model: 'bge-m3', candidates: [{ ok: true, provider: 'ollama', dims: 1024 }] })
+    }
+    if (isProbe || apiState.storage.hybridVector || apiState.storage.backend === 'mem0') {
+      return reply({ ok: false, skipped: false, backend: apiState.storage.backend, hybridVector: apiState.storage.hybridVector, model: 'bge-m3', candidates: [], needsConfig: true })
+    }
+    return reply({ ok: false, skipped: true, backend: apiState.storage.backend, hybridVector: false, model: 'bge-m3', candidates: [] })
+  }
   if (path === '/current') return reply({ ok: true, session: 'sess-ui-1' })
   if (path.startsWith('/persona')) return reply({ ok: true, text: '' })
   if (path.startsWith('/session-config')) return reply({ ok: true, session: 'sess-ui-1', persona: 'helper', instructions: '', autoCapture: true })
@@ -385,6 +395,22 @@ globalThis.fetch = async (url, init = {}) => {
   if (path.startsWith('/assistant/reports/delete') && method === 'POST') return reply({ ok: true, deleted: 1, unreadCount: 0 })
   if (path.startsWith('/assistant/reports/promote') && method === 'POST') return reply({ ok: true, id: 'mem-rep-1' })
   if (path === '/assistant/scan' && method === 'POST') return reply({ ok: true, scanned: 1, created: [], createdCount: 0 })
+  if (path === '/assistant/chat/clear' && method === 'POST') return reply({ ok: true, messages: [] })
+  if (path.startsWith('/assistant/chat')) {
+    if (method === 'POST') {
+      const q = (body && body.question) || ''
+      return reply({
+        ok: true,
+        usedLlm: true,
+        reply: { id: 'msg-a1', role: 'assistant', text: '【demo】已完成发布，所有自测通过。', createdAt: 1700000005 },
+        messages: [
+          { id: 'msg-u1', role: 'user', text: q, createdAt: 1700000001 },
+          { id: 'msg-a1', role: 'assistant', text: '【demo】已完成发布，所有自测通过。', createdAt: 1700000005 },
+        ],
+      })
+    }
+    return reply({ ok: true, messages: [], total: 0 })
+  }
   if (path.startsWith('/assistant/reports')) {
     return reply({
       ok: true,
@@ -500,6 +526,8 @@ try {
   storageTabBtn.props.onClick()
   await flush(20)
   check('Storage tab displays hybridVector switch label', textOf(harness.tree()).includes('混合向量检索'))
+  check('LLM Wiki backend exposes 手动配置 button for embedding',
+    findAll(harness.tree(), (n) => n.type === 'button' && (textOf(n) === '手动配置' || textOf(n) === '收起')).length >= 1)
   const hybridSwitch = findAll(harness.tree(), (n) => n.type === 'button' && n.props.role === 'switch')[0]
   check('hybridVector toggle starts unchecked', Boolean(hybridSwitch) && hybridSwitch.props['aria-checked'] === 'false')
   hybridSwitch.props.onClick()
@@ -507,12 +535,24 @@ try {
   check('hybridVector toggle sends POST /storage { hybridVector: true }',
     requests.some((r) => r.method === 'POST' && r.path === '/storage' && r.body.hybridVector === true),
     requests.filter((r) => r.path === '/storage'))
+  check('Enabling hybridVector without ready embedding opens Embedding config form',
+    textOf(harness.tree()).includes('保存并生效'))
 
-  // Switch storage backend wiki -> mem0 -> wiki and verify animated progress + success feedback
+  // Preflight check: switching to mem0 without ready embedding is blocked and guides user to configure embedding
+  requests.length = 0
   apiState.storageSwitchDelayMs = 40
   const mem0SwitchBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('mem0 向量库'))[0]
   check('Storage tab renders sliding segmented thumb and mem0 switch button',
     Boolean(mem0SwitchBtn) && findAll(harness.tree(), (n) => n.props && n.props.className === 'mem0-seg-thumb').length === 1)
+  mem0SwitchBtn.props.onClick()
+  await flush(30)
+  check('Switching to mem0 is blocked when embedding is not configured and stays on wiki',
+    !requests.some((r) => r.method === 'POST' && r.path === '/storage' && r.body && r.body.backend === 'mem0')
+      && requests.some((r) => r.method === 'GET' && r.path === '/embed/status?probe=1')
+      && textOf(harness.tree()).includes('切换到 mem0 向量库前，请先在下方'))
+
+  // Once embedding is ready, switching wiki -> mem0 -> wiki succeeds with animated progress + success feedback
+  apiState.embedReady = true
   mem0SwitchBtn.props.onClick()
   await flush(10)
   check('Switching to mem0 renders animated progress bar and switching status',
@@ -571,6 +611,7 @@ try {
 // --- 3. Other exported views mount cleanly -------------------------------
 for (const [label, Comp, props] of [
   ['MemoryPanel', exported.MemoryPanel, {}],
+  ['DotPanel', exported.DotPanel, {}],
   ['WikiView', exported.WikiView, { projects: ['demo'], initialProject: 'demo', onClose() {}, onSaved() {}, onOpenGraph() {} }],
   ['AddDialog', exported.AddDialog, { projects: ['demo'], currentSession: 'sess-ui-1', onSaved() {}, onClose() {} }],
   ['PageView', exported.PageView, { id: 'm1', onClose() {}, onOpenGraph() {} }],
@@ -767,16 +808,22 @@ try {
   check('Second click on 再次点击确认删除 posts /delete and closes the menu',
     requests.some((r) => r.method === 'POST' && r.path === '/delete')
       && findAll(harness.tree(), (n) => n.props && n.props.role === 'menu').length === 0)
-  // Switch to 助理中心 tab and verify realtime progress report + three-tier assistant cards
+  // Switch to Dot 助理 tab and verify collapsed report card, expand-to-read, quick chat, and DotConfigModal
   requests.length = 0
-  const assistTabBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('助理中心'))[0]
-  check('Home renders 助理中心 tab', Boolean(assistTabBtn))
+  const assistTabBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('Dot 助理'))[0]
+  check('Home renders Dot 助理 tab', Boolean(assistTabBtn))
   if (assistTabBtn) {
     assistTabBtn.props.onClick()
     await flush(30)
     const txt = textOf(harness.tree())
-    check('助理中心 renders realtime progress report, global assistant card, and project assistant card',
-      txt.includes('demo 已完成发布') && txt.includes('全局默认助理') && txt.includes('项目助理'))
+    check('Dot 助理 renders minimalist status header, collapsed report, and quick prompts',
+      txt.includes('Dot · 项目助理') && txt.includes('demo 已完成发布') && txt.includes('今日各项目汇总'))
+    // Expand the report card to reveal actions, then click 标为已读
+    const repHeader = findAll(harness.tree(), (n) => n.type === 'div' && typeof n.props.onClick === 'function' && textOf(n).includes('demo 已完成发布'))[0]
+    if (repHeader) {
+      repHeader.props.onClick()
+      await flush(15)
+    }
     const readBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('标为已读'))[0]
     if (readBtn) {
       readBtn.props.onClick()
@@ -784,6 +831,45 @@ try {
     }
     check('Clicking 标为已读 posts to /assistant/reports/read',
       requests.some((r) => r.method === 'POST' && r.path === '/assistant/reports/read'))
+    // Click a quick prompt pill to chat with Dot
+    const quickBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('今日各项目汇总'))[0]
+    if (quickBtn) {
+      quickBtn.props.onClick()
+      await flush(25)
+    }
+    check('Clicking quick prompt posts to /assistant/chat and renders Dot reply',
+      requests.some((r) => r.method === 'POST' && r.path === '/assistant/chat')
+        && textOf(harness.tree()).includes('【demo】已完成发布，所有自测通过'))
+    // Open DotConfigModal via 配置 button and verify plain-language project switches
+    const cfgBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n) === '配置')[0]
+    if (cfgBtn) {
+      cfgBtn.props.onClick()
+      await flush(25)
+    }
+    check('Clicking 配置 opens DotConfigModal with 关注的项目 and 汇报与性格 tabs',
+      textOf(harness.tree()).includes('配置 Dot 助理') && textOf(harness.tree()).includes('关注的项目') && textOf(harness.tree()).includes('汇报与性格'))
+    // Toggle a project switch, then inspect 汇报与性格 and 单会话定制 tabs inside DotConfigModal
+    const switchBtn = findAll(harness.tree(), (n) => n.type === 'button' && n.props.role === 'switch')[0]
+    if (switchBtn) {
+      switchBtn.props.onClick()
+      await flush(20)
+    }
+    check('Toggling a project switch in DotConfigModal posts /assistant/config',
+      requests.some((r) => r.method === 'POST' && r.path === '/assistant/config'))
+    const styleTab = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('汇报与性格'))[0]
+    if (styleTab) {
+      styleTab.props.onClick()
+      await flush(20)
+    }
+    check('汇报与性格 tab renders style presets and mode choices cleanly',
+      textOf(harness.tree()).includes('精炼幕僚') && textOf(harness.tree()).includes('有阶段成果就自动汇报'))
+    const sessTab = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('单会话定制'))[0]
+    if (sessTab) {
+      sessTab.props.onClick()
+      await flush(20)
+    }
+    check('单会话定制 tab renders session persona editor cleanly',
+      textOf(harness.tree()).includes('保存会话定制'))
   }
   harness.unmount()
 } catch (error) {

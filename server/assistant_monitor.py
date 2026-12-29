@@ -69,6 +69,10 @@ def _state_path() -> str:
     return os.path.join(_data_dir(), "assistant-monitor-state.json")
 
 
+def _chat_path() -> str:
+    return os.path.join(_data_dir(), "assistant-chat.json")
+
+
 def _read_json(path: str, default):
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -664,3 +668,261 @@ def scan_once(
         }
     finally:
         _SCAN_LOCK.release()
+
+
+def _load_chat_unlocked() -> list[dict]:
+    raw = _read_json(_chat_path(), [])
+    return raw if isinstance(raw, list) else []
+
+
+def _save_chat_unlocked(messages: list[dict]) -> None:
+    _write_json(_chat_path(), messages[-60:])
+
+
+def list_chat(limit: int = 40) -> dict:
+    with _FILE_LOCK:
+        msgs = _load_chat_unlocked()
+    lim = max(1, min(60, int(limit or 40)))
+    return {"ok": True, "messages": msgs[-lim:], "total": len(msgs)}
+
+
+def clear_chat() -> dict:
+    with _FILE_LOCK:
+        _save_chat_unlocked([])
+    return {"ok": True, "messages": []}
+
+
+def _read_global_style() -> tuple[str, str]:
+    home = _dsh_home()
+    persona = ""
+    instructions = ""
+    try:
+        with open(os.path.join(home, "mem0", "persona.global.md"), "r", encoding="utf-8") as fh:
+            persona = fh.read().strip()[:1200]
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(home, "mem0", "instructions.global.md"), "r", encoding="utf-8") as fh:
+            instructions = fh.read().strip()[:1200]
+    except OSError:
+        pass
+    return persona, instructions
+
+
+def _gather_dot_context(question: str, project: str = "", memories: list[dict] | None = None) -> tuple[str, dict]:
+    cfg = get_config()
+    with _FILE_LOCK:
+        all_reports = _load_reports_unlocked()
+    reports = [
+        r for r in all_reports
+        if (not project or str(r.get("project") or "") == project)
+        and (project or _project_allowed(str(r.get("project") or ""), cfg))
+    ][:15]
+
+    # Recent active sessions snapshot (last 7 days, capped at 8 sessions)
+    sessions_snap: list[dict] = []
+    try:
+        import mem0_autosave
+        logs = _iter_recent_session_logs(max_age_sec=86400.0 * 7)[:16]
+        for sid, log_path, mtime, stem_proj in logs:
+            if len(sessions_snap) >= 8:
+                break
+            meta = _read_projcache(sid)
+            proj = meta.get("project") or stem_proj or ""
+            if project and proj != project:
+                continue
+            if not project and not _project_allowed(proj, cfg):
+                continue
+            last_snippet = ""
+            try:
+                events = mem0_autosave.read_events(log_path)
+                if not meta.get("project"):
+                    ev_proj = _project_from_events(events)
+                    if ev_proj:
+                        proj = ev_proj
+                turns = mem0_autosave.extract_turns(events, after_seq=0, include_open=True)
+                if turns:
+                    t_last = turns[-1]
+                    u_txt = _clean_snippet(" ".join(t_last.get("user") or []), 120)
+                    a_txt = _clean_snippet(" ".join(t_last.get("assistant") or []), 220)
+                    last_snippet = f"用户: {u_txt} | 助手: {a_txt}"
+            except Exception:
+                pass
+            sessions_snap.append({
+                "sessionId": sid,
+                "project": proj or "未命名项目",
+                "title": meta.get("title") or sid,
+                "turnOpen": bool(meta.get("turnOpen")),
+                "goalPhase": meta.get("goalPhase") or "",
+                "mtime": int(mtime),
+                "lastSnippet": last_snippet,
+            })
+    except Exception:
+        pass
+
+    # Relevant memories (keyword-scored + most recent)
+    mem_rows = [m for m in (memories or []) if isinstance(m, dict)]
+    if project:
+        mem_rows = [m for m in mem_rows if str(m.get("project") or "") in (project, "")]
+    q_tokens = [w for w in re.split(r"[\s,，。？！?!、:：;；]+", str(question or "").lower()) if len(w) >= 2]
+    def _mem_score(row: dict) -> tuple[int, str]:
+        txt = (str(row.get("memory") or "") + " " + str(row.get("title") or "") + " " + str(row.get("project") or "")).lower()
+        hits = sum(1 for tok in q_tokens if tok in txt)
+        return (hits, str(row.get("updated_at") or row.get("created_at") or ""))
+    mem_rows.sort(key=_mem_score, reverse=True)
+    top_mems = mem_rows[:14]
+
+    lines: list[str] = []
+    if project:
+        lines.append(f"当前聚焦项目：{project}")
+    else:
+        lines.append("当前视角：全部关注项目")
+    if reports:
+        lines.append("\n=== 近期项目进展汇报 ===")
+        status_zh = {"completed": "已完成", "blocked": "有阻塞", "in_progress": "进行中"}
+        for r in reports:
+            st = status_zh.get(str(r.get("status") or ""), "进行中")
+            proj_name = r.get("project") or "未命名项目"
+            ts_str = time.strftime("%m-%d %H:%M", time.localtime(int(r.get("createdAt") or 0))) if r.get("createdAt") else ""
+            line = f"- [{proj_name}][{st}][{ts_str}] {r.get("headline", "")}：{r.get("summary", "")}"
+            if r.get("nextSteps"):
+                line += " | 待办：" + "；".join(str(x) for x in r["nextSteps"][:3])
+            lines.append(line)
+    if sessions_snap:
+        lines.append("\n=== 近期活跃会话快照 ===")
+        for s in sessions_snap:
+            ts_str = time.strftime("%m-%d %H:%M", time.localtime(s["mtime"])) if s.get("mtime") else ""
+            state_txt = "对话进行中" if s.get("turnOpen") else "空闲"
+            lines.append(f"- [{s["project"]}][{ts_str}][{state_txt}] 《{s["title"]}》 {s["lastSnippet"]}")
+    if top_mems:
+        lines.append("\n=== 相关长期记忆 ===")
+        for m in top_mems:
+            sc = m.get("project") or ("全局" if m.get("scope") == "global" else "会话")
+            lines.append(f"- [{sc}] {_clean_snippet(m.get("memory") or m.get("title") or "", 200)}")
+
+    context_text = "\n".join(lines)[:12000]
+    return context_text, {"reports": reports, "sessions": sessions_snap, "memories": top_mems}
+
+
+def _call_llm_chat(messages: list[dict], cfg: dict) -> str | None:
+    base_url, api_key, model = _resolve_chat_endpoint(cfg)
+    if not base_url or not api_key or not model:
+        return None
+    body = json.dumps({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.35,
+        "max_tokens": 1800,
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/chat/completions",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45.0) as resp:
+            doc = json.loads(resp.read().decode("utf-8", "replace"))
+        choices = doc.get("choices") or []
+        if not choices:
+            return None
+        return ((choices[0].get("message") or {}).get("content") or "").strip() or None
+    except Exception:
+        return None
+
+
+def _fallback_chat_reply(question: str, project: str, bundle: dict) -> str:
+    reports = bundle.get("reports") or []
+    sessions = bundle.get("sessions") or []
+    status_zh = {"completed": "已完成", "blocked": "有阻塞", "in_progress": "进行中"}
+    parts: list[str] = []
+    scope_label = f"项目 **{project}**" if project else "你关注的全部项目"
+    parts.append(f"以下是基于本地记录整理的{scope_label}近况（当前未连上模型，使用本地摘要兜底）：")
+    if reports:
+        for r in reports[:5]:
+            st = status_zh.get(str(r.get("status") or ""), "进行中")
+            proj_name = r.get("project") or "未命名项目"
+            parts.append(f"- **【{proj_name} · {st}】** {r.get("headline", "")}：{r.get("summary", "")}")
+            if r.get("nextSteps"):
+                parts.append("  - 待办：" + "；".join(str(x) for x in r["nextSteps"][:2]))
+    elif sessions:
+        for s in sessions[:5]:
+            parts.append(f"- **【{s["project"]}】** 《{s["title"]}》：{s.get("lastSnippet") or "近期有活动"}")
+    else:
+        parts.append("- 暂未检测到近期项目汇报或活跃会话，可以点右上角「刷新」先扫描一次对话。")
+    return "\n".join(parts)
+
+
+def ask_assistant(
+    question: str,
+    project: str = "",
+    memories: list[dict] | None = None,
+    llm_fn=None,
+) -> dict:
+    q = str(question or "").strip()
+    if not q:
+        return {"ok": False, "error": "question is required"}
+    cfg = get_config()
+    now = int(time.time())
+    user_msg = {
+        "id": "msg-" + uuid.uuid4().hex[:10],
+        "role": "user",
+        "text": q[:2000],
+        "project": project or "",
+        "createdAt": now,
+    }
+    with _FILE_LOCK:
+        history = _load_chat_unlocked()
+        recent_history = history[-6:]
+        history.append(user_msg)
+        _save_chat_unlocked(history)
+
+    context_text, bundle = _gather_dot_context(q, project=project, memories=memories)
+    persona, instructions = _read_global_style()
+    sys_parts = [
+        "你是用户的专属全局项目助理 Dot，随时掌握用户的全部项目进展、活跃会话与长期记忆。",
+        "请像一位聪明、直奔主题的个人幕僚一样用简体中文直接回答或汇报：",
+        "1) 先给结论，再按【项目名】分条说明关键成果、卡点或待办；",
+        "2) 严格基于下方提供的本地记录作答，不要编造未发生的代码改动或结论；",
+        "3) 语言自然精炼，适当使用加粗与短列表，方便一眼扫读。",
+    ]
+    if persona:
+        sys_parts.append("\n[用户为你设定的人设风格]\n" + persona)
+    if instructions:
+        sys_parts.append("\n[用户要求遵守的全局规则]\n" + instructions)
+    sys_parts.append("\n--- 以下是你掌握的实时项目上下文 ---\n" + context_text)
+    messages: list[dict] = [{"role": "system", "content": "\n".join(sys_parts)}]
+    for prev in recent_history:
+        role = "assistant" if prev.get("role") == "assistant" else "user"
+        txt = str(prev.get("text") or "").strip()
+        if txt:
+            messages.append({"role": role, "content": txt[:1200]})
+    messages.append({"role": "user", "content": q[:2000]})
+
+    caller = llm_fn if callable(llm_fn) else _call_llm_chat
+    answer = None
+    try:
+        answer = caller(messages, cfg)
+    except Exception:
+        answer = None
+    used_llm = bool(answer)
+    if not answer:
+        answer = _fallback_chat_reply(q, project, bundle)
+
+    asst_msg = {
+        "id": "msg-" + uuid.uuid4().hex[:10],
+        "role": "assistant",
+        "text": str(answer).strip(),
+        "project": project or "",
+        "usedLlm": used_llm,
+        "createdAt": int(time.time()),
+    }
+    with _FILE_LOCK:
+        history = _load_chat_unlocked()
+        history.append(asst_msg)
+        _save_chat_unlocked(history)
+        snapshot = history[-40:]
+    return {"ok": True, "reply": asst_msg, "messages": snapshot, "usedLlm": used_llm}

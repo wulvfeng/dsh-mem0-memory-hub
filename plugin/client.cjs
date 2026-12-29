@@ -5,7 +5,7 @@ const { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } = R
 const memo = typeof React.memo === 'function' ? React.memo : function (c) { return c }
 
 const NS = 'mem0'
-const DICT = { zh: { panel: '记忆' }, en: { panel: 'Memory' } }
+const DICT = { zh: { panel: '记忆', dot: '助理' }, en: { panel: 'Memory', dot: 'Dot' } }
 const STORE_KEY = 'dsh-mem0:open'
 const CACHE_KEY = 'dsh-mem0:cache'
 
@@ -305,6 +305,17 @@ function Icon_sidebar() {
   return h(Icon, { name: 'database', size: 18, stroke: 1.7 })
 }
 
+/** Independent sidebar glyph for the Dot Global Project Assistant. */
+function Icon_dot_sidebar() {
+  return h('svg', {
+    width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none',
+    stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+    style: { flex: 'none', display: 'block' }, 'aria-hidden': 'true',
+  },
+    h('circle', { cx: 12, cy: 12, r: 8.5, opacity: 0.45 }),
+    h('circle', { cx: 12, cy: 12, r: 4, fill: 'currentColor', stroke: 'none' }))
+}
+
 /**
  * Theme tokens, as one stylesheet per shadow root.
  *
@@ -432,6 +443,16 @@ const STYLE_CSS = [
     '.mem0-clamp-3 { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; text-overflow: ellipsis; }',
     '.mem0-detail-btn { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--mem0-accent-line); background: var(--mem0-accent-soft); color: var(--mem0-accent); font-size: 11px; font-weight: 580; font-family: inherit; cursor: pointer; transition: filter .14s ease, background .14s ease; flex: none; }',
     '.mem0-detail-btn:hover { filter: brightness(1.07); }',
+    '@keyframes mem0DotPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, .35); } 50% { box-shadow: 0 0 0 6px rgba(59, 130, 246, 0); } }',
+    '@keyframes mem0DotPulseOk { 0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, .38); } 50% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); } }',
+    '@keyframes mem0DotPulseWarn { 0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, .42); } 50% { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0); } }',
+    '.mem0-dot-orb { width: 11px; height: 11px; border-radius: 50%; flex: none; display: inline-block; }',
+    '.mem0-dot-orb-accent { background: var(--mem0-accent); animation: mem0DotPulse 2.4s ease-in-out infinite; }',
+    '.mem0-dot-orb-ok { background: var(--mem0-success); animation: mem0DotPulseOk 2.4s ease-in-out infinite; }',
+    '.mem0-dot-orb-warn { background: var(--mem0-warn); animation: mem0DotPulseWarn 2s ease-in-out infinite; }',
+    '.mem0-dot-orb-idle { background: var(--mem0-faint); }',
+    '.mem0-dot-report { transition: border-color .15s ease, background .15s ease; }',
+    '.mem0-dot-report:hover { border-color: var(--mem0-border-strong) !important; background: var(--mem0-surface-hover) !important; }',
     '@media (prefers-reduced-motion: reduce) {',
     '  * { animation-duration: .01ms !important; transition-duration: .01ms !important; }',
     '}',
@@ -860,34 +881,63 @@ function copyText(text) {
  * perfectly healthy Markdown vault, so the skipped state is explicit here and
  * exported for the payload self-test.
  */
-function embedInfo(embed, wikiActive, backendKnown) {
+function embedInfo(embed, wikiActive, backendKnown, hybridVector) {
   // backendKnown=true means /storage answered authoritatively: a stale wiki
   // probe result left over from before a switch to mem0 must not pin the card
   // to "wiki needs no embedding" once the backend really is mem0 again.
   const wiki = backendKnown
     ? Boolean(wikiActive)
     : Boolean(wikiActive) || Boolean(embed && (embed.skipped === true || embed.backend === 'wiki'))
+  const hybrid = Boolean(hybridVector || (embed && embed.hybridVector))
   if (wiki) {
+    if (embed && embed.ok) {
+      return {
+        wiki: true, state: 'ready', label: '已就绪', tone: 'success', formVisible: false, configurable: true,
+        hint: hybrid ? '已就绪：LLM Wiki 混合向量检索（hybridVector）与切换到 mem0 均可用。' : '已配置可用 Embedding：随时可开启混合向量检索或切换到 mem0 向量库。',
+      }
+    }
+    const wikiFailed = Boolean(embed && embed.error && !embed.model && !embed.backend && !embed.saved && !Array.isArray(embed.candidates))
+    if (wikiFailed) {
+      return {
+        wiki: true, state: 'error', label: '检测失败', tone: 'danger', formVisible: true, configurable: true,
+        hint: '检测向量化配置失败：' + String(embed.error),
+      }
+    }
+    if (hybrid) {
+      if (embed === null || embed === undefined) {
+        return { wiki: true, state: 'checking', label: '检测中…', tone: 'neutral', formVisible: false, configurable: true, hint: '' }
+      }
+      return {
+        wiki: true, state: 'unavailable', label: '需配置', tone: 'warn', formVisible: true, configurable: true,
+        hint: '已开启混合向量检索（hybridVector），请配置可用的 Embedding 接口（如本地 Ollama http://127.0.0.1:11434/v1，模型 bge-m3）以启用语义向量召回。',
+      }
+    }
+    if (embed && embed.skipped === false && embed.ok === false) {
+      return {
+        wiki: true, state: 'unavailable', label: '未就绪', tone: 'warn', formVisible: false, configurable: true,
+        hint: '当前未检测到可用的 Embedding 接口；默认 FTS5 全文检索不受影响，如需开启混合向量检索或切换到 mem0，请点「手动配置」。',
+      }
+    }
     return {
-      wiki: true, state: 'skipped', label: '当前后端无需', tone: 'neutral', formVisible: false,
-      hint: '当前使用 Markdown wiki 后端，检索走 SQLite FTS5 全文索引，不需要 embedding；只有切到 mem0 向量库时才需要配置。',
+      wiki: true, state: 'skipped', label: '可选配置', tone: 'neutral', formVisible: false, configurable: true,
+      hint: '当前使用 Markdown wiki 后端，默认走 SQLite FTS5 全文索引；如需开启混合向量检索（hybridVector）或切换到 mem0 向量库，可先在此配置 Embedding。',
     }
   }
   if (embed === null || embed === undefined) {
-    return { wiki: wiki, state: 'checking', label: '检测中…', tone: 'neutral', formVisible: false, hint: '' }
+    return { wiki: wiki, state: 'checking', label: '检测中…', tone: 'neutral', formVisible: false, configurable: true, hint: '' }
   }
   const failed = Boolean(embed.error && !embed.model && !embed.backend && !embed.saved && !Array.isArray(embed.candidates))
   if (failed) {
     return {
-      wiki: wiki, state: 'error', label: '检测失败', tone: 'danger', formVisible: !wiki,
+      wiki: wiki, state: 'error', label: '检测失败', tone: 'danger', formVisible: true, configurable: true,
       hint: '检测向量化配置失败：' + String(embed.error),
     }
   }
   if (embed.ok) {
-    return { wiki: false, state: 'ready', label: '已就绪', tone: 'success', formVisible: false, hint: '' }
+    return { wiki: false, state: 'ready', label: '已就绪', tone: 'success', formVisible: false, configurable: true, hint: '' }
   }
   return {
-    wiki: false, state: 'unavailable', label: '不可用', tone: 'danger', formVisible: true,
+    wiki: false, state: 'unavailable', label: '不可用', tone: 'danger', formVisible: true, configurable: true,
     hint: '当前对话网关不提供 /v1/embeddings。可指向一个支持它的地址，例如本地 Ollama：http://127.0.0.1:11434/v1，模型 bge-m3；维度必须与记忆库一致。',
   }
 }
@@ -1523,269 +1573,725 @@ function MemoryRow(props) {
 }
 const MemoMemoryRow = memo(MemoryRow)
 
+const DOT_STYLE_PRESETS = [
+  {
+    id: 'chief',
+    label: '精炼幕僚',
+    hint: '先给结论，短要点汇报，不废话',
+    persona: '你是我的全局研发幕僚 Dot。回答和汇报始终先给结论，按项目分条列出关键成果、风险与待办，语言精炼直接，不说客套话。',
+    instructions: '先给结论再给要点；涉及代码改动或验证结果必须基于真实记录，禁止编造。',
+  },
+  {
+    id: 'pm',
+    label: '项目经理',
+    hint: '关注进度里程碑、卡点与下一步',
+    persona: '你是我的项目进度助理 Dot。重点追踪每个项目的里程碑完成度、阻塞原因和下一步行动项，帮我一眼把握全局节奏。',
+    instructions: '按【已完成 / 进行中 / 有阻塞】清晰归类，突出需要我决策或拍板的事项。',
+  },
+  {
+    id: 'buddy',
+    label: '技术搭子',
+    hint: '偏工程视角，交代改动模块与测试',
+    persona: '你是我的技术搭子 Dot。汇报项目进展时用工程师视角交代改动了哪些模块、做了什么技术取舍、测试是否通过，语气自然轻松。',
+    instructions: '保留关键文件名、版本与测试结果，遗留坑点直接指出来。',
+  },
+]
+
+function isProjectWatchedByDot(projectName, cfg) {
+  const name = String(projectName || '').trim()
+  if (!cfg) return true
+  const mode = String(cfg.scopeMode || 'all')
+  const list = Array.isArray(cfg.projects) ? cfg.projects : []
+  if (mode === 'include') return Boolean(name) && list.indexOf(name) !== -1
+  if (mode === 'exclude') return list.indexOf(name) === -1
+  return true
+}
+
+function DotConfigModal(props) {
+  const {
+    overview, reportsData, sessions, titles, initialTab, onSaved, onClose,
+  } = props
+  const [tab, setTab] = useState(initialTab || 'projects')
+  const [cfg, setCfg] = useState(function () {
+    return Object.assign({
+      enabled: true, mode: 'realtime', scopeMode: 'all', projects: [],
+      minTurns: 2, idleSeconds: 90, detailLevel: 'standard', toastNotify: true, provider: '', model: '',
+    }, (reportsData && reportsData.config) || (overview && overview.monitor) || {})
+  })
+  const [models, setModels] = useState(function () {
+    return (overview && overview.models) || { activeProvider: '', activeModel: '', providers: [] }
+  })
+  const [globalPersona, setGlobalPersona] = useState(function () {
+    return (overview && overview.global && overview.global.persona) || ''
+  })
+  const [globalInstructions, setGlobalInstructions] = useState(function () {
+    return (overview && overview.global && overview.global.instructions) || ''
+  })
+  const [projList, setProjList] = useState(function () {
+    return (overview && Array.isArray(overview.projects)) ? overview.projects : []
+  })
+  const [expandedProj, setExpandedProj] = useState('')
+  const [projPersonaDraft, setProjPersonaDraft] = useState('')
+  const [projInstDraft, setProjInstDraft] = useState('')
+  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [err, setErr] = useState('')
+
+  // Session custom tab state
+  const sessList = Array.isArray(sessions) ? sessions : []
+  const [pickedSess, setPickedSess] = useState(function () { return (sessList[0] && sessList[0].id) || '' })
+  const [sessPersona, setSessPersona] = useState('')
+  const [sessInst, setSessInst] = useState('')
+  const [sessLoaded, setSessLoaded] = useState(false)
+
+  useEffect(function () {
+    get('/assistant/overview').then(function (res) {
+      if (!res || !res.ok) return
+      if (res.global) {
+        setGlobalPersona(res.global.persona || '')
+        setGlobalInstructions(res.global.instructions || '')
+      }
+      if (Array.isArray(res.projects)) setProjList(res.projects)
+      if (res.monitor) setCfg(function (prev) { return Object.assign({}, prev, res.monitor) })
+      if (res.models) setModels(res.models)
+    })
+  }, [])
+
+  useEffect(function () {
+    if (tab !== 'session' || !pickedSess) return
+    setSessLoaded(false)
+    get('/session-config?session=' + encodeURIComponent(pickedSess)).then(function (res) {
+      setSessLoaded(true)
+      if (!res || !res.ok) return
+      setSessPersona(res.persona || '')
+      setSessInst(res.instructions || '')
+    })
+  }, [tab, pickedSess])
+
+  const allProjects = useMemo(function () {
+    const map = {}
+    for (const p of projList) {
+      if (p && p.project) map[p.project] = Object.assign({}, p)
+    }
+    for (const s of sessList) {
+      if (s && s.project && !map[s.project]) {
+        map[s.project] = { project: s.project, cwd: '', persona: '', instructions: '', configured: false, sessionCount: 0 }
+      }
+    }
+    const summaryList = (reportsData && Array.isArray(reportsData.projectSummary)) ? reportsData.projectSummary : []
+    for (const ps of summaryList) {
+      if (ps && ps.project && !map[ps.project]) {
+        map[ps.project] = { project: ps.project, cwd: '', persona: '', instructions: '', configured: false, sessionCount: 0 }
+      }
+    }
+    return Object.keys(map).sort().map(function (k) { return map[k] })
+  }, [projList, sessList, reportsData])
+
+  const flashNotice = function (msg) {
+    setNotice(msg)
+    setErr('')
+    setTimeout(function () { setNotice(function (cur) { return cur === msg ? '' : cur }) }, 2400)
+  }
+
+  const toggleProjectWatch = function (projectName, wantOn) {
+    const names = allProjects.map(function (p) { return p.project })
+    const offList = names.filter(function (n) {
+      return n === projectName ? !wantOn : !isProjectWatchedByDot(n, cfg)
+    })
+    const nextPatch = offList.length === 0
+      ? { scopeMode: 'all', projects: [] }
+      : { scopeMode: 'exclude', projects: offList }
+    const nextCfg = Object.assign({}, cfg, nextPatch)
+    setCfg(nextCfg)
+    post('/assistant/config', nextCfg).then(function (res) {
+      if (!res || !res.ok) { setErr('保存关注状态失败：' + errorText(res, '请稍后重试')); return }
+      if (res.config) setCfg(res.config)
+      flashNotice(wantOn ? ('已开始关注 ' + projectName) : ('已忽略 ' + projectName))
+      if (onSaved) onSaved()
+    })
+  }
+
+  const openProjectStyle = function (item) {
+    if (expandedProj === item.project) { setExpandedProj(''); return }
+    setExpandedProj(item.project)
+    setProjPersonaDraft(item.persona || '')
+    setProjInstDraft(item.instructions || '')
+  }
+
+  const saveProjectStyle = function (item) {
+    if (!item || !item.cwd) {
+      setErr('该项目暂无本地目录记录，先在该项目下聊一轮即可定制。')
+      return
+    }
+    setSaving(true)
+    post('/assistant/persona', {
+      scope: 'project', cwd: item.cwd, persona: projPersonaDraft, instructions: projInstDraft,
+    }).then(function (res) {
+      setSaving(false)
+      if (!res || !res.ok) { setErr('保存项目偏好失败：' + errorText(res, '请稍后重试')); return }
+      setProjList(function (prev) {
+        return prev.map(function (p) {
+          return p.project === item.project
+            ? Object.assign({}, p, { persona: projPersonaDraft, instructions: projInstDraft, configured: Boolean(projPersonaDraft.trim() || projInstDraft.trim()) })
+            : p
+        })
+      })
+      flashNotice('已保存「' + item.project + '」专属偏好')
+      if (onSaved) onSaved()
+    })
+  }
+
+  const saveStyleAndMonitor = function () {
+    setSaving(true)
+    setErr('')
+    Promise.all([
+      post('/assistant/persona', { scope: 'global', persona: globalPersona, instructions: globalInstructions }),
+      post('/assistant/config', cfg),
+    ]).then(function (results) {
+      setSaving(false)
+      const r1 = results[0]
+      const r2 = results[1]
+      if (!r1 || !r1.ok) { setErr('保存风格失败：' + errorText(r1, '请稍后重试')); return }
+      if (!r2 || !r2.ok) { setErr('保存汇报设置失败：' + errorText(r2, '请稍后重试')); return }
+      if (r2.config) setCfg(r2.config)
+      flashNotice('Dot 配置已保存并生效')
+      if (onSaved) onSaved()
+    })
+  }
+
+  const saveSessionStyle = function () {
+    if (!pickedSess) return
+    setSaving(true)
+    post('/assistant/persona', {
+      scope: 'session', session: pickedSess, persona: sessPersona, instructions: sessInst,
+    }).then(function (res) {
+      setSaving(false)
+      if (!res || !res.ok) { setErr('保存会话定制失败：' + errorText(res, '请稍后重试')); return }
+      flashNotice('该会话的定制已保存')
+      if (onSaved) onSaved()
+    })
+  }
+
+  const modeChoices = [
+    { value: 'realtime', title: '有阶段成果就自动汇报', desc: '检测到某项目完成阶段任务或遇阻时，自动整理一条简报。' },
+    { value: 'manual', title: '只在我点刷新或提问时总结', desc: '后台不主动打扰，需要时点「刷新」或直接问 Dot。' },
+    { value: 'off', title: '暂停自动汇报', desc: '暂时关闭后台监测，随时可重新开启。' },
+  ]
+
+  return h(Modal, {
+    title: '配置 Dot 助理', icon: 'sliders', label: '配置 Dot 助理',
+    style: { width: 'min(640px, 94vw)', maxHeight: '86vh' },
+    onClose: onClose,
+    headExtra: notice ? h(Chip, { tone: 'success', icon: 'check' }, notice) : null,
+  },
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+      h(Segmented, {
+        value: tab, onChange: setTab, sliding: true,
+        options: [
+          { value: 'projects', label: '关注的项目', icon: 'folder' },
+          { value: 'style', label: '汇报与性格', icon: 'sparkles' },
+          { value: 'session', label: '单会话定制', icon: 'message' },
+        ],
+      }),
+      err ? h(ErrorBox, null, err) : null,
+
+      tab === 'projects'
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+            h('div', { style: S.hint }, '打开开关，Dot 就会持续关注这个项目，并在有阶段成果时向你汇报；关掉开关则会忽略该项目。'),
+            allProjects.length === 0
+              ? h('div', { style: { padding: '18px', borderRadius: '10px', background: T.sunken, textAlign: 'center', fontSize: '12px', color: T.dim } }, '暂时还没有检测到本地项目，在任意项目里开始对话后会自动出现在这里。')
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                  allProjects.map(function (item) {
+                    const watched = isProjectWatchedByDot(item.project, cfg)
+                    const isExp = expandedProj === item.project
+                    return h('div', {
+                      key: item.project,
+                      style: {
+                        borderRadius: '10px', border: '1px solid ' + (watched ? T.borderStrong : T.border),
+                        background: watched ? T.surface : T.sunken, padding: '9px 11px',
+                        display: 'flex', flexDirection: 'column', gap: '8px',
+                      },
+                    },
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                        h('span', { style: Object.assign({}, S.dot, { background: watched ? T.success : T.faint }) }),
+                        h('span', { style: { fontSize: '12.5px', fontWeight: 620, color: watched ? T.text : T.dim, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.project),
+                        item.configured ? h(Chip, { tone: 'accent' }, '已定制') : null,
+                        item.sessionCount ? h('span', { style: { fontSize: '11px', color: T.faint } }, item.sessionCount + ' 会话') : null,
+                        item.cwd
+                          ? h(Button, { kind: 'ghost', size: 'xs', onClick: function () { openProjectStyle(item) } }, isExp ? '收起' : '专属偏好')
+                          : null,
+                        h(Toggle, {
+                          checked: watched,
+                          onChange: function (v) { toggleProjectWatch(item.project, v) },
+                        })),
+                      isExp
+                        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '7px', paddingTop: '6px', borderTop: '1px solid ' + T.border } },
+                            h('div', { style: S.hint }, '给「' + item.project + '」加一句专属偏好，写完后该项目下的新旧对话都会生效：'),
+                            h(Textarea, {
+                              value: projPersonaDraft, style: { minHeight: '64px' },
+                              placeholder: '例如：这是核心生产后端项目，汇报时重点强调接口变更与回归测试结果。',
+                              onChange: function (e) { setProjPersonaDraft(e.target.value) },
+                            }),
+                            h(Textarea, {
+                              value: projInstDraft, style: { minHeight: '52px' },
+                              placeholder: '该项目下必须遵守的规则（可选），例如：禁止修改生产配置。',
+                              onChange: function (e) { setProjInstDraft(e.target.value) },
+                            }),
+                            h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
+                              h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setExpandedProj('') } }, '取消'),
+                              h(Button, { kind: 'primary', size: 'xs', icon: 'check', disabled: saving, onClick: function () { saveProjectStyle(item) } }, '保存偏好')))
+                        : null)
+                  })))
+        : null,
+
+      tab === 'style'
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              h('div', { style: { fontSize: '12px', fontWeight: 640, color: T.text } }, '1. 希望 Dot 怎么跟你汇报与对话'),
+              h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                DOT_STYLE_PRESETS.map(function (preset) {
+                  return h('button', {
+                    key: preset.id, type: 'button',
+                    title: preset.hint,
+                    onClick: function () { setGlobalPersona(preset.persona); setGlobalInstructions(preset.instructions) },
+                    style: {
+                      display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '5px 10px', borderRadius: '999px',
+                      border: '1px solid ' + T.borderStrong, background: T.surface, color: T.textSoft,
+                      fontSize: '11.5px', fontWeight: 560, cursor: 'pointer', fontFamily: 'inherit',
+                    },
+                  }, h(Icon, { name: 'sparkles', size: 11, style: { color: T.accent } }), preset.label)
+                })),
+              h(Textarea, {
+                value: globalPersona, style: { minHeight: '72px' },
+                placeholder: '用自然语言描述你希望 Dot 的性格与汇报风格（留空也可直接使用）',
+                onChange: function (e) { setGlobalPersona(e.target.value) },
+              }),
+              h(Textarea, {
+                value: globalInstructions, style: { minHeight: '54px' },
+                placeholder: '全局硬性规则（可选），例如：始终使用简体中文，先给结论再给细节。',
+                onChange: function (e) { setGlobalInstructions(e.target.value) },
+              })),
+
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              h('div', { style: { fontSize: '12px', fontWeight: 640, color: T.text } }, '2. 什么时候主动汇报'),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                modeChoices.map(function (mc) {
+                  const curMode = cfg.enabled === false ? 'off' : (cfg.mode || 'realtime')
+                  const picked = curMode === mc.value
+                  return h('button', {
+                    key: mc.value, type: 'button',
+                    onClick: function () {
+                      setCfg(Object.assign({}, cfg, { mode: mc.value, enabled: mc.value !== 'off' }))
+                    },
+                    style: {
+                      display: 'flex', alignItems: 'center', gap: '10px', textAlign: 'left', padding: '9px 11px',
+                      borderRadius: '10px', fontFamily: 'inherit', cursor: 'pointer',
+                      border: '1px solid ' + (picked ? T.accentLine : T.border),
+                      background: picked ? T.accentSoft : T.surface,
+                    },
+                  },
+                    h('span', {
+                      style: {
+                        width: '14px', height: '14px', borderRadius: '50%', flex: 'none', boxSizing: 'border-box',
+                        border: picked ? ('4px solid ' + T.accent) : ('1.5px solid ' + T.borderStrong),
+                      },
+                    }),
+                    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '1px' } },
+                      h('span', { style: { fontSize: '12px', fontWeight: 620, color: T.text } }, mc.title),
+                      h('span', { style: { fontSize: '11px', color: T.dim } }, mc.desc)))
+                }))),
+
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '10px', background: T.sunken, border: '1px solid ' + T.border } },
+              h(SettingRow, {
+                title: '有新进展时底部弹窗提醒',
+                hint: '在面板内弹出一条轻量提示条，点击即可查看。',
+              }, h(Toggle, {
+                checked: cfg.toastNotify !== false,
+                onChange: function (v) { setCfg(Object.assign({}, cfg, { toastNotify: v })) },
+              })),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                h('span', { style: { fontSize: '12px', fontWeight: 580, color: T.text, flex: '1 1 130px' } }, '整理汇报与对话所用模型'),
+                h('select', {
+                  style: Object.assign({}, S.selectWide, { flex: '1 1 220px', width: 'auto' }),
+                  value: cfg.provider && cfg.model ? (cfg.provider + '::' + cfg.model) : '',
+                  onChange: function (e) {
+                    const val = e.target.value
+                    if (!val) { setCfg(Object.assign({}, cfg, { provider: '', model: '' })); return }
+                    const parts = val.split('::')
+                    setCfg(Object.assign({}, cfg, { provider: parts[0] || '', model: parts.slice(1).join('::') || '' }))
+                  },
+                },
+                  h('option', { value: '' }, '跟随 DSH 默认模型' + (models.activeModel ? ('（' + models.activeModel + '）') : '')),
+                  (models.providers || []).map(function (prov) {
+                    return (prov.models || []).map(function (m) {
+                      return h('option', { key: prov.id + '::' + m.id, value: prov.id + '::' + m.id }, (prov.displayName || prov.id) + ' / ' + (m.name || m.id))
+                    })
+                  })))),
+
+            h('div', null,
+              h('button', {
+                type: 'button', onClick: function () { setShowAdvanced(!showAdvanced) },
+                style: { border: 'none', background: 'transparent', color: T.dim, fontSize: '11.5px', cursor: 'pointer', padding: '2px 0', display: 'inline-flex', alignItems: 'center', gap: '4px', fontFamily: 'inherit' },
+              }, h(Icon, { name: 'chevron', size: 11, style: { transform: showAdvanced ? 'rotate(90deg)' : 'none', transition: 'transform .14s ease' } }), '高级选项（触发灵敏度与篇幅）'),
+              showAdvanced
+                ? h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px', padding: '9px 11px', borderRadius: '9px', background: T.sunken, border: '1px solid ' + T.border } },
+                    h('div', { style: { flex: '1 1 130px', display: 'flex', flexDirection: 'column', gap: '4px' } },
+                      h('span', { style: S.hint }, '汇报篇幅'),
+                      h('select', { style: S.selectWide, value: cfg.detailLevel || 'standard', onChange: function (e) { setCfg(Object.assign({}, cfg, { detailLevel: e.target.value })) } },
+                        h('option', { value: 'brief' }, '简洁（1 句话）'),
+                        h('option', { value: 'standard' }, '标准（结论 + 要点 + 待办）'))),
+                    h('div', { style: { flex: '1 1 110px', display: 'flex', flexDirection: 'column', gap: '4px' } },
+                      h('span', { style: S.hint }, '最少对话轮次'),
+                      h('select', { style: S.selectWide, value: String(cfg.minTurns || 2), onChange: function (e) { setCfg(Object.assign({}, cfg, { minTurns: Number(e.target.value) || 2 })) } },
+                        h('option', { value: '1' }, '1 轮'),
+                        h('option', { value: '2' }, '2 轮（推荐）'),
+                        h('option', { value: '3' }, '3 轮'),
+                        h('option', { value: '5' }, '5 轮'))),
+                    h('div', { style: { flex: '1 1 120px', display: 'flex', flexDirection: 'column', gap: '4px' } },
+                      h('span', { style: S.hint }, '空闲多久视为阶段完成'),
+                      h('select', { style: S.selectWide, value: String(cfg.idleSeconds || 90), onChange: function (e) { setCfg(Object.assign({}, cfg, { idleSeconds: Number(e.target.value) || 90 })) } },
+                        h('option', { value: '30' }, '30 秒'),
+                        h('option', { value: '90' }, '90 秒（推荐）'),
+                        h('option', { value: '180' }, '3 分钟'),
+                        h('option', { value: '300' }, '5 分钟'))))
+                : null),
+
+            h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', paddingTop: '4px' } },
+              h(Button, { kind: 'ghost', onClick: onClose }, '关闭'),
+              h(Button, { kind: 'primary', icon: 'check', disabled: saving, onClick: saveStyleAndMonitor }, saving ? '保存中…' : '保存配置')))
+        : null,
+
+      tab === 'session'
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            h('div', { style: S.hint }, '只给某一条具体会话单独改人设或指令，不影响其他对话（平时不需要改这里）。'),
+            h('select', {
+              style: S.selectWide, value: pickedSess,
+              onChange: function (e) { setPickedSess(e.target.value) },
+            },
+              sessList.length === 0 ? h('option', { value: '' }, '暂无可选会话') : null,
+              sessList.map(function (s) {
+                const title = (titles && titles[s.id]) || ('会话 ' + String(s.id).replace('session-', '').slice(0, 8))
+                return h('option', { key: s.id, value: s.id }, (s.project ? '[' + s.project + '] ' : '') + title)
+              })),
+            h(Textarea, {
+              value: sessLoaded ? sessPersona : '', style: { minHeight: '72px' },
+              placeholder: sessLoaded ? '这个会话里的专属人设（留空则继承项目与全局）' : '正在读取…',
+              onChange: function (e) { setSessPersona(e.target.value) },
+            }),
+            h(Textarea, {
+              value: sessLoaded ? sessInst : '', style: { minHeight: '58px' },
+              placeholder: '这个会话里的专属规则（可选）',
+              onChange: function (e) { setSessInst(e.target.value) },
+            }),
+            h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+              h(Button, { kind: 'ghost', onClick: onClose }, '关闭'),
+              h(Button, { kind: 'primary', icon: 'check', disabled: !pickedSess || !sessLoaded || saving, onClick: saveSessionStyle }, '保存会话定制')))
+        : null))
+}
+
 function AssistView(props) {
   const {
-    cards, titles, project, currentSession, overview, reportsData, scanning,
-    onConfigure, onConfigureGlobal, onConfigureProject, onOpenMonitorConfig,
-    onScanReports, onMarkReportRead, onMarkAllReportsRead, onPromoteReport, onDeleteReport, onOpenTranscript,
+    project, overview, reportsData, scanning,
+    chatMessages, chatBusy, chatError,
+    onOpenConfig, onScanReports, onMarkReportRead, onMarkAllReportsRead,
+    onPromoteReport, onDeleteReport, onOpenTranscript,
+    onSendChat, onClearChat,
   } = props
-  const [statusFilter, setStatusFilter] = useState('all')
   const [projFilter, setProjFilter] = useState(project || '')
+  const [expandedMap, setExpandedMap] = useState({})
+  const [draft, setDraft] = useState('')
   useEffect(function () { setProjFilter(project || '') }, [project])
 
-  const globalInfo = (overview && overview.global) || { persona: '', instructions: '', configured: false }
-  const projectItems = (overview && Array.isArray(overview.projects)) ? overview.projects : []
-  const monitorCfg = (reportsData && reportsData.config) || (overview && overview.monitor) || { enabled: true, mode: 'realtime', model: '', provider: '' }
+  const monitorCfg = (reportsData && reportsData.config) || (overview && overview.monitor) || { enabled: true, mode: 'realtime', scopeMode: 'all', projects: [] }
   const allReports = (reportsData && Array.isArray(reportsData.reports)) ? reportsData.reports : []
   const unreadCount = (reportsData && typeof reportsData.unreadCount === 'number') ? reportsData.unreadCount : 0
   const projectSummary = (reportsData && Array.isArray(reportsData.projectSummary)) ? reportsData.projectSummary : []
+  const overviewProjects = (overview && Array.isArray(overview.projects)) ? overview.projects : []
+  const messages = Array.isArray(chatMessages) ? chatMessages : []
+
+  // Merge watched projects from both overview and reports into one clean pulse strip.
+  const watchedProjects = useMemo(function () {
+    const summaryByProj = {}
+    for (const ps of projectSummary) {
+      if (ps && ps.project) summaryByProj[ps.project] = ps
+    }
+    const names = []
+    const seen = {}
+    for (const ps of projectSummary) {
+      if (ps && ps.project && !seen[ps.project] && isProjectWatchedByDot(ps.project, monitorCfg)) {
+        seen[ps.project] = true
+        names.push(ps.project)
+      }
+    }
+    for (const p of overviewProjects) {
+      if (p && p.project && !seen[p.project] && isProjectWatchedByDot(p.project, monitorCfg)) {
+        seen[p.project] = true
+        names.push(p.project)
+      }
+    }
+    return names.map(function (name) {
+      const ps = summaryByProj[name]
+      return {
+        project: name,
+        status: ps ? ps.status : 'quiet',
+        headline: ps ? ps.headline : '',
+        unread: ps ? (ps.unread || 0) : 0,
+        count: ps ? (ps.count || 0) : 0,
+      }
+    })
+  }, [projectSummary, overviewProjects, monitorCfg])
 
   const visibleReports = useMemo(function () {
     return allReports.filter(function (r) {
-      if (statusFilter !== 'all' && r.status !== statusFilter) return false
       if (projFilter && (r.project || '') !== projFilter) return false
       return true
     })
-  }, [allReports, statusFilter, projFilter])
+  }, [allReports, projFilter])
 
-  const statusMeta = function (st) {
-    if (st === 'completed') return { label: '已完成', tone: 'success', color: T.success, icon: 'check' }
-    if (st === 'blocked') return { label: '有阻塞', tone: 'warn', color: T.warn, icon: 'alert' }
-    return { label: '进行中', tone: 'accent', color: T.accent, icon: 'sparkles' }
+  const isPaused = monitorCfg.enabled === false || monitorCfg.mode === 'off'
+  const latestReport = visibleReports[0] || allReports[0] || null
+  const hasBlocked = watchedProjects.some(function (p) { return p.status === 'blocked' })
+  const orbClass = isPaused
+    ? 'mem0-dot-orb mem0-dot-orb-idle'
+    : (hasBlocked ? 'mem0-dot-orb mem0-dot-orb-warn' : (latestReport && latestReport.status === 'completed' ? 'mem0-dot-orb mem0-dot-orb-ok' : 'mem0-dot-orb mem0-dot-orb-accent'))
+
+  const statusColor = function (st) {
+    if (st === 'completed') return T.success
+    if (st === 'blocked') return T.warn
+    if (st === 'in_progress') return T.accent
+    return T.faint
   }
-  const modeLabel = monitorCfg.mode === 'off' || !monitorCfg.enabled
-    ? { text: '监测已关闭', tone: 'neutral' }
-    : (monitorCfg.mode === 'manual' ? { text: '仅手动扫描', tone: 'neutral' } : { text: '实时阶段监测', tone: 'success' })
+  const statusText = function (st) {
+    if (st === 'completed') return '已完成'
+    if (st === 'blocked') return '有阻塞'
+    if (st === 'in_progress') return '进行中'
+    return '安静'
+  }
   const fmtTime = function (ts) {
     if (!ts) return ''
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts))
+    if (diff < 60) return '刚刚'
+    if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前'
+    if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前'
     try { return new Date(ts * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) } catch (e) { return '' }
   }
 
-  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px' } },
-    // --- A. Realtime Project Progress & Completion Feed --------------------
-    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '9px' } },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' } },
-        h(Icon, { name: 'sparkles', size: 13, style: { color: T.accent } }),
-        h('span', { style: { fontSize: '12.5px', fontWeight: 660, color: T.text } }, '全局助理 · 项目进展与完成汇报'),
-        h(Chip, { tone: modeLabel.tone }, modeLabel.text),
-        unreadCount > 0 ? h(Chip, { tone: 'warn' }, unreadCount + ' 条未读') : null,
-        h('span', { style: S.spacer }),
-        h(Segmented, {
-          value: statusFilter, onChange: setStatusFilter,
-          options: [
-            { value: 'all', label: '全部' },
-            { value: 'completed', label: '已完成' },
-            { value: 'in_progress', label: '进行中' },
-            { value: 'blocked', label: '有阻塞' },
-          ],
-        }),
-        h(Button, { size: 'xs', icon: 'refresh', disabled: scanning, onClick: function () { if (onScanReports) onScanReports(projFilter) } }, scanning ? '扫描中…' : '立即扫描'),
-        unreadCount > 0 ? h(Button, { kind: 'ghost', size: 'xs', icon: 'check', onClick: onMarkAllReportsRead }, '全部已读') : null,
-        h(Button, { kind: 'ghost', size: 'xs', icon: 'sliders', onClick: onOpenMonitorConfig }, '监测配置')),
-      projectSummary.length > 0
-        ? h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
-            h('button', {
-              type: 'button',
-              onClick: function () { setProjFilter('') },
+  const watchSummary = watchedProjects.length > 0
+    ? ('正在关注 ' + watchedProjects.length + ' 个项目')
+    : '正在关注全部项目'
+  const dotHeadline = isPaused
+    ? '自动汇报已暂停 · 随时可点右上角「刷新」或直接问我'
+    : (latestReport
+        ? (watchSummary + ' · 最新：【' + (latestReport.project || '项目') + '】' + latestReport.headline)
+        : (watchSummary + ' · 哪个项目有阶段进展会直接向你汇报'))
+
+  const toggleExpand = function (id) {
+    setExpandedMap(function (prev) {
+      const next = Object.assign({}, prev)
+      next[id] = !next[id]
+      return next
+    })
+  }
+
+  const submitChat = function (textOverride) {
+    const q = String(textOverride !== undefined ? textOverride : draft).trim()
+    if (!q || chatBusy) return
+    if (textOverride === undefined) setDraft('')
+    if (onSendChat) onSendChat(q, projFilter)
+  }
+
+  const quickPrompts = ['今日各项目汇总', '刚才完成了什么', '还有哪些待办或卡点']
+
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px', maxWidth: '880px', margin: '0 auto', width: '100%' } },
+    // --- 1. Minimal Dot Status Header --------------------------------------
+    h('div', {
+      style: {
+        display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap',
+        padding: '11px 14px', borderRadius: '12px', background: T.surface, border: '1px solid ' + T.border,
+      },
+    },
+      h('span', { className: orbClass, title: isPaused ? '已暂停' : '运行中' }),
+      h('div', { style: { flex: '1 1 220px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: '2px' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+          h('span', { style: { fontSize: '13.5px', fontWeight: 680, color: T.text, letterSpacing: '-0.01em' } }, 'Dot · 项目助理'),
+          unreadCount > 0 ? h(Chip, { tone: 'accent' }, unreadCount + ' 条新汇报') : null),
+        h('div', { style: { fontSize: '11.5px', color: T.dim, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: dotHeadline }, dotHeadline)),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flex: 'none' } },
+        h(Button, { size: 'xs', icon: 'refresh', disabled: scanning, onClick: function () { if (onScanReports) onScanReports(projFilter) } }, scanning ? '整理中…' : '刷新'),
+        h(Button, { kind: 'ghost', size: 'xs', icon: 'sliders', onClick: function () { if (onOpenConfig) onOpenConfig('projects') } }, '配置'))),
+
+    // --- 2. Project Pulse Strip --------------------------------------------
+    watchedProjects.length > 0
+      ? h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
+          h('button', {
+            type: 'button',
+            onClick: function () { setProjFilter('') },
+            style: {
+              display: 'inline-flex', alignItems: 'center', gap: '5px', height: '26px', padding: '0 10px',
+              borderRadius: '999px', fontSize: '11.5px', fontFamily: 'inherit', cursor: 'pointer',
+              border: '1px solid ' + (!projFilter ? T.accentLine : T.border),
+              background: !projFilter ? T.accentSoft : T.surface,
+              color: !projFilter ? T.accent : T.textSoft, fontWeight: !projFilter ? 620 : 500,
+            },
+          }, '全部项目'),
+          watchedProjects.map(function (ps) {
+            const active = projFilter === ps.project
+            return h('button', {
+              key: ps.project, type: 'button',
+              title: ps.headline ? (ps.project + ' · ' + ps.headline) : ps.project,
+              onClick: function () { setProjFilter(active ? '' : ps.project) },
               style: {
-                display: 'inline-flex', alignItems: 'center', gap: '5px', height: '24px', padding: '0 9px',
-                borderRadius: '999px', fontSize: '11px', fontFamily: 'inherit', cursor: 'pointer',
-                border: '1px solid ' + (!projFilter ? T.accentLine : T.border),
-                background: !projFilter ? T.accentSoft : T.surface,
-                color: !projFilter ? T.accent : T.textSoft, fontWeight: !projFilter ? 620 : 500,
+                display: 'inline-flex', alignItems: 'center', gap: '6px', height: '26px', padding: '0 10px',
+                borderRadius: '999px', fontSize: '11.5px', fontFamily: 'inherit', cursor: 'pointer',
+                border: '1px solid ' + (active ? T.accentLine : T.border),
+                background: active ? T.accentSoft : T.surface,
+                color: active ? T.text : T.textSoft, fontWeight: active ? 620 : 500,
               },
-            }, '全部项目 (' + allReports.length + ')'),
-            projectSummary.map(function (ps) {
-              const sm = statusMeta(ps.status)
-              const active = projFilter === ps.project
-              return h('button', {
-                key: ps.project, type: 'button',
-                title: ps.headline,
-                onClick: function () { setProjFilter(active ? '' : ps.project) },
-                style: {
-                  display: 'inline-flex', alignItems: 'center', gap: '5px', height: '24px', padding: '0 9px',
-                  borderRadius: '999px', fontSize: '11px', fontFamily: 'inherit', cursor: 'pointer',
-                  border: '1px solid ' + (active ? T.accentLine : T.border),
-                  background: active ? T.accentSoft : T.surface,
-                  color: active ? T.text : T.textSoft, fontWeight: active ? 620 : 500,
-                },
-              },
-                h('span', { style: Object.assign({}, S.dot, { background: sm.color }) }),
-                h('span', null, ps.project),
-                ps.unread > 0 ? h('span', { style: { fontSize: '10px', color: T.warn, fontWeight: 700 } }, '+' + ps.unread) : null)
-            }))
-        : null,
+            },
+              h('span', { style: Object.assign({}, S.dot, { background: statusColor(ps.status) }) }),
+              h('span', null, ps.project),
+              ps.unread > 0 ? h('span', { style: { fontSize: '10px', color: T.accent, fontWeight: 700 } }, '+' + ps.unread) : null)
+          }))
+      : null,
+
+    // --- 3. Clean Collapsible Reports Stream -------------------------------
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '7px' } },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '0 2px' } },
+        h('span', { style: { fontSize: '12px', fontWeight: 640, color: T.textSoft } }, projFilter ? ('「' + projFilter + '」最新汇报') : '最新汇报'),
+        h('span', { style: S.spacer }),
+        unreadCount > 0 ? h(Button, { kind: 'ghost', size: 'xs', icon: 'check', onClick: onMarkAllReportsRead }, '全部已读') : null),
       visibleReports.length === 0
         ? h('div', {
             style: {
-              padding: '14px 16px', borderRadius: '10px', border: '1px dashed ' + T.borderStrong,
+              padding: '14px 16px', borderRadius: '11px', border: '1px dashed ' + T.borderStrong,
               background: T.sunken, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap',
             },
           },
-            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
-              h('div', { style: { fontSize: '12px', fontWeight: 600, color: T.text } },
-                allReports.length === 0 ? '暂无项目进展汇报' : '当前筛选条件下暂无汇报'),
-              h('div', { style: S.hint },
-                '开启实时监测后，全局助理会自动读取近期对话，在任务阶段完成或遇阻时汇总成果与过程；也可点「立即扫描」马上生成。')),
-            h(Button, { kind: 'primary', size: 'sm', icon: 'sparkles', disabled: scanning, onClick: function () { if (onScanReports) onScanReports(projFilter) } }, scanning ? '扫描中…' : '立即扫描对话'))
-        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-            visibleReports.slice(0, 12).map(function (rep) {
-              const sm = statusMeta(rep.status)
+            h('span', { style: { fontSize: '12px', color: T.dim } },
+              projFilter ? ('项目「' + projFilter + '」暂时没有新汇报，点刷新可立即整理，或直接在下面问我。') : '暂时还没有项目汇报，点右上角「刷新」立即整理近期对话，或直接在下面问我。'),
+            h(Button, { size: 'xs', icon: 'refresh', disabled: scanning, onClick: function () { if (onScanReports) onScanReports(projFilter) } }, scanning ? '整理中…' : '立即整理'))
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            visibleReports.slice(0, 10).map(function (rep) {
               const unread = !rep.read
+              const expanded = Boolean(expandedMap[rep.id])
+              const dotCol = statusColor(rep.status)
               return h('div', {
                 key: rep.id,
-                className: 'mem0-card-hover',
+                className: 'mem0-dot-report',
                 style: {
-                  padding: '11px 13px', borderRadius: '11px', background: T.surface,
+                  borderRadius: '10px', background: T.surface,
                   border: '1px solid ' + (unread ? T.accentLine : T.border),
-                  borderLeft: '3px solid ' + sm.color,
-                  display: 'flex', flexDirection: 'column', gap: '6px',
+                  overflow: 'hidden',
                 },
               },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                  h(Chip, { tone: sm.tone, icon: sm.icon }, sm.label),
-                  rep.project ? h(Chip, { tone: 'neutral', icon: 'folder' }, rep.project) : null,
-                  h('span', { style: { fontSize: '12.5px', fontWeight: 650, color: T.text, flex: 1, minWidth: '120px' } }, rep.headline),
-                  unread ? h(Chip, { tone: 'warn' }, '新') : null,
-                  h('span', { style: { fontSize: '10.5px', color: T.faint } }, fmtTime(rep.createdAt))),
-                rep.sessionTitle
-                  ? h('div', { style: { fontSize: '11px', color: T.dim, display: 'flex', alignItems: 'center', gap: '5px' } },
-                      h(Icon, { name: 'message', size: 10 }),
-                      h('span', null, '来源会话：' + rep.sessionTitle + (rep.turnsCovered ? '（' + rep.turnsCovered + ' 轮对话）' : '')))
-                  : null,
-                rep.summary ? h('div', { style: { fontSize: '12px', color: T.textSoft, lineHeight: 1.6 } }, rep.summary) : null,
-                Array.isArray(rep.highlights) && rep.highlights.length > 0
-                  ? h('ul', { style: { margin: '0', paddingLeft: '17px', fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55 } },
-                      rep.highlights.map(function (hl, idx) { return h('li', { key: idx }, hl) }))
-                  : null,
-                Array.isArray(rep.nextSteps) && rep.nextSteps.length > 0
-                  ? h('div', { style: { fontSize: '11px', color: T.dim, padding: '5px 8px', borderRadius: '7px', background: T.sunken } },
-                      '后续待办：' + rep.nextSteps.join(' · '))
-                  : null,
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '2px' } },
-                  unread ? h(Button, { kind: 'ghost', size: 'xs', icon: 'check', onClick: function () { if (onMarkReportRead) onMarkReportRead(rep.id) } }, '标为已读') : null,
-                  rep.savedToMemory
-                    ? h(Chip, { tone: 'success', icon: 'check' }, '已存为记忆')
-                    : h(Button, { kind: 'ghost', size: 'xs', icon: 'arrowUp', onClick: function () { if (onPromoteReport) onPromoteReport(rep.id) } }, '存为项目记忆'),
-                  onOpenTranscript ? h(Button, { kind: 'ghost', size: 'xs', icon: 'history', onClick: function () { onOpenTranscript(rep.sessionId, rep.sessionTitle) } }, '回看原文') : null,
-                  h('span', { style: S.spacer }),
-                  h(Button, { kind: 'ghost', size: 'xs', icon: 'trash', onClick: function () { if (onDeleteReport) onDeleteReport(rep.id) } }, '删除')))
+                // Always-visible clean single-glance header
+                h('div', {
+                  onClick: function () { toggleExpand(rep.id) },
+                  style: {
+                    display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 12px', cursor: 'pointer',
+                  },
+                },
+                  h('span', { style: Object.assign({}, S.dot, { background: dotCol }), title: statusText(rep.status) }),
+                  rep.project
+                    ? h('span', { style: { fontSize: '11px', fontWeight: 620, color: T.dim, padding: '1px 7px', borderRadius: '6px', background: T.sunken, flex: 'none' } }, rep.project)
+                    : null,
+                  h('span', { style: { fontSize: '12.5px', fontWeight: unread ? 650 : 540, color: T.text, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: expanded ? 'normal' : 'nowrap' } }, rep.headline),
+                  unread ? h('span', { title: '未读', style: { width: '6px', height: '6px', borderRadius: '50%', background: T.accent, flex: 'none' } }) : null,
+                  h('span', { style: { fontSize: '10.5px', color: T.faint, flex: 'none' } }, fmtTime(rep.createdAt)),
+                  h(Icon, { name: 'chevron', size: 11, style: { color: T.faint, flex: 'none', transform: expanded ? 'rotate(90deg)' : 'none', transition: 'transform .14s ease' } })),
+                // Expandable detail drawer
+                expanded
+                  ? h('div', { style: { padding: '0 12px 11px 28px', display: 'flex', flexDirection: 'column', gap: '7px', borderTop: '1px solid ' + T.border, paddingTop: '9px' } },
+                      rep.summary ? h('div', { style: { fontSize: '12px', color: T.textSoft, lineHeight: 1.65 } }, rep.summary) : null,
+                      Array.isArray(rep.highlights) && rep.highlights.length > 0
+                        ? h('ul', { style: { margin: 0, paddingLeft: '16px', fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55 } },
+                            rep.highlights.map(function (hl, idx) { return h('li', { key: idx }, hl) }))
+                        : null,
+                      Array.isArray(rep.nextSteps) && rep.nextSteps.length > 0
+                        ? h('div', { style: { fontSize: '11px', color: T.dim, padding: '5px 8px', borderRadius: '7px', background: T.sunken } },
+                            '后续待办：' + rep.nextSteps.join(' · '))
+                        : null,
+                      rep.sessionTitle ? h('div', { style: { fontSize: '11px', color: T.faint } }, '来源对话：' + rep.sessionTitle) : null,
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', paddingTop: '2px' } },
+                        unread ? h(Button, { kind: 'ghost', size: 'xs', icon: 'check', onClick: function () { if (onMarkReportRead) onMarkReportRead(rep.id) } }, '标为已读') : null,
+                        rep.savedToMemory
+                          ? h(Chip, { tone: 'success', icon: 'check' }, '已存为记忆')
+                          : h(Button, { kind: 'ghost', size: 'xs', icon: 'arrowUp', onClick: function () { if (onPromoteReport) onPromoteReport(rep.id) } }, '存为记忆'),
+                        onOpenTranscript ? h(Button, { kind: 'ghost', size: 'xs', icon: 'history', onClick: function () { onOpenTranscript(rep.sessionId, rep.sessionTitle) } }, '回看原对话') : null,
+                        h('span', { style: S.spacer }),
+                        h(Button, { kind: 'ghost', size: 'xs', icon: 'trash', onClick: function () { if (onDeleteReport) onDeleteReport(rep.id) } }, '删除')))
+                  : null)
             }))),
 
-    // --- B. Global Assistant Master Card -----------------------------------
-    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
-        h(Icon, { name: 'globe', size: 13, style: { color: T.accent } }),
-        h('span', { style: { fontSize: '12.5px', fontWeight: 660, color: T.text } }, '全局助理（作用于所有项目）')),
-      h('div', {
-        className: 'mem0-card-hover',
-        onClick: onConfigureGlobal,
-        style: Object.assign({}, S.assistCard, {
-          cursor: 'pointer', borderColor: globalInfo.configured ? T.accentLine : T.border,
-          background: globalInfo.configured ? T.accentSoft : T.surface,
-        }),
+    // --- 4. Direct Conversation with Dot -----------------------------------
+    h('div', {
+      style: {
+        display: 'flex', flexDirection: 'column', gap: '9px',
+        padding: '12px 13px', borderRadius: '12px', background: T.surface, border: '1px solid ' + T.border,
       },
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' } },
-          h(Icon, { name: 'globe', size: 14, style: { color: T.accent } }),
-          h('span', { style: { fontSize: '13px', fontWeight: 660, flex: 1 } }, '全局默认助理'),
-          h(Chip, { tone: globalInfo.configured ? 'success' : 'neutral' }, globalInfo.configured ? '已配置' : '未配置'),
-          h(Chip, { tone: modeLabel.tone }, modeLabel.text),
-          monitorCfg.model ? h(Chip, { tone: 'neutral', icon: 'cpu' }, monitorCfg.model) : null,
-          h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', onClick: function (e) { e.stopPropagation(); if (onConfigureGlobal) onConfigureGlobal() } }, '配置全局助理')),
-        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' } },
-          h('div', { style: { fontSize: '11.5px', color: T.textSoft, padding: '6px 9px', borderRadius: '7px', background: T.surface, border: '1px solid ' + T.border } },
-            h('div', { style: { fontSize: '10.5px', fontWeight: 600, color: T.dim, marginBottom: '2px' } }, '全局人设'),
-            h('div', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, (globalInfo.persona || '').trim() || '（未设置，点此填写跨项目默认人设）')),
-          h('div', { style: { fontSize: '11.5px', color: T.textSoft, padding: '6px 9px', borderRadius: '7px', background: T.surface, border: '1px solid ' + T.border } },
-            h('div', { style: { fontSize: '10.5px', fontWeight: 600, color: T.dim, marginBottom: '2px' } }, '全局指令'),
-            h('div', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, (globalInfo.instructions || '').trim() || '（未设置，可添加全局硬性行为规范）'))))),
-
-    // --- C. Project Assistants Grid ----------------------------------------
-    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
-        h(Icon, { name: 'folder', size: 13, style: { color: T.success } }),
-        h('span', { style: { fontSize: '12.5px', fontWeight: 660, color: T.text } }, '项目助理（按项目叠加在全局之上）'),
-        h(Chip, { tone: 'neutral' }, projectItems.filter(function (p) { return p.configured }).length + ' / ' + projectItems.length + ' 已配置')),
-      projectItems.length === 0
-        ? h('div', { style: S.hint }, '尚未检测到已知项目工作区。')
-        : h('div', { style: S.grid },
-            projectItems.map(function (item) {
+    },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' } },
+        h(Icon, { name: 'sparkles', size: 12, style: { color: T.accent } }),
+        h('span', { style: { fontSize: '12px', fontWeight: 640, color: T.text } }, '直接问 Dot'),
+        h(Chip, { tone: projFilter ? 'accent' : 'neutral' }, projFilter ? ('聚焦：' + projFilter) : '全部项目'),
+        h('span', { style: S.spacer }),
+        messages.length > 0 && onClearChat ? h(Button, { kind: 'ghost', size: 'xs', onClick: onClearChat }, '清空对话') : null),
+      messages.length > 0
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '320px', overflowY: 'auto', paddingRight: '2px' } },
+            messages.slice(-16).map(function (msg) {
+              const isUser = msg.role === 'user'
               return h('div', {
-                key: item.project,
-                className: 'mem0-card-hover',
-                onClick: function () { if (onConfigureProject) onConfigureProject(item.project, item.cwd) },
-                style: Object.assign({}, S.assistCard, { cursor: 'pointer', borderColor: item.configured ? T.success : T.border }),
+                key: msg.id || (msg.role + '-' + msg.createdAt),
+                style: { display: 'flex', justifyContent: isUser ? 'flex-end' : 'flex-start' },
               },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
-                  h(Icon, { name: 'folder', size: 13, style: { color: item.configured ? T.success : T.dim } }),
-                  h('span', { style: { fontSize: '12.5px', fontWeight: 640, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.project),
-                  h(Chip, { tone: item.configured ? 'success' : 'neutral' }, item.configured ? '已配置' : '默认'),
-                  h(Chip, { tone: 'neutral' }, (item.sessionCount || 0) + ' 会话')),
                 h('div', {
                   style: {
-                    fontSize: '11.5px', color: T.textSoft, lineHeight: 1.5, minHeight: '22px',
-                    padding: '5px 9px', borderRadius: '7px', background: T.sunken,
-                    borderLeft: '2.5px solid ' + (item.configured ? T.success : T.borderStrong),
-                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                    maxWidth: isUser ? '82%' : '94%', padding: '8px 11px', borderRadius: '10px',
+                    fontSize: '12px', lineHeight: 1.6,
+                    background: isUser ? T.accentSoft : T.sunken,
+                    border: '1px solid ' + (isUser ? T.accentLine : T.border),
+                    color: T.text,
                   },
-                  title: item.persona || item.instructions || '',
-                }, (item.persona || '').trim() || (item.instructions || '').trim() || '（继承全局助理，点击为此项目定制）'),
-                h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
-                  h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', onClick: function (e) { e.stopPropagation(); if (onConfigureProject) onConfigureProject(item.project, item.cwd) } }, '配置项目助理')))
-            }))),
-
-    // --- D. Session Assistants Grid ----------------------------------------
-    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                }, isUser ? msg.text : h(MarkdownView, { text: msg.text || '' })))
+            }),
+            chatBusy
+              ? h('div', { style: { display: 'flex', justifyContent: 'flex-start' } },
+                  h('div', { style: { padding: '8px 11px', borderRadius: '10px', background: T.sunken, border: '1px solid ' + T.border, fontSize: '11.5px', color: T.dim, display: 'inline-flex', alignItems: 'center', gap: '7px' } },
+                    h('span', { className: 'mem0-spinner' }), 'Dot 正在汇总你的项目进展…'))
+              : null)
+        : (chatBusy
+            ? h('div', { style: { padding: '8px 11px', borderRadius: '10px', background: T.sunken, border: '1px solid ' + T.border, fontSize: '11.5px', color: T.dim, display: 'inline-flex', alignItems: 'center', gap: '7px' } },
+                h('span', { className: 'mem0-spinner' }), 'Dot 正在汇总你的项目进展…')
+            : null),
+      chatError ? h(ErrorBox, null, chatError) : null,
+      h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+        quickPrompts.map(function (qp) {
+          return h('button', {
+            key: qp, type: 'button', disabled: chatBusy,
+            onClick: function () { submitChat(qp) },
+            style: {
+              height: '24px', padding: '0 9px', borderRadius: '999px', fontSize: '11px', fontFamily: 'inherit',
+              border: '1px solid ' + T.borderStrong, background: T.sunken, color: T.textSoft,
+              cursor: chatBusy ? 'default' : 'pointer',
+            },
+          }, qp)
+        })),
       h('div', { style: { display: 'flex', gap: '7px', alignItems: 'center' } },
-        h(Icon, { name: 'message', size: 12, style: { color: T.warn } }),
-        h('span', { style: { fontSize: '12.5px', fontWeight: 660, color: T.text } }, '会话助理（仅列已定制单会话）'),
-        h(Chip, { tone: 'neutral' }, cards.length + ' 个')),
-      cards.length === 0
-        ? h('div', { style: S.hint }, '暂无单独定制人设的会话；点右上角 ⚙ 可为任意会话单独定制。')
-        : h('div', { style: S.grid },
-            cards.map(function (item) {
-              const title = sessionLabel(item, titles)
-              const total = item.userCount + item.agentCount
-              const isCurrent = item.id === currentSession
-              return h('div', {
-                key: item.id,
-                className: 'mem0-card-hover',
-                style: Object.assign({}, S.assistCard, { cursor: 'pointer', userSelect: 'none', transition: 'border-color .15s ease, box-shadow .15s ease, transform .15s ease' }, isCurrent ? {
-                  borderColor: T.accentLine,
-                  background: T.accentSoft,
-                } : {}),
-                onClick: function () { onConfigure(item.id) },
-              },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
-                  h(Icon, { name: 'bot', size: 13, style: { color: isCurrent ? T.success : T.dim } }),
-                  h('span', { style: { fontSize: '12.5px', fontWeight: 640, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', letterSpacing: '-0.01em' } }, title),
-                  isCurrent ? h(Chip, { tone: 'success' }, '当前') : null,
-                  h(Chip, { tone: 'neutral' }, total + ' 条')),
-                h('div', { style: S.meta },
-                  h(Chip, { tone: 'neutral', icon: 'folder' }, item.project || '未标注'),
-                  h('span', null, '关于我 ' + item.userCount),
-                  h('span', { style: { opacity: 0.45 } }, '·'),
-                  h('span', null, '笔记 ' + item.agentCount)),
-                h('div', {
-                  style: {
-                    fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55, minHeight: '24px',
-                    padding: '5px 9px', borderRadius: '7px', background: T.sunken,
-                    borderLeft: '2.5px solid ' + T.accent,
-                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                  },
-                  title: item.personaHint,
-                }, item.personaHint || '（未填写人设摘要）'),
-                h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
-                  h(Button, {
-                    kind: 'ghost', size: 'xs', icon: 'edit',
-                    onClick: function (e) {
-                      e.stopPropagation()
-                      onConfigure(item.id)
-                    },
-                  }, '编辑人设')))
-            }))))
+        h('input', {
+          type: 'text',
+          value: draft,
+          disabled: chatBusy,
+          placeholder: projFilter ? ('问问 Dot 关于「' + projFilter + '」的进展…') : '直接问 Dot，比如：今天各项目分别完成了什么？',
+          onChange: function (e) { setDraft(e.target.value) },
+          onKeyDown: function (e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitChat() } },
+          style: {
+            flex: 1, height: '34px', padding: '0 11px', borderRadius: '9px', fontSize: '12.5px',
+            border: '1px solid ' + T.borderStrong, background: T.sunken, color: 'inherit', outline: 'none', fontFamily: 'inherit',
+          },
+        }),
+        h(Button, { kind: 'primary', size: 'sm', icon: 'sparkles', disabled: chatBusy || !draft.trim(), onClick: function () { submitChat() } }, chatBusy ? '思考中' : '发送'))))
 }
-
 function SessionsView(props) {
   const { sessions, titles, counts, onIngest, ingesting, currentSession, onConfigure } = props
   const currentProject = (sessions.filter(function (item) { return item.id === currentSession })[0] || {}).project || ''
@@ -2442,15 +2948,18 @@ function Settings(props) {
   const activeGroup = grouped.filter(function (group) { return group.name === project })[0]
   const projectSessions = activeGroup ? activeGroup.items : []
 
-  const loadEmbed = useCallback(function () {
+  const loadEmbed = useCallback(function (forceProbe) {
     const seq = ++embedSeq.current
     setEmbedMsg('检测中…')
-    get('/embed/status').then(function (res) {
-      if (seq !== embedSeq.current) return
-      setEmbed(res || { ok: false, error: '检测失败' })
+    const url = forceProbe === true ? '/embed/status?probe=1' : '/embed/status'
+    return get(url).then(function (res) {
+      if (seq !== embedSeq.current) return null
+      const next = res || { ok: false, error: '检测失败' }
+      setEmbed(next)
       if (res && res.saved && res.saved.baseUrl) setEmbedBase(res.saved.baseUrl)
       if (res && res.saved && res.saved.model) setEmbedModel(res.saved.model)
       setEmbedMsg('')
+      return next
     })
   }, [])
 
@@ -2485,41 +2994,68 @@ function Settings(props) {
     setSwitching(true)
     setSwitchingTarget(backend)
     setSwitchToast(null)
-    setStorageMsg('正在切换至 ' + targetLabel + '…')
     setActionError('')
-    post('/storage', { backend: backend }).then(function (res) {
-      setSwitching(false)
-      setSwitchingTarget('')
-      if (!res || !res.ok) {
-        setStorageMsg('')
-        setActionError('切换存储后端失败：' + errorText(res, '请稍后重试'))
+    const doSwitch = function () {
+      setStorageMsg('正在切换至 ' + targetLabel + '…')
+      post('/storage', { backend: backend }).then(function (res) {
+        setSwitching(false)
+        setSwitchingTarget('')
+        if (!res || !res.ok) {
+          setStorageMsg('')
+          if (res && res.code === 'embedding_required') {
+            if (res.embed) setEmbed(res.embed)
+            setShowEmbedForm(true)
+          }
+          setActionError('切换存储后端失败：' + errorText(res, '请稍后重试'))
+          loadStorage()
+          return
+        }
+        // POST /storage only echoes {ok, backend, migration, stats}; the vault
+        // path and dependency status come from GET /storage. Merging instead of
+        // replacing kept the old fields visible until the refresh lands.
+        setStorage(function (prev) { return Object.assign({}, prev || {}, res) })
+        const isWiki = backend === 'wiki'
+        const nowTs = Date.now()
+        setStorageMsg(isWiki ? '切换 Markdown LLM Wiki 后端成功' : '切换 mem0 向量库后端成功（无图谱/百科视图）')
+        setSwitchBanner({
+          backend: backend,
+          ts: nowTs,
+          title: isWiki ? '切换成功：已启用 Markdown LLM Wiki 后端' : '切换成功：已启用 mem0 向量库后端',
+          detail: isWiki
+            ? '已启用：主题百科（index.md / topics）、双链知识图谱、冲突合并与演进日志。'
+            : '已启用：Qdrant 向量语义召回；注意 mem0 模式不含知识图谱与主题百科。',
+        })
+        setSwitchToast({
+          backend: backend,
+          ts: nowTs,
+          text: isWiki ? '切换 Markdown LLM Wiki 后端成功' : '切换 mem0 向量库后端成功',
+        })
+        if (cbRef.current.onBackendChanged) cbRef.current.onBackendChanged(backend)
         loadStorage()
-        return
-      }
-      // POST /storage only echoes {ok, backend, migration, stats}; the vault
-      // path and dependency status come from GET /storage. Merging instead of
-      // replacing kept the old fields visible until the refresh lands.
-      setStorage(function (prev) { return Object.assign({}, prev || {}, res) })
-      const isWiki = backend === 'wiki'
-      const nowTs = Date.now()
-      setStorageMsg(isWiki ? '切换 Markdown LLM Wiki 后端成功' : '切换 mem0 向量库后端成功（无图谱/百科视图）')
-      setSwitchBanner({
-        backend: backend,
-        ts: nowTs,
-        title: isWiki ? '切换成功：已启用 Markdown LLM Wiki 后端' : '切换成功：已启用 mem0 向量库后端',
-        detail: isWiki
-          ? '已启用：主题百科（index.md / topics）、双链知识图谱、冲突合并与演进日志。'
-          : '已启用：Qdrant 向量语义召回；注意 mem0 模式不含知识图谱与主题百科。',
+        loadEmbed(false)
       })
-      setSwitchToast({
-        backend: backend,
-        ts: nowTs,
-        text: isWiki ? '切换 Markdown LLM Wiki 后端成功' : '切换 mem0 向量库后端成功',
+    }
+    if (backend === 'mem0') {
+      setStorageMsg('正在检查向量化（Embedding）前置条件…')
+      get('/embed/status?probe=1').then(function (probe) {
+        if (probe) {
+          setEmbed(probe)
+          if (probe.saved && probe.saved.baseUrl) setEmbedBase(probe.saved.baseUrl)
+          if (probe.saved && probe.saved.model) setEmbedModel(probe.saved.model)
+        }
+        if (!probe || !probe.ok) {
+          setSwitching(false)
+          setSwitchingTarget('')
+          setStorageMsg('')
+          setShowEmbedForm(true)
+          setActionError('切换到 mem0 向量库前，请先在下方「向量化（Embedding）」中配置并检测通过可用的接口。')
+          return
+        }
+        doSwitch()
       })
-      if (cbRef.current.onBackendChanged) cbRef.current.onBackendChanged(backend)
-      loadStorage()
-      loadEmbed()
-    })
+      return
+    }
+    doSwitch()
   }, [switching, storage, loadStorage, loadEmbed])
 
   const runMigrate = useCallback(function () {
@@ -2553,12 +3089,12 @@ function Settings(props) {
       setEmbedKey('')
       // Refresh the status and report what the probe actually found instead of
       // always claiming success.
-      get('/embed/status').then(function (next) {
+      get('/embed/status?probe=1').then(function (next) {
         if (seq !== embedSeq.current) return
         if (!next) { setEmbedMsg('已保存，但重新检测失败'); return }
         setEmbed(next)
         if (next.error && !next.model && !next.backend) { setEmbedMsg('已保存，但重新检测失败：' + next.error); return }
-        if (next.ok) { setEmbedMsg('已保存并生效'); return }
+        if (next.ok) { setEmbedMsg('已保存并生效'); setShowEmbedForm(false); return }
         setEmbedMsg('已保存，但当前检测仍不可用：' + errorText(next, '请检查接口地址与模型'))
       })
     })
@@ -2771,7 +3307,12 @@ function Settings(props) {
       })
       setStorageMsg(value ? '已开启混合向量检索' : '已关闭混合向量检索')
       loadStorage()
-      loadEmbed()
+      loadEmbed(value).then(function (probe) {
+        if (value && (!probe || !probe.ok)) {
+          setShowEmbedForm(true)
+          setStorageMsg('已开启混合向量检索：请在下方配置并保存可用的 Embedding 接口以启用语义向量召回。')
+        }
+      })
     })
   }, [hybridBusy, storage, loadStorage, loadEmbed])
 
@@ -3155,7 +3696,7 @@ function Settings(props) {
   // and Save is disabled so one session's persona can never be written to
   // another session.
   const sessionConfigLoaded = Boolean(session) && configSession === session
-  const embedView = embedInfo(embed, wikiActive, Boolean(storage && storage.backend))
+  const embedView = embedInfo(embed, wikiActive, Boolean(storage && storage.backend), Boolean(storage && storage.hybridVector))
   const userMemories = memories.filter(function (item) { return (item.about || 'user') === 'user' })
   const agentMemories = memories.filter(function (item) { return item.about === 'agent' })
 
@@ -3613,15 +4154,13 @@ function Settings(props) {
     h(Card, {
       title: '向量化（Embedding）',
       hint: wikiActive
-        ? '当前是 Markdown wiki 后端，不需要 embedding 接口；切换到 mem0 向量库时才会用到下面的配置。'
-        : '仅 mem0 后端需要：写入与检索前都要先调用一次 embedding 接口。',
+        ? 'LLM Wiki 开启混合向量检索（hybridVector）或准备切换到 mem0 向量库时，均需先在此配置可用的 Embedding 接口。'
+        : 'mem0 后端必需：写入与检索前都会调用此 Embedding 接口。',
       actions: h('div', { style: { display: 'flex', gap: '5px', alignItems: 'center' } },
         h(Chip, { tone: embedView.tone }, embedView.label),
-        h(Button, { kind: 'ghost', size: 'xs', icon: 'refresh', onClick: loadEmbed }, '重新检测'),
-        embedView.wiki
-          ? null
-          : h(Button, { kind: 'ghost', size: 'xs', icon: 'sliders', onClick: function () { setShowEmbedForm(!showEmbedForm) } },
-              showEmbedForm ? '收起' : '手动配置')),
+        h(Button, { kind: 'ghost', size: 'xs', icon: 'refresh', onClick: function () { loadEmbed(true) } }, '重新检测'),
+        h(Button, { kind: 'ghost', size: 'xs', icon: 'sliders', onClick: function () { setShowEmbedForm(!showEmbedForm) } },
+          showEmbedForm ? '收起' : '手动配置')),
     },
       embedView.hint
         ? h('div', { style: S.hint }, embedView.hint)
@@ -3632,7 +4171,7 @@ function Settings(props) {
             return h('div', { style: S.hint }, '当前使用 ' + (working.provider || '未知来源') + ' · ' + embed.model + ' · ' + (working.dims || '?') + ' 维')
           })()
         : null,
-      (!embedView.wiki && (showEmbedForm || embedView.formVisible))
+      (showEmbedForm || embedView.formVisible)
         ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
             h('input', {
               style: Object.assign({}, S.input, { height: '32px', width: '100%' }),
@@ -3653,7 +4192,7 @@ function Settings(props) {
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
               h('span', { style: Object.assign({}, S.hint, { flex: 1 }) }, embedMsg),
               h(Button, { icon: 'check', onClick: saveEmbed }, '保存并生效')))
-        : (embedMsg && !embedView.wiki ? h('div', { style: S.hint }, embedMsg) : null))) }
+        : (embedMsg ? h('div', { style: S.hint }, embedMsg) : null))) }
 
   const renderPaneGlobal = function () { return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, {
@@ -5632,6 +6171,10 @@ function MemoryPanel() {
   const [assistantOverview, setAssistantOverview] = useState(null)
   const [assistantReports, setAssistantReports] = useState(null)
   const [assistantScanning, setAssistantScanning] = useState(false)
+  const [assistantChat, setAssistantChat] = useState([])
+  const [assistantChatBusy, setAssistantChatBusy] = useState(false)
+  const [assistantChatError, setAssistantChatError] = useState('')
+  const [dotConfigTab, setDotConfigTab] = useState('')
   const [reportToast, setReportToast] = useState(null)
   const seenReportIds = useRef(null)
   const [selected, setSelected] = useState({})
@@ -5657,7 +6200,7 @@ function MemoryPanel() {
   const loadInFlight = useRef(false)
   const lastDigest = useRef('')
   const modalOpenRef = useRef(false)
-  modalOpenRef.current = Boolean(showSettings || wikiTarget || graphFor !== null || pageFor || drawerRow || showAdd || transcriptFor !== null)
+  modalOpenRef.current = Boolean(showSettings || dotConfigTab || wikiTarget || graphFor !== null || pageFor || drawerRow || showAdd || transcriptFor !== null)
 
   const retries = useRef(0)
 
@@ -5844,6 +6387,35 @@ function MemoryPanel() {
     })
   }, [])
 
+  const loadAssistantChat = useCallback(function () {
+    get('/assistant/chat?limit=40').then(function (res) {
+      if (res && res.ok && Array.isArray(res.messages)) setAssistantChat(res.messages)
+    })
+  }, [])
+
+  const sendAssistantChat = useCallback(function (question, projName) {
+    const q = String(question || '').trim()
+    if (!q) return
+    setAssistantChatBusy(true)
+    setAssistantChatError('')
+    const tempUser = { id: 'tmp-' + Date.now(), role: 'user', text: q, project: projName || '', createdAt: Math.floor(Date.now() / 1000) }
+    setAssistantChat(function (prev) { return (Array.isArray(prev) ? prev : []).concat([tempUser]) })
+    post('/assistant/chat', { question: q, project: projName || '' }).then(function (res) {
+      setAssistantChatBusy(false)
+      if (!res || !res.ok) {
+        setAssistantChatError('向 Dot 提问失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      if (Array.isArray(res.messages)) setAssistantChat(res.messages)
+    })
+  }, [])
+
+  const clearAssistantChat = useCallback(function () {
+    post('/assistant/chat/clear', {}).then(function (res) {
+      if (res && res.ok) { setAssistantChat([]); setAssistantChatError('') }
+    })
+  }, [])
+
   const loadAssistantReports = useCallback(function (allowToast) {
     get('/assistant/reports?limit=50').then(function (res) {
       if (!res || !res.ok) return
@@ -5873,8 +6445,9 @@ function MemoryPanel() {
     if (scope === 'assist') {
       loadAssistantOverview()
       loadAssistantReports(false)
+      loadAssistantChat()
     }
-  }, [scope, loadAssistantOverview, loadAssistantReports])
+  }, [scope, loadAssistantOverview, loadAssistantReports, loadAssistantChat])
 
   useEffect(function () {
     if (!reportToast) return undefined
@@ -6558,44 +7131,46 @@ function MemoryPanel() {
           kind: 'ghost', size: 'sm', icon: 'gear', title: '设置',
           onClick: function () { openSettingsModal({ tab: 'assistant', tier: 'session', session: '' }) },
         })),
-      h('div', { style: S.statRow },
-        h(StatCard, { value: counts.all, label: '全部', icon: 'layers', color: T.text, active: level === 'all',
-          onClick: function () { setLevel('all'); setAbout('all'); setProject('') } }),
-        h(StatCard, { value: counts.global, label: '全局', icon: 'globe', color: T.accent, active: level === 'global',
-          onClick: function () { setAbout('all'); setProject(''); setLevel(level === 'global' ? 'all' : 'global') } }),
-        h(StatCard, { value: counts.project, label: '项目级', icon: 'folder', color: T.success, active: level === 'project',
-          onClick: function () { setAbout('all'); setLevel(level === 'project' ? 'all' : 'project') } }),
-        h(StatCard, { value: counts.session, label: '会话级', icon: 'message', color: T.warn, active: level === 'session',
-          onClick: function () { setAbout('all'); setLevel(level === 'session' ? 'all' : 'session') } })),
-      h('div', { style: S.filters },
-        h('div', { style: S.searchWrap },
-          h('span', { style: S.searchIcon }, h(Icon, { name: 'search', size: 12 })),
-          h('input', {
-            'data-mem0-search': '1',
-            style: S.search,
-            value: query,
-            placeholder: scope === 'assist' ? '搜索助理名称或人设…' : '搜索记忆内容…（Ctrl + K）',
-            onChange: function (e) { setQuery(e.target.value) },
-          }),
-          query
-            ? h('button', { type: 'button', style: S.clearSearch, title: '清除搜索', onClick: function () { setQuery('') } },
-                h(Icon, { name: 'x', size: 11 }))
-            : null),
-        scope === 'all'
-          ? h('select', { style: S.select, value: about, onChange: function (e) { setAbout(e.target.value) }, title: '按归属筛选' },
+      scope === 'all'
+        ? h('div', { style: S.statRow },
+            h(StatCard, { value: counts.all, label: '全部', icon: 'layers', color: T.text, active: level === 'all',
+              onClick: function () { setLevel('all'); setAbout('all'); setProject('') } }),
+            h(StatCard, { value: counts.global, label: '全局', icon: 'globe', color: T.accent, active: level === 'global',
+              onClick: function () { setAbout('all'); setProject(''); setLevel(level === 'global' ? 'all' : 'global') } }),
+            h(StatCard, { value: counts.project, label: '项目级', icon: 'folder', color: T.success, active: level === 'project',
+              onClick: function () { setAbout('all'); setLevel(level === 'project' ? 'all' : 'project') } }),
+            h(StatCard, { value: counts.session, label: '会话级', icon: 'message', color: T.warn, active: level === 'session',
+              onClick: function () { setAbout('all'); setLevel(level === 'session' ? 'all' : 'session') } }))
+        : null,
+      scope === 'all'
+        ? h('div', { style: S.filters },
+            h('div', { style: S.searchWrap },
+              h('span', { style: S.searchIcon }, h(Icon, { name: 'search', size: 12 })),
+              h('input', {
+                'data-mem0-search': '1',
+                style: S.search,
+                value: query,
+                placeholder: '搜索记忆内容…（Ctrl + K）',
+                onChange: function (e) { setQuery(e.target.value) },
+              }),
+              query
+                ? h('button', { type: 'button', style: S.clearSearch, title: '清除搜索', onClick: function () { setQuery('') } },
+                    h(Icon, { name: 'x', size: 11 }))
+                : null),
+            h('select', { style: S.select, value: about, onChange: function (e) { setAbout(e.target.value) }, title: '按归属筛选' },
               h('option', { value: 'all' }, '全部归属'),
               h('option', { value: 'user' }, '关于我'),
-              h('option', { value: 'agent' }, '助手笔记'))
-          : null,
-        h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) }, title: '按项目筛选' },
-          h('option', { value: '' }, '全部项目'),
-          projectNames.map(function (name) { return h('option', { key: name, value: name }, name) }))),
+              h('option', { value: 'agent' }, '助手笔记')),
+            h('select', { style: S.select, value: project, onChange: function (e) { setProject(e.target.value) }, title: '按项目筛选' },
+              h('option', { value: '' }, '全部项目'),
+              projectNames.map(function (name) { return h('option', { key: name, value: name }, name) })))
+        : null,
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
         h('div', { style: S.tabs },
           tab('all', 'layers', '全部记忆', counts.all),
-          tab('assist', 'sparkles', '助理中心', (assistantReports && assistantReports.unreadCount > 0) ? (assistantReports.unreadCount + ' 新') : totalConfiguredAssists)),
+          tab('assist', 'sparkles', 'Dot 助理', (assistantReports && assistantReports.unreadCount > 0) ? (assistantReports.unreadCount + ' 新') : 0)),
         h('span', { style: Object.assign({}, S.hint, { flex: 1, minWidth: 0 }) },
-          scope === 'all' ? assistsLabel : '全局 / 项目 / 会话三层助理与实时项目进展汇报'),
+          scope === 'all' ? assistsLabel : '自动盯紧关注的项目，有成果直接汇报，也可以随时提问'),
         scope === 'all'
           ? h(Button, { kind: 'ghost', size: 'xs', onClick: function () { expandAll(allKeys) } }, '全部展开')
           : null,
@@ -6673,17 +7248,17 @@ function MemoryPanel() {
         : null,
       scope === 'assist'
         ? h(AssistView, {
-            cards: assistCards, titles: titles, project: project, currentSession: currentSession,
+            project: project,
             overview: assistantOverview, reportsData: assistantReports, scanning: assistantScanning,
-            onConfigure: function (id) { openSettingsModal({ tab: 'assistant', tier: 'session', session: id }) },
-            onConfigureGlobal: function () { openSettingsModal({ tab: 'global', tier: 'global' }) },
-            onConfigureProject: function (projName) { openSettingsModal({ tab: 'assistant', tier: 'project', projectName: projName }) },
-            onOpenMonitorConfig: function () { openSettingsModal({ tab: 'global', tier: 'global' }) },
+            chatMessages: assistantChat, chatBusy: assistantChatBusy, chatError: assistantChatError,
+            onOpenConfig: function (initialTab) { setDotConfigTab(initialTab || 'projects') },
             onScanReports: runAssistantScan,
             onMarkReportRead: markAssistantReportRead,
             onMarkAllReportsRead: markAllAssistantReportsRead,
             onPromoteReport: promoteAssistantReport,
             onDeleteReport: deleteAssistantReport,
+            onSendChat: sendAssistantChat,
+            onClearChat: clearAssistantChat,
             onOpenTranscript: function (sid, stitle) { setTranscriptFor({ memoryId: '', sessionId: sid || '', sessionTitle: stitle || '' }) },
           })
         : null,
@@ -6700,6 +7275,12 @@ function MemoryPanel() {
       onStart: startBackfill, onStop: stopBackfill, onSaved: function () { load(); loadAssistantOverview(); loadAssistantReports(false) },
       onBackendChanged: handleBackendChanged,
       onClose: closeSettings,
+    }) : null,
+    dotConfigTab ? h(DotConfigModal, {
+      overview: assistantOverview, reportsData: assistantReports, sessions: sessions, titles: titles,
+      initialTab: dotConfigTab,
+      onSaved: function () { loadAssistantOverview(); loadAssistantReports(false) },
+      onClose: function () { setDotConfigTab('') },
     }) : null,
     reportToast && reportToast.report
       ? h('div', {
@@ -6760,6 +7341,197 @@ function MemoryPanel() {
   )
 }
 
+/**
+ * Dedicated standalone panel for the Dot Global Project Assistant.
+ * Mounted on its own sidebar entry right below Memory so users can open Dot
+ * directly without navigating through memory filters.
+ */
+function DotPanel() {
+  const [overview, setOverview] = useState(null)
+  const [reportsData, setReportsData] = useState(null)
+  const [sessions, setSessions] = useState([])
+  const [titles, setTitles] = useState({})
+  const [scanning, setScanning] = useState(false)
+  const [chatMessages, setChatMessages] = useState([])
+  const [chatBusy, setChatBusy] = useState(false)
+  const [chatError, setChatError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [configTab, setConfigTab] = useState('')
+  const [transcriptFor, setTranscriptFor] = useState(null)
+  const [toast, setToast] = useState(null)
+  const seenIds = useRef(null)
+  const modalOpenRef = useRef(false)
+  modalOpenRef.current = Boolean(configTab || transcriptFor !== null)
+
+  const loadOverview = useCallback(function () {
+    get('/assistant/overview').then(function (res) { if (res && res.ok) setOverview(res) })
+  }, [])
+
+  const loadReports = useCallback(function (allowToast) {
+    get('/assistant/reports?limit=50').then(function (res) {
+      if (!res || !res.ok) return
+      setReportsData(res)
+      const list = Array.isArray(res.reports) ? res.reports : []
+      if (seenIds.current === null) {
+        seenIds.current = new Set(list.map(function (r) { return r.id }))
+        return
+      }
+      const notify = !res.config || res.config.toastNotify !== false
+      let fresh = null
+      for (const item of list) {
+        if (!seenIds.current.has(item.id)) {
+          seenIds.current.add(item.id)
+          if (!item.read && !fresh) fresh = item
+        }
+      }
+      if (allowToast && notify && fresh) setToast({ report: fresh, ts: Date.now() })
+    })
+  }, [])
+
+  const loadChat = useCallback(function () {
+    get('/assistant/chat?limit=40').then(function (res) {
+      if (res && res.ok && Array.isArray(res.messages)) setChatMessages(res.messages)
+    })
+  }, [])
+
+  const loadMeta = useCallback(function () {
+    get('/panel').then(function (res) {
+      if (!res || !res.ok) return
+      if (Array.isArray(res.sessions)) setSessions(res.sessions)
+      if (res.titles) setTitles(res.titles)
+    })
+  }, [])
+
+  useEffect(function () {
+    loadOverview()
+    loadReports(false)
+    loadChat()
+    loadMeta()
+  }, [loadOverview, loadReports, loadChat, loadMeta])
+
+  useEffect(function () {
+    if (!toast) return undefined
+    const t = setTimeout(function () { setToast(null) }, 6500)
+    return function () { clearTimeout(t) }
+  }, [toast])
+
+  useEffect(function () {
+    const tick = function () {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      if (modalOpenRef.current) return
+      loadReports(true)
+    }
+    const timer = setInterval(tick, 20000)
+    return function () { clearInterval(timer) }
+  }, [loadReports])
+
+  const runScan = useCallback(function (projName) {
+    if (scanning) return
+    setScanning(true)
+    setActionError('')
+    post('/assistant/scan', { force: true, project: projName || '', maxReports: 4 }).then(function (res) {
+      setScanning(false)
+      if (!res || !res.ok) { setActionError('刷新进展失败：' + errorText(res, '请稍后重试')); return }
+      loadReports(true)
+      loadOverview()
+    })
+  }, [scanning, loadReports, loadOverview])
+
+  const markRead = useCallback(function (id) {
+    post('/assistant/reports/read', { id: id }).then(function (res) { if (res && res.ok) loadReports(false) })
+  }, [loadReports])
+
+  const markAllRead = useCallback(function () {
+    post('/assistant/reports/read', { all: true }).then(function (res) { if (res && res.ok) loadReports(false) })
+  }, [loadReports])
+
+  const promoteReport = useCallback(function (id) {
+    post('/assistant/reports/promote', { id: id, scope: 'project' }).then(function (res) {
+      if (!res || !res.ok) { setActionError('存入记忆失败：' + errorText(res, '请稍后重试')); return }
+      loadReports(false)
+    })
+  }, [loadReports])
+
+  const deleteReport = useCallback(function (id) {
+    post('/assistant/reports/delete', { id: id }).then(function (res) { if (res && res.ok) loadReports(false) })
+  }, [loadReports])
+
+  const sendChat = useCallback(function (question, projName) {
+    const q = String(question || '').trim()
+    if (!q) return
+    setChatBusy(true)
+    setChatError('')
+    const tempUser = { id: 'tmp-' + Date.now(), role: 'user', text: q, project: projName || '', createdAt: Math.floor(Date.now() / 1000) }
+    setChatMessages(function (prev) { return (Array.isArray(prev) ? prev : []).concat([tempUser]) })
+    post('/assistant/chat', { question: q, project: projName || '' }).then(function (res) {
+      setChatBusy(false)
+      if (!res || !res.ok) { setChatError('向 Dot 提问失败：' + errorText(res, '请稍后重试')); return }
+      if (Array.isArray(res.messages)) setChatMessages(res.messages)
+    })
+  }, [])
+
+  const clearChat = useCallback(function () {
+    post('/assistant/chat/clear', {}).then(function (res) {
+      if (res && res.ok) { setChatMessages([]); setChatError('') }
+    })
+  }, [])
+
+  return h('div', { style: S.root, className: 'mem0-root' },
+    h(MemoStyleSheet, null),
+    h('div', { className: 'mem0-scroll', style: Object.assign({}, S.body, { padding: '16px 18px 24px' }) },
+      actionError
+        ? h('div', { style: { maxWidth: '880px', margin: '0 auto 10px', display: 'flex', gap: '6px', alignItems: 'flex-start' } },
+            h('div', { style: { flex: 1 } }, h(ErrorBox, null, actionError)),
+            h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setActionError('') } }, '知道了'))
+        : null,
+      h(AssistView, {
+        project: '', overview: overview, reportsData: reportsData, scanning: scanning,
+        chatMessages: chatMessages, chatBusy: chatBusy, chatError: chatError,
+        onOpenConfig: function (t) { setConfigTab(t || 'projects') },
+        onScanReports: runScan,
+        onMarkReportRead: markRead,
+        onMarkAllReportsRead: markAllRead,
+        onPromoteReport: promoteReport,
+        onDeleteReport: deleteReport,
+        onSendChat: sendChat,
+        onClearChat: clearChat,
+        onOpenTranscript: function (sid, stitle) { setTranscriptFor({ memoryId: '', sessionId: sid || '', sessionTitle: stitle || '' }) },
+      })),
+    configTab ? h(DotConfigModal, {
+      overview: overview, reportsData: reportsData, sessions: sessions, titles: titles,
+      initialTab: configTab,
+      onSaved: function () { loadOverview(); loadReports(false) },
+      onClose: function () { setConfigTab('') },
+    }) : null,
+    transcriptFor !== null
+      ? h(TranscriptView, {
+          memoryId: '', sessionId: transcriptFor.sessionId || '', sessionTitle: transcriptFor.sessionTitle || '',
+          onClose: function () { setTranscriptFor(null) },
+        })
+      : null,
+    toast && toast.report
+      ? h('div', {
+          key: toast.ts,
+          className: 'mem0-switch-toast',
+          role: 'status',
+          style: {
+            display: 'inline-flex', alignItems: 'center', gap: '8px', maxWidth: 'min(520px, 92vw)',
+            padding: '9px 13px', borderRadius: '10px', background: T.surface, color: T.text,
+            fontSize: '12px', fontWeight: 580, boxShadow: T.shadowLg,
+            border: '1px solid ' + (toast.report.status === 'completed' ? T.success : T.accentLine),
+          },
+        },
+          h(Chip, { tone: toast.report.status === 'completed' ? 'success' : (toast.report.status === 'blocked' ? 'warn' : 'accent') },
+            toast.report.status === 'completed' ? '已完成' : (toast.report.status === 'blocked' ? '有阻塞' : '新进展')),
+          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 } },
+            (toast.report.project ? '[' + toast.report.project + '] ' : '') + toast.report.headline),
+          h('button', {
+            type: 'button', title: '关闭提示', onClick: function () { setToast(null) },
+            style: { border: 'none', background: 'transparent', color: T.dim, cursor: 'pointer', display: 'inline-flex', padding: '2px' },
+          }, h(Icon, { name: 'x', size: 11 })))
+      : null)
+}
+
 exports.name = 'dsh-mem0'
 exports.inject = ['slots', 'locale']
 // Exported for the payload tests: the scope rules must be verified as code,
@@ -6772,7 +7544,7 @@ Object.assign(exports, {
   StyleSheet: StyleSheet, AddDialog: AddDialog, Settings: Settings,
   TranscriptView: TranscriptView, PageView: PageView, MemoryPanel: MemoryPanel,
   MemoryRow: MemoryRow, MemoryDrawer: MemoryDrawer, Button: Button, Segmented: Segmented,
-  SessionsView: SessionsView, AssistView: AssistView, Modal: Modal,
+  SessionsView: SessionsView, AssistView: AssistView, DotPanel: DotPanel, DotConfigModal: DotConfigModal, isProjectWatchedByDot: isProjectWatchedByDot, Modal: Modal,
   embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse, GraphView: GraphView, WikiView: WikiView, MarkdownView: MarkdownView, summarizeMarkdown: summarizeMarkdown, renderInlineMd: renderInlineMd, stripMdInline: stripMdInline, DEFAULT_GRAPH_CONFIG: DEFAULT_GRAPH_CONFIG, normalizeGraphConfig: normalizeGraphConfig, layoutGraph: layoutGraph, zoomAroundPoint: zoomAroundPoint,
   shouldShowGraphNodeLabel: shouldShowGraphNodeLabel, resolveGraphNodeLabel: resolveGraphNodeLabel, resolveGraphHoverText: resolveGraphHoverText,
 })
@@ -6793,6 +7565,19 @@ exports.apply = function apply(ctx) {
       }, Icon_sidebar)
     })
   }, 'dsh-mem0: sidebar entry')
+  ctx.effect(function () {
+    return ctx.slots.inject('main', function () {
+      return ctx.slots.register({ name: 'main', key: 'mem0-dot', locale: NS }, DotPanel)
+    })
+  }, 'dsh-mem0: dot assistant panel')
+  ctx.effect(function () {
+    return ctx.slots.inject('sidebar.panellist', function () {
+      return ctx.slots.register({
+        name: 'sidebar.panellist', id: 'mem0-dot', order: 61,
+        label: function () { return t('dot') }, locale: NS,
+      }, Icon_dot_sidebar)
+    })
+  }, 'dsh-mem0: dot sidebar entry')
 }
 
 return module.exports;}})

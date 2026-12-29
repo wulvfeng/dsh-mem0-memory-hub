@@ -114,6 +114,28 @@ try:
     r_read = am.mark_read(report_id=rep["id"])
     check("mark_read clears unreadCount", r_read["ok"] and r_read["unreadCount"] == 0, r_read)
     check("mark_saved_to_memory updates flag", am.mark_saved_to_memory(rep["id"]) is True)
+    # Dot cross-project chat with LLM mock and offline fallback
+    def fake_chat_llm(messages, cfg):
+        joined = " ".join(m.get("content", "") for m in messages)
+        assert "alpha" in joined
+        return "【alpha】已完成三层助理与实时汇报优化。"
+
+    chat_res = am.ask_assistant(
+        "今天各项目完成了什么？",
+        memories=[{"project": "alpha", "scope": "project", "memory": "alpha 测试全绿"}],
+        llm_fn=fake_chat_llm,
+    )
+    check("ask_assistant persists user and assistant messages using LLM",
+          chat_res["ok"] and chat_res["usedLlm"] is True and len(chat_res["messages"]) == 2 and "alpha" in chat_res["reply"]["text"],
+          chat_res)
+    fallback_chat = am.ask_assistant("还有什么动态？", llm_fn=lambda m, c: None)
+    check("ask_assistant degrades cleanly to local summary when LLM is unavailable",
+          fallback_chat["ok"] and fallback_chat["usedLlm"] is False and "alpha" in fallback_chat["reply"]["text"],
+          fallback_chat)
+    listed_chat = am.list_chat()
+    check("list_chat returns persisted conversation history", listed_chat["ok"] and listed_chat["total"] == 4, listed_chat)
+    cleared = am.clear_chat()
+    check("clear_chat empties history", cleared["ok"] and cleared["messages"] == [] and am.list_chat()["total"] == 0)
     r_del = am.delete_reports(report_id=rep["id"])
     check("delete_reports removes item", r_del["ok"] and r_del["deleted"] == 1, r_del)
 finally:

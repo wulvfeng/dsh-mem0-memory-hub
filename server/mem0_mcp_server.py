@@ -1338,7 +1338,7 @@ def _probe_embedding(base_url: str, api_key: str, model: str) -> dict:
         return {"ok": False, "error": (type(exc).__name__ + ": " + str(exc))[:220]}
 
 
-def embed_status() -> dict:
+def embed_status(force_probe: bool = False) -> dict:
     import dsh_llm
     saved = dsh_llm.saved_embed_config()
     model = str(saved.get("model") or os.environ.get("MEM0_EMBED_MODEL", "bge-m3"))
@@ -1347,15 +1347,17 @@ def embed_status() -> dict:
         "model": str(saved.get("model") or ""),
         "apiKey": _mask_key(saved.get("apiKey") or ""),
     }
-    if storage_backend() == "wiki":
-        # The wiki backend never embeds anything. Do not probe (or even parse)
-        # the DSH/OpenAI embedding routes here: every panel open and service
-        # start used to fire outbound probes that could only fail, and made the
-        # plugin log "no embeddings endpoint works" for a perfectly healthy vault.
+    backend = storage_backend()
+    hybrid = hybrid_vector_enabled()
+    if backend == "wiki" and not force_probe and not hybrid and not saved_doc["baseUrl"]:
+        # Plain wiki without hybridVector and without a saved embedding config
+        # stays silent on idle opens; explicit probes (?probe=1), hybridVector,
+        # or any saved embedding endpoint trigger a real check.
         return {
             "ok": False,
             "skipped": True,
             "backend": "wiki",
+            "hybridVector": False,
             "model": model,
             "saved": saved_doc,
             "chat": {"provider": "", "model": "", "providers": []},
@@ -1374,6 +1376,9 @@ def embed_status() -> dict:
     working = [row for row in rows if row.get("ok")]
     return {
         "ok": bool(working),
+        "skipped": False,
+        "backend": backend,
+        "hybridVector": hybrid,
         "model": model,
         "saved": saved_doc,
         "chat": {"provider": chat_provider, "model": chat_model, "providers": list(providers.keys())},
@@ -2748,7 +2753,8 @@ def _start_http_api() -> int:
                 if parsed.path == "/cache":
                     return self._send(200, dict(ok=True, **_wiki().cache_stats()))
                 if parsed.path == "/embed/status":
-                    return self._send(200, embed_status())
+                    force_probe = (params.get("probe") or params.get("force") or ["0"])[0] in ("1", "true", "yes")
+                    return self._send(200, embed_status(force_probe=force_probe))
                 if parsed.path == "/assistant/config":
                     import assistant_monitor as am
                     return self._send(200, {"ok": True, "config": am.get_config(), "models": am.available_models()})
@@ -2760,6 +2766,9 @@ def _start_http_api() -> int:
                         unread_only=(params.get("unread") or ["0"])[0] in ("1", "true"),
                         limit=_int_param(params, "limit", 50),
                     ))
+                if parsed.path == "/assistant/chat":
+                    import assistant_monitor as am
+                    return self._send(200, am.list_chat(limit=_int_param(params, "limit", 40)))
                 if parsed.path == "/panel":
                     return self._send(200, cli.panel_payload(user))
                 if parsed.path == "/list":
@@ -2799,6 +2808,15 @@ def _start_http_api() -> int:
                             hybrid_val = raw_h.strip().lower() in ("1", "true", "yes", "on")
                         else:
                             hybrid_val = bool(raw_h)
+                    if backend == "mem0" and storage_backend() != "mem0":
+                        probe = embed_status(force_probe=True)
+                        if not probe.get("ok"):
+                            return self._send(200, {
+                                "ok": False,
+                                "code": "embedding_required",
+                                "error": "切换到 mem0 向量库前，请先配置并检测通过可用的向量化（Embedding）接口。",
+                                "embed": probe,
+                            })
                     result = save_storage_settings(backend=backend or None, hybrid_vector=hybrid_val)
                     if result.get("ok"):
                         result["migration"] = _storage_settings().get("migration") or {}
@@ -3159,6 +3177,27 @@ def _start_http_api() -> int:
                     if add_res.get("ok"):
                         am.mark_saved_to_memory(rid)
                     return self._send(200 if add_res.get("ok") else 500, add_res)
+                if parsed.path == "/assistant/chat":
+                    import assistant_monitor as am
+                    question = str(payload.get("question") or "").strip()
+                    if not question:
+                        return self._send(400, {"ok": False, "error": "question is required"})
+                    mem_rows = []
+                    try:
+                        panel_doc = cli.panel_payload(user)
+                        if isinstance(panel_doc, dict) and isinstance(panel_doc.get("rows"), list):
+                            mem_rows = panel_doc["rows"]
+                    except Exception:
+                        mem_rows = []
+                    res_doc = am.ask_assistant(
+                        question=question,
+                        project=str(payload.get("project") or ""),
+                        memories=mem_rows,
+                    )
+                    return self._send(200 if res_doc.get("ok") else 400, res_doc)
+                if parsed.path == "/assistant/chat/clear":
+                    import assistant_monitor as am
+                    return self._send(200, am.clear_chat())
                 if parsed.path == "/batch":
                     ids = payload.get("ids") or []
                     if isinstance(ids, str):

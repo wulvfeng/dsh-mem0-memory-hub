@@ -195,7 +195,18 @@ def main() -> int:
     check("GET /wiki/page returns markdown", page_res.get("ok") is True and "---" in str(page_res.get("markdown")), "")
     added_http = post("/tools/add", {"text": "HTTP 写入的记忆", "scope": "project", "session": "s-alpha-1", "project": "alpha"})
     check("POST /tools/add works", added_http.get("ok") is True, added_http.get("error"))
-    switched = post("/storage", {"backend": "mem0"})
+    idle_embed = get("/embed/status")
+    check("GET /embed/status stays skipped on plain wiki", idle_embed.get("skipped") is True and idle_embed.get("backend") == "wiki", idle_embed)
+    forced_embed = get("/embed/status?probe=1")
+    check("GET /embed/status?probe=1 runs real probe on wiki", forced_embed.get("skipped") is False and forced_embed.get("backend") == "wiki", forced_embed)
+    blocked = post("/storage", {"backend": "mem0"})
+    check("POST /storage blocks mem0 switch when embedding is unavailable", blocked.get("ok") is False and blocked.get("code") == "embedding_required" and srv.storage_backend() == "wiki", blocked)
+    orig_embed_status = srv.embed_status
+    srv.embed_status = lambda force_probe=False: {"ok": True, "skipped": False, "backend": srv.storage_backend(), "model": "bge-m3", "candidates": [{"ok": True, "provider": "mock", "dims": 1024}]}
+    try:
+        switched = post("/storage", {"backend": "mem0"})
+    finally:
+        srv.embed_status = orig_embed_status
     check("POST /storage switches backend", switched.get("ok") is True and switched.get("backend") == "mem0", switched)
     # The env var outranks the saved setting by design; drop it to observe the
     # persisted choice, then restore it.

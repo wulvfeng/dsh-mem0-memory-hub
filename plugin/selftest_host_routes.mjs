@@ -104,6 +104,7 @@ try {
     ['POST', '/wiki/enrich'], ['POST', '/wiki/compact'],
     ['POST', '/assistant/persona'], ['POST', '/assistant/config'], ['POST', '/assistant/scan'],
     ['POST', '/assistant/reports/read'], ['POST', '/assistant/reports/delete'], ['POST', '/assistant/reports/promote'],
+    ['POST', '/assistant/chat'], ['POST', '/assistant/chat/clear'],
   ]
   const crossOrigin = await call('POST', '/delete', {
     headers: { origin: 'https://evil.example.com', 'content-type': 'application/json' },
@@ -300,6 +301,12 @@ try {
       && assistOverview.doc.global && assistOverview.doc.global.persona === '全局搭子'
       && assistOverview.doc.global.instructions === '先给结论',
     assistOverview)
+
+  const emptyChat = await call('POST', '/assistant/chat', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ question: '   ' }),
+  })
+  check('POST /assistant/chat rejects empty question with 400', emptyChat.status === 400, emptyChat)
 } finally {
   for (const dispose of cleanups.reverse()) {
     try { dispose() } catch (error) { void error }

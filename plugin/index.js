@@ -1778,7 +1778,9 @@ export function apply(ctx, config = {}) {
             return send(res, ok ? 200 : 500, { ok: ok, path: file })
           }
           if (path === '/embed/status') {
-            const data = await httpJsonAll('/embed/status', 120000)
+            const probe = url.searchParams.get('probe') || url.searchParams.get('force')
+            const qs = (probe === '1' || probe === 'true') ? '?probe=1' : ''
+            const data = await httpJsonAll('/embed/status' + qs, 120000)
             return send(res, data ? 200 : 500, data || { ok: false, error: 'embedding probe failed' })
           }
           if (path === '/embed/config' && req.method === 'POST') {
@@ -2095,7 +2097,8 @@ export function apply(ctx, config = {}) {
               if (hasHybrid) forwardBody.hybridVector = body.hybridVector
               const data = await httpJsonPostAll('/storage', forwardBody, 30000)
               if (data && data.ok) invalidatePanel()
-              return send(res, data ? 200 : 502, data || { ok: false, error: 'storage switch failed' })
+              const status = !data ? 502 : (data.ok ? 200 : (data.code === 'embedding_required' ? 409 : 400))
+              return send(res, status, data || { ok: false, error: 'storage switch failed' })
             }
             const preUnavailable = serviceUnavailableReason()
             if (preUnavailable) {
@@ -2521,6 +2524,26 @@ export function apply(ctx, config = {}) {
             const data = await httpJsonPostAll('/assistant/reports/promote', body, 30000)
             if (data && data.ok) invalidatePanel()
             return send(res, data ? (data.ok ? 200 : 500) : 502, data || { ok: false, error: 'promote report failed' })
+          }
+          if (path === '/assistant/chat') {
+            if (req.method === 'POST') {
+              const body = await readBody(req)
+              if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+              if (!body.question || !String(body.question).trim()) return send(res, 400, { ok: false, error: 'question required' })
+              const data = await httpJsonPostAll('/assistant/chat', body, 90000)
+              return send(res, data ? (data.ok ? 200 : 400) : 502, data || { ok: false, error: 'assistant chat failed' })
+            }
+            const qs = new URLSearchParams()
+            const lim = url.searchParams.get('limit')
+            if (lim) qs.set('limit', lim)
+            const data = await httpJsonAll('/assistant/chat' + (qs.toString() ? '?' + qs.toString() : ''), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'assistant chat unavailable' })
+          }
+          if (path === '/assistant/chat/clear' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const data = await httpJsonPostAll('/assistant/chat/clear', body, 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'clear chat failed' })
           }
 
           return send(res, 404, { ok: false, error: 'unknown endpoint' })
