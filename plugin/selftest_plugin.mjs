@@ -582,6 +582,25 @@ try {
     writeFileSync(join(targetData, 'storage.json'), JSON.stringify({ backend: 'mem0' }), 'utf8')
     check('setup.resolveBackend honors mem0 in custom dataDir',
       setupModule.resolveBackend(fakeRoot, targetData) === 'mem0')
+    // Domestic PyPI mirror presets, auto fallback chain, trusted-host, and error extraction
+    const autoChain = setupModule.resolveMirrorChain({ mirror: 'auto', indexUrl: '' })
+    check('resolveMirrorChain defaults to China mirrors first then PyPI fallback',
+      autoChain.length === 3 && autoChain[0].id === 'tsinghua' && autoChain[1].id === 'aliyun' && autoChain[2].id === 'pypi', autoChain)
+    const aliyunChain = setupModule.resolveMirrorChain({ mirror: 'aliyun' })
+    check('resolveMirrorChain honors explicit mirror preset', aliyunChain.length === 1 && aliyunChain[0].id === 'aliyun', aliyunChain)
+    const customChain = setupModule.resolveMirrorChain({ indexUrl: 'https://nexus.corp.local/simple' })
+    check('resolveMirrorChain honors explicit custom indexUrl', customChain.length === 1 && customChain[0].url === 'https://nexus.corp.local/simple', customChain)
+    const staleIgnored = setupModule.resolveMirrorChain({ mirror: 'tsinghua', indexUrl: 'https://stale.corp/simple' })
+    check('resolveMirrorChain ignores stale indexUrl when a named mirror preset is chosen', staleIgnored.length === 1 && staleIgnored[0].id === 'tsinghua', staleIgnored)
+    const pipCmd = setupModule.buildInstallCommand('', 'python', 'pylibs', 'req.txt', 'https://pypi.tuna.tsinghua.edu.cn/simple')
+    check('buildInstallCommand sets timeout, retries, mirror, and trusted-host',
+      pipCmd.args.includes('-i') && pipCmd.args.includes('https://pypi.tuna.tsinghua.edu.cn/simple')
+        && pipCmd.args.includes('--trusted-host') && pipCmd.args.includes('pypi.tuna.tsinghua.edu.cn')
+        && pipCmd.args.includes('--timeout') && pipCmd.args.includes('--retries'), pipCmd)
+    const errMsg = setupModule.summarizeInstallError('Collecting mem0ai\nERROR: ReadTimeoutError while downloading', false, 1)
+    check('summarizeInstallError extracts real pip ERROR line', errMsg.includes('ReadTimeoutError'), errMsg)
+    const timeoutMsg = setupModule.summarizeInstallError('', true, 1)
+    check('summarizeInstallError explains timeout and suggests China mirror', /超时.*镜像源/.test(timeoutMsg), timeoutMsg)
   } finally {
     if (prevState2 === undefined) delete process.env.MEM0_STATE_DIR
     else process.env.MEM0_STATE_DIR = prevState2

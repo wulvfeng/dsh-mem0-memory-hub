@@ -24,6 +24,63 @@ const consoleLogger = {
   warn: (m) => console.warn('[dsh-mem0 setup] ' + m),
 }
 
+const PIP_MIRRORS = [
+  { id: 'auto', label: '自动（国内源优先：清华 → 阿里云 → PyPI）', url: '' },
+  { id: 'tsinghua', label: '清华大学镜像源（TUNA）', url: 'https://pypi.tuna.tsinghua.edu.cn/simple' },
+  { id: 'aliyun', label: '阿里云镜像源', url: 'https://mirrors.aliyun.com/pypi/simple/' },
+  { id: 'tencent', label: '腾讯云镜像源', url: 'https://mirrors.cloud.tencent.com/pypi/simple' },
+  { id: 'ustc', label: '中科大镜像源（USTC）', url: 'https://pypi.mirrors.ustc.edu.cn/simple' },
+  { id: 'pypi', label: '官方 PyPI', url: 'https://pypi.org/simple' },
+  { id: 'custom', label: '自定义镜像源', url: '' },
+]
+
+function trustedHostFromUrl(urlStr) {
+  if (!urlStr) return ''
+  try {
+    const u = new URL(String(urlStr))
+    return u.hostname || ''
+  } catch (error) {
+    void error
+    return ''
+  }
+}
+
+function resolveMirrorChain(options = {}) {
+  const envUrl = String(process.env.MEM0_PIP_INDEX || '').trim()
+  const optUrl = String(options.indexUrl || '').trim()
+  const hasOptMirror = options.mirror !== undefined && String(options.mirror || '').trim() !== ''
+  const mode = String(options.mirror || process.env.MEM0_PIP_MIRROR || 'auto').trim().toLowerCase()
+  // Use custom URL when env forces it, when mode is 'custom', or when no named preset was selected.
+  const explicitUrl = envUrl || ((mode === 'custom' || !hasOptMirror) ? optUrl : '')
+  if (explicitUrl) {
+    const host = trustedHostFromUrl(explicitUrl) || '自定义源'
+    return [{ id: 'custom', label: '自定义源（' + host + '）', url: explicitUrl }]
+  }
+  if (mode && mode !== 'auto' && mode !== 'custom') {
+    const preset = PIP_MIRRORS.find((m) => m.id === mode && m.url)
+    if (preset) return [preset]
+  }
+  // Default auto chain: fast China mirrors first, then official PyPI fallback.
+  return [
+    PIP_MIRRORS.find((m) => m.id === 'tsinghua'),
+    PIP_MIRRORS.find((m) => m.id === 'aliyun'),
+    PIP_MIRRORS.find((m) => m.id === 'pypi'),
+  ].filter(Boolean)
+}
+
+function summarizeInstallError(output, timedOut, exitCode) {
+  if (timedOut) return '下载或安装超时（网络较慢或当前镜像源不可达），建议切换国内镜像源重试'
+  const lines = String(output || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (/^(ERROR|error|fatal|Could not|No matching distribution|ReadTimeoutError|ConnectTimeoutError|ProxyError|SSLError|PermissionError|OSError)/i.test(line)) {
+      return line.slice(0, 260)
+    }
+  }
+  if (lines.length) return lines[lines.length - 1].slice(0, 260)
+  return 'pip/uv 退出码 ' + String(exitCode)
+}
+
 function resolveRoot() {
   let dir = __dirname
   for (let i = 0; i < 5; i++) {
@@ -276,10 +333,15 @@ function missingForBackend(python, pylibs, backend, dataDir) {
 }
 
 function buildInstallCommand(uv, python, pylibs, req, indexUrlOverride) {
-  const indexUrl = indexUrlOverride != null ? indexUrlOverride : (process.env.MEM0_PIP_INDEX || '')
+  const rawUrl = indexUrlOverride != null ? indexUrlOverride : (process.env.MEM0_PIP_INDEX || '')
+  const indexUrl = String(rawUrl || '').trim()
+  const host = trustedHostFromUrl(indexUrl)
   if (uv) {
     const args = ['pip', 'install', '--python', python, '--target', pylibs, '--no-compile', '-r', req]
-    if (indexUrl) args.push('--index-url', indexUrl)
+    if (indexUrl) {
+      args.push('--index-url', indexUrl)
+      if (host && /^http:\/\//i.test(indexUrl)) args.push('--allow-insecure-host', host)
+    }
     return { cmd: uv, args, label: 'uv' }
   }
   const args = [
@@ -288,10 +350,15 @@ function buildInstallCommand(uv, python, pylibs, req, indexUrlOverride) {
     '--prefer-binary',
     '--no-compile',
     '--no-warn-script-location',
+    '--timeout', '30',
+    '--retries', '2',
     '--target', pylibs,
     '-r', req,
   ]
-  if (indexUrl) args.push('-i', indexUrl)
+  if (indexUrl) {
+    args.push('-i', indexUrl)
+    if (host) args.push('--trusted-host', host)
+  }
   return { cmd: python, args, label: 'pip' }
 }
 
@@ -336,7 +403,9 @@ function prepareContext(options = {}) {
   // setup check and the running service disagree about which Python owns
   // pylibs.
   const python = options.python || ''
-  return { log, root, home, resourcesPath, dataDir, pylibs, force, skip, backend, distro, python }
+  const mirror = options.mirror || ''
+  const indexUrl = options.indexUrl || ''
+  return { log, root, home, resourcesPath, dataDir, pylibs, force, skip, backend, distro, python, mirror, indexUrl }
 }
 
 /**
@@ -355,11 +424,13 @@ function planInstall(ctx) {
   return { ok: needed.length === 0, status: needed.length ? 'missing' : 'ready', python, needed, missing }
 }
 
-function installPlan(ctx, python, reqName) {
+function installPlan(ctx, python, reqName, mirrorItem, cachedUv) {
   const req = resolveReq(ctx.root, reqName)
   if (!existsSync(req)) return { ok: false, status: 'missing-req', req }
-  const uv = ctx.distro === 'pip' ? '' : findUv()
-  return Object.assign({ ok: true, req }, buildInstallCommand(uv, python, ctx.pylibs, req))
+  const uv = cachedUv !== undefined ? cachedUv : (ctx.distro === 'pip' ? '' : findUv())
+  const url = mirrorItem && mirrorItem.url != null ? mirrorItem.url : undefined
+  const mirrorLabel = (mirrorItem && mirrorItem.label) || ''
+  return Object.assign({ ok: true, req, mirrorLabel, mirrorUrl: url || '' }, buildInstallCommand(uv, python, ctx.pylibs, req, url))
 }
 
 function ensureDeps(options = {}) {
@@ -377,35 +448,38 @@ function ensureDeps(options = {}) {
   }
   if (plan.ok && !force) return true
   const targets = force ? requirementsFor(backend) : plan.needed
+  const mirrors = resolveMirrorChain({ mirror: ctx.mirror, indexUrl: ctx.indexUrl })
+  const cachedUv = ctx.distro === 'pip' ? '' : findUv()
   log.info('Storage backend is "' + backend + '"; installing ' + targets.join(', '))
   let allOk = true
   for (const reqName of targets) {
-    const step = installPlan(ctx, plan.python, reqName)
-    if (!step.ok) {
-      log.warn(step.status + ': ' + reqName + ' not found; skipping.')
-      allOk = false
-      continue
+    let reqOk = false
+    for (const mirrorItem of mirrors) {
+      const step = installPlan(ctx, plan.python, reqName, mirrorItem, cachedUv)
+      if (!step.ok) {
+        log.warn(step.status + ': ' + reqName + ' not found; skipping.')
+        break
+      }
+      log.info('Installing ' + reqName + ' into ' + pylibs + ' via ' + (step.mirrorLabel || 'default') + ' (' + step.label + ') ...')
+      let res
+      try {
+        res = run(step.cmd, step.args)
+      } catch (err) {
+        log.warn(step.label + ' launch failed: ' + (err && err.message ? err.message : String(err)))
+        continue
+      }
+      const output = ((res.stdout || '') + '\n' + (res.stderr || '')).trim()
+      if (res.error) {
+        log.warn(step.label + ' launch failed via ' + (step.mirrorLabel || 'default') + ': ' + res.error.message)
+        continue
+      }
+      if (res.status === 0) {
+        reqOk = true
+        break
+      }
+      log.warn(step.label + ' exited with code ' + res.status + ' via ' + (step.mirrorLabel || 'default') + '. Output:\n' + output.slice(-1500))
     }
-    log.info('Installing ' + reqName + ' into ' + pylibs + ' (using ' + step.label + ': ' + step.cmd + ') ...')
-    let res
-    try {
-      res = run(step.cmd, step.args)
-    } catch (err) {
-      log.warn(step.label + ' launch failed: ' + (err && err.message ? err.message : String(err)))
-      allOk = false
-      continue
-    }
-    const output = ((res.stdout || '') + '\n' + (res.stderr || '')).trim()
-    if (res.error) {
-      log.warn(step.label + ' launch failed: ' + res.error.message)
-      allOk = false
-      continue
-    }
-    if (res.status !== 0) {
-      log.warn(step.label + ' exited with code ' + res.status + '. Output:\n' + output.slice(-1500))
-      allOk = false
-      continue
-    }
+    if (!reqOk) allOk = false
   }
   const after = planInstall(ctx)
   if (after.ok) log.info('Python dependencies ready for the "' + backend + '" backend.')
@@ -428,33 +502,37 @@ function ensureDepsAsync(options = {}) {
   const onReady = typeof options.onReady === 'function' ? options.onReady : function () {}
   if (skip) {
     const ready = planInstall(ctx).ok
-    if (ready) onReady(true)
+    if (ready) onReady(true, { ok: true, error: '', mirror: '', outputTail: '' })
     return { status: ready ? 'ready' : 'skipped', backend, cancel: function () {} }
   }
   const plan = planInstall(ctx)
+  const missingFlat = Object.values(plan.missing || {}).flat()
   if (plan.status === 'missing-python') {
     log.warn('No Python found. Install Python 3.10+ or set MEM0_PYTHON; '
       + 'the memory service stays inactive until then.')
-    return { status: 'missing-python', backend, needed: [], cancel: function () {} }
+    return { status: 'missing-python', backend, needed: [], missing: missingFlat, cancel: function () {} }
   }
   if (plan.ok && !force) {
-    onReady(true)
-    return { status: 'ready', backend, needed: [], cancel: function () {} }
+    onReady(true, { ok: true, error: '', mirror: '', outputTail: '' })
+    return { status: 'ready', backend, needed: [], missing: [], cancel: function () {} }
   }
   const targets = force ? requirementsFor(backend) : plan.needed
   // Missing requirement manifests are a configuration problem, not a retry.
   for (const reqName of targets) {
     if (!existsSync(resolveReq(ctx.root, reqName))) {
       log.warn(reqName + ' not found; cannot install the "' + backend + '" dependencies.')
-      return { status: 'missing-req', backend, needed: targets, cancel: function () {} }
+      return { status: 'missing-req', backend, needed: targets, missing: missingFlat, cancel: function () {} }
     }
   }
-  const steps = targets.map((reqName) => installPlan(ctx, plan.python, reqName))
+  const mirrors = resolveMirrorChain({ mirror: ctx.mirror, indexUrl: ctx.indexUrl })
+  const cachedUv = ctx.distro === 'pip' ? '' : findUv()
 
   log.info('Installing ' + targets.join(', ') + ' for the "' + backend + '" backend into ' + pylibs + ' ...')
-  let index = 0
+  let reqIndex = 0
+  let mirrorIndex = 0
   let cancelled = false
   let output = ''
+  let lastError = ''
   let timedOut = false
   let timer = null
   const started = []
@@ -462,45 +540,59 @@ function ensureDepsAsync(options = {}) {
     status: 'installing',
     backend,
     needed: targets,
+    missing: missingFlat,
+    currentMirror: mirrors[0] ? mirrors[0].label : '',
+    error: '',
+    outputTail: '',
     pid: 0,
     cancel: function () {},
     onExit: null,
   }
 
   let settled = false
-  const finish = function (ok) {
+  const finish = function (ok, errText) {
     if (cancelled || settled) return
     settled = true
-    onReady(ok)
+    if (!ok && errText) state.error = errText
+    state.outputTail = output.trim().slice(-1000)
+    onReady(ok, { ok: Boolean(ok), error: state.error || '', mirror: state.currentMirror || '', outputTail: state.outputTail })
   }
 
   const startStep = function () {
     if (cancelled) return
-    if (index >= steps.length) {
+    if (reqIndex >= targets.length) {
       // Verify by import rather than trusting the installer's exit code.
       const after = planInstall(ctx)
       if (after.ok) log.info('Python dependencies ready for the "' + backend + '" backend.')
       else log.warn('Dependencies for "' + backend + '" are still missing: ' + JSON.stringify(after.missing || {}))
       state.status = after.ok ? 'ready' : 'failed'
-      finish(after.ok)
+      const missingDesc = after.ok ? '' : ('安装结束但模块仍无法导入：' + Object.values(after.missing || {}).flat().join(', '))
+      finish(after.ok, missingDesc)
       return
     }
-    const step = steps[index++]
+    const reqName = targets[reqIndex]
+    const mirrorItem = mirrors[mirrorIndex] || mirrors[0]
+    const step = installPlan(ctx, plan.python, reqName, mirrorItem, cachedUv)
+    state.currentMirror = step.mirrorLabel || ''
+    output = ''
+    log.info('Installing ' + reqName + ' via ' + (step.mirrorLabel || 'default') + ' (' + step.label + ') ...')
     let child = null
     try {
       child = spawn(step.cmd, step.args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     } catch (err) {
       log.warn(step.label + ' spawn failed: ' + (err && err.message ? err.message : String(err)))
       state.status = 'failed'
-      return finish(false)
+      return finish(false, '启动安装进程失败：' + (err && err.message ? err.message : String(err)))
     }
     started.push(child)
     state.pid = child.pid || 0
     timedOut = false
+    // Keep per-mirror timeout bounded so fallback mirrors get a chance promptly.
+    const perAttemptMs = mirrors.length > 1 ? (4 * 60 * 1000) : (8 * 60 * 1000)
     timer = setTimeout(function () {
       timedOut = true
       try { child.kill() } catch (error) { void error }
-    }, 10 * 60 * 1000)
+    }, perAttemptMs)
     if (typeof timer.unref === 'function') timer.unref()
     const collect = (chunk) => {
       output += String(chunk || '')
@@ -511,21 +603,29 @@ function ensureDepsAsync(options = {}) {
     child.on('error', function (err) {
       clearTimeout(timer)
       if (cancelled || settled) return
-      // A failed spawn also emits 'close'; mark the state here so callers do
-      // not observe 'installing' forever and never restart the step.
       state.status = 'failed'
       log.warn(step.label + ' failed: ' + (err && err.message ? err.message : String(err)))
-      finish(false)
+      finish(false, '安装进程异常：' + (err && err.message ? err.message : String(err)))
     })
     child.on('close', function (code) {
       clearTimeout(timer)
       if (cancelled || settled) return
       if (code !== 0) {
         const why = timedOut ? 'timed out' : 'exited with code ' + code
-        log.warn(step.label + ' ' + why + ' while installing ' + step.req + '. Output:\n' + output.trim().slice(-1500))
+        const brief = summarizeInstallError(output, timedOut, code)
+        lastError = (step.mirrorLabel ? ('[' + step.mirrorLabel + '] ') : '') + brief
+        log.warn(step.label + ' ' + why + ' via ' + (step.mirrorLabel || 'default') + ' while installing ' + step.req + '. Output:\n' + output.trim().slice(-1500))
+        if (mirrorIndex + 1 < mirrors.length) {
+          mirrorIndex += 1
+          log.info('Retrying ' + reqName + ' with fallback mirror: ' + mirrors[mirrorIndex].label)
+          return startStep()
+        }
         state.status = timedOut ? 'timeout' : 'failed'
-        return finish(false)
+        return finish(false, lastError)
       }
+      reqIndex += 1
+      // Keep mirrorIndex pinned to the mirror that just succeeded so subsequent
+      // manifests do not waste minutes re-trying an earlier broken mirror.
       startStep()
     })
   }
@@ -547,6 +647,10 @@ function ensureDepsAsync(options = {}) {
 module.exports = {
   ensureDeps,
   ensureDepsAsync,
+  PIP_MIRRORS,
+  resolveMirrorChain,
+  buildInstallCommand,
+  summarizeInstallError,
   resolveRoot,
   resolveReq,
   findPython,

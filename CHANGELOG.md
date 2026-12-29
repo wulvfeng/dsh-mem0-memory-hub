@@ -1,5 +1,19 @@
 # 更新日志
 
+## [0.6.5] - 2026-12-29
+
+### 修复与优化（国内 PyPI 镜像源与 mem0 依赖彻底隔离）
+
+- **内置国内 PyPI 镜像源与自动回退**（`plugin/setup.cjs`）：
+  - 默认 `auto` 模式按 **清华大学（TUNA） → 阿里云 → 官方 PyPI** 自动回退，另内置腾讯云、中科大、官方 PyPI 与自定义源（支持企业内网私服）；自动附加 `--timeout 30 --retries 2` 与 `--trusted-host`，多清单安装命中可用源后直接沿用避免重复超时。
+  - 新增 `summarizeInstallError()` 从真实 pip/uv 输出中提取明确报错原因，彻底消除不透明的 `dependency installation failed`。
+- **彻底隔离 `mem0` 可选依赖与默认 LLM Wiki 服务**（`plugin/index.js`）：
+  - 将 `mem0Deps` 与 `wiki` 启动状态拆分并加入 30 秒探针缓存；`mem0` 依赖未安装或安装失败绝不报错、绝不阻塞 LLM Wiki 面板与 `/storage` 接口（彻底修复 `读取存储状态失败：Python 依赖安装失败`）。
+  - 即使无网环境下 `zstandard` 安装失败，LLM Wiki 服务仍正常启动并允许在设置中切换镜像源后重试。
+  - 新增 `GET /mem0/api/deps/status`、`POST /mem0/api/deps/install` 及 `settings.json` 的 `pipMirror` / `pipIndexUrl` 持久化。
+- **切换 `mem0` 时的引导安装与失败回守体验**（`plugin/client.cjs`）：
+  - 设置页「存储与依赖」新增「Python 镜像源（PyPI）」配置卡；切到 `mem0` 向量库前若缺少依赖则停留在 LLM Wiki 并弹出引导卡片（可选国内源、实时显示安装进度与当前镜像）；若因网络失败则保持在 LLM Wiki 并支持一键换源重试，仅在依赖安装成功且通过向量化前置检查后才会最终切换。
+
 ## [0.6.4] - 2026-12-29
 
 ### 优化（知识图谱关系连线与点击展开展示）

@@ -410,32 +410,136 @@ export function apply(ctx, config = {}) {
 
   let depTask = { status: 'idle', cancel: function () {} }
   let depStatus = { status: 'idle', backend: '', needed: [], error: '' }
+  let mem0DepTask = { status: 'idle', currentMirror: '', cancel: function () {} }
+  let mem0Deps = { ready: false, status: 'idle', needed: [], missing: [], currentMirror: '', error: '', outputTail: '' }
+  let mem0ProbeCache = { at: 0, value: null }
+  const MEM0_PROBE_TTL_MS = 30000
+  const globalSettingsFile = join(home, 'mem0', 'settings.json')
+
+  function readPipMirrorConfig() {
+    let raw = {}
+    try {
+      const parsed = JSON.parse(readFileSync(globalSettingsFile, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed
+    } catch (error) { void error }
+    const mirror = String(raw.pipMirror || config.pipMirror || 'auto').trim() || 'auto'
+    const indexUrl = String(raw.pipIndexUrl || config.pipIndexUrl || '').trim()
+    return { mirror, indexUrl }
+  }
+
+  function probeMem0Deps(forceFresh) {
+    if (mem0Deps.status === 'installing') {
+      return Object.assign({}, mem0Deps, {
+        currentMirror: mem0DepTask.currentMirror || mem0Deps.currentMirror || '',
+      })
+    }
+    if (!forceFresh && mem0ProbeCache.value && (Date.now() - mem0ProbeCache.at) < MEM0_PROBE_TTL_MS) {
+      return Object.assign({}, mem0ProbeCache.value)
+    }
+    const plan = setup.planInstall({ root, home, dataDir, pylibs: join(root, 'pylibs'), backend: 'mem0', python: pythonPath })
+    const missingList = Object.values(plan.missing || {}).flat()
+    if (plan.ok) {
+      mem0Deps = { ready: true, status: 'ready', needed: [], missing: [], currentMirror: mem0Deps.currentMirror || '', error: '', outputTail: '' }
+      mem0ProbeCache = { at: Date.now(), value: Object.assign({}, mem0Deps) }
+      return Object.assign({}, mem0Deps)
+    }
+    const keepFailed = mem0Deps.status === 'failed' || mem0Deps.status === 'timeout'
+    const snapshot = {
+      ready: false,
+      status: plan.status === 'missing-python' ? 'missing-python' : (keepFailed ? mem0Deps.status : 'idle'),
+      needed: plan.needed || [],
+      missing: missingList,
+      currentMirror: mem0Deps.currentMirror || '',
+      error: keepFailed ? (mem0Deps.error || '') : '',
+      outputTail: keepFailed ? (mem0Deps.outputTail || '') : '',
+    }
+    mem0ProbeCache = { at: Date.now(), value: Object.assign({}, snapshot) }
+    return snapshot
+  }
+
+  function beginMem0Deps(overrideMirror, overrideIndexUrl, onReady) {
+    if (mem0Deps.status === 'installing') return mem0DepTask
+    mem0ProbeCache = { at: 0, value: null }
+    const savedMirror = readPipMirrorConfig()
+    const mirror = overrideMirror !== undefined ? String(overrideMirror || 'auto') : savedMirror.mirror
+    const indexUrl = overrideIndexUrl !== undefined ? String(overrideIndexUrl || '').trim() : savedMirror.indexUrl
+    let settledSync = false
+    mem0DepTask = setup.ensureDepsAsync({
+      root,
+      home,
+      dataDir,
+      backend: 'mem0',
+      python: pythonPath,
+      mirror,
+      indexUrl,
+      logger: ctx.logger,
+      onReady: function (ok, detail) {
+        settledSync = true
+        mem0ProbeCache = { at: 0, value: null }
+        const info = detail && typeof detail === 'object' ? detail : {}
+        mem0Deps = {
+          ready: Boolean(ok),
+          status: ok ? 'ready' : (mem0DepTask.status === 'timeout' ? 'timeout' : 'failed'),
+          needed: ok ? [] : (mem0Deps.needed || []),
+          missing: ok ? [] : (mem0Deps.missing || []),
+          currentMirror: info.mirror || mem0DepTask.currentMirror || '',
+          error: ok ? '' : (info.error || 'mem0 依赖安装失败，请切换国内镜像源后重试'),
+          outputTail: ok ? '' : (info.outputTail || ''),
+        }
+        if (typeof onReady === 'function') onReady(ok, info)
+      },
+    })
+    if (!settledSync) {
+      mem0Deps = {
+        ready: mem0DepTask.status === 'ready',
+        status: mem0DepTask.status,
+        needed: mem0DepTask.needed || [],
+        missing: Array.isArray(mem0DepTask.missing) ? mem0DepTask.missing : [],
+        currentMirror: mem0DepTask.currentMirror || '',
+        error: mem0DepTask.status === 'missing-python' ? '未找到可用的 Python 3.10+ 解释器' : (mem0DepTask.status === 'missing-req' ? '缺少 requirements-mem0.txt 依赖清单' : (mem0DepTask.status === 'skipped' ? '当前环境设置了 MEM0_SKIP_SETUP=1，已跳过自动安装' : '')),
+        outputTail: '',
+      }
+    }
+    return mem0DepTask
+  }
+
   function beginDeps(targetBackend, onReady) {
+    if (depStatus.status === 'installing' && depStatus.backend === targetBackend) return depTask
+    const savedMirror = readPipMirrorConfig()
     depTask = setup.ensureDepsAsync({
       root,
       home,
       dataDir,
       backend: targetBackend,
       python: pythonPath,
+      mirror: savedMirror.mirror,
+      indexUrl: savedMirror.indexUrl,
       logger: ctx.logger,
-      onReady: function (ok) {
+      onReady: function (ok, detail) {
+        const info = detail && typeof detail === 'object' ? detail : {}
         installingDeps = false
         depStatus = Object.assign({}, depStatus, {
           status: ok ? 'ready' : 'failed',
           backend: targetBackend,
-          error: ok ? '' : (depStatus.error || 'dependency installation failed'),
+          currentMirror: info.mirror || depTask.currentMirror || '',
+          error: ok ? '' : (info.error || depStatus.error || '依赖安装失败，可在设置中切换国内镜像源重试'),
         })
-        if (ok) startService()
-        if (typeof onReady === 'function') onReady(ok)
+        // Wiki backend uses pure stdlib for storage/panel; even if optional
+        // zstandard pip install failed on a restricted network, still start
+        // the service so the panel and mirror settings stay accessible.
+        if (ok || targetBackend === 'wiki') startService()
+        if (typeof onReady === 'function') onReady(ok, info)
       },
     })
     depStatus = {
       status: depTask.status,
       backend: targetBackend,
       needed: depTask.needed || [],
+      currentMirror: depTask.currentMirror || '',
       error: '',
     }
-    installingDeps = depTask.status === 'installing'
+    installingDeps = depTask.status === 'installing' && targetBackend === 'mem0'
+    if (targetBackend === 'wiki' && depTask.status === 'installing') startService()
     return depTask
   }
   try {
@@ -447,6 +551,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(function () {
     return function () {
       try { depTask.cancel() } catch (error) { void error }
+      try { mem0DepTask.cancel() } catch (error) { void error }
       try { if (mem0Child) mem0Child.kill() } catch (error) { void error }
       // Do not leave a port file pointing at the child we are tearing down.
       invalidatePort()
@@ -504,7 +609,7 @@ export function apply(ctx, config = {}) {
     if (!existsSync(serverPath)) {
       return '未找到后端服务脚本：' + serverPath
     }
-    if (depStatus.status === 'failed') {
+    if (depStatus.status === 'failed' && depStatus.backend === 'mem0') {
       return 'Python 依赖安装失败：' + (depStatus.error || '请查看 plugin.log')
     }
     return ''
@@ -717,6 +822,8 @@ export function apply(ctx, config = {}) {
       preStepRecall: raw.preStepRecall !== false,
       wikiDistill: raw.wikiDistill !== false,
       wikiReconcile: raw.wikiReconcile !== false,
+      pipMirror: String(raw.pipMirror || config.pipMirror || 'auto').trim() || 'auto',
+      pipIndexUrl: String(raw.pipIndexUrl || config.pipIndexUrl || '').trim(),
     })
   }
 
@@ -1802,12 +1909,15 @@ export function apply(ctx, config = {}) {
                 preStepRecall: settings.preStepRecall !== false,
                 wikiDistill: settings.wikiDistill !== false,
                 wikiReconcile: settings.wikiReconcile !== false,
+                pipMirror: settings.pipMirror,
+                pipIndexUrl: settings.pipIndexUrl,
               })
             }
             const body = await readBody(req)
             if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             const hasGlobalField = body.policy !== undefined || body.autoAgentNote !== undefined
               || body.autoInject !== undefined || body.preStepRecall !== undefined || body.wikiDistill !== undefined || body.wikiReconcile !== undefined
+              || body.pipMirror !== undefined || body.pipIndexUrl !== undefined
             if (hasGlobalField) {
               if (body.policy !== undefined && !['delete', 'delete-all', 'promote', 'keep'].includes(String(body.policy))) {
                 return send(res, 400, { ok: false, error: 'bad policy' })
@@ -1820,6 +1930,19 @@ export function apply(ctx, config = {}) {
                   return send(res, 400, { ok: false, error: 'bad ' + key })
                 }
               }
+              if (body.pipMirror !== undefined) {
+                const m = String(body.pipMirror || '').trim().toLowerCase()
+                const allowedMirrors = setup.PIP_MIRRORS.map(function (it) { return it.id })
+                if (!allowedMirrors.includes(m)) {
+                  return send(res, 400, { ok: false, error: 'bad pipMirror' })
+                }
+              }
+              if (body.pipIndexUrl !== undefined) {
+                const u = String(body.pipIndexUrl || '').trim()
+                if (u && !/^https?:\/\//i.test(u)) {
+                  return send(res, 400, { ok: false, error: 'pipIndexUrl must start with http:// or https://' })
+                }
+              }
               const settings = readSettings()
               if (body.policy !== undefined) settings.onSessionDelete = body.policy
               if (body.autoAgentNote !== undefined) settings.autoAgentNote = body.autoAgentNote === true
@@ -1827,6 +1950,9 @@ export function apply(ctx, config = {}) {
               if (body.preStepRecall !== undefined) settings.preStepRecall = body.preStepRecall
               if (body.wikiDistill !== undefined) settings.wikiDistill = body.wikiDistill
               if (body.wikiReconcile !== undefined) settings.wikiReconcile = body.wikiReconcile
+              if (body.pipMirror !== undefined) settings.pipMirror = String(body.pipMirror || 'auto').trim().toLowerCase() || 'auto'
+              if (body.pipIndexUrl !== undefined) settings.pipIndexUrl = String(body.pipIndexUrl || '').trim()
+              else if (body.pipMirror !== undefined && settings.pipMirror !== 'custom') settings.pipIndexUrl = ''
               const ok = writeJson(globalSettingsPath, settings)
               return send(res, ok ? 200 : 500, {
                 ok: ok,
@@ -1836,6 +1962,8 @@ export function apply(ctx, config = {}) {
                 preStepRecall: settings.preStepRecall !== false,
                 wikiDistill: settings.wikiDistill !== false,
                 wikiReconcile: settings.wikiReconcile !== false,
+                pipMirror: settings.pipMirror,
+                pipIndexUrl: settings.pipIndexUrl,
               })
             }
             if (!body.session) return send(res, 400, { ok: false, error: 'session required' })
@@ -2067,28 +2195,29 @@ export function apply(ctx, config = {}) {
                   if (plan.status === 'missing-python') {
                     return send(res, 409, {
                       ok: false,
+                      code: 'missing_python',
                       error: 'mem0 后端需要 Python 3.10+，当前没有可用的解释器',
                       needed: [], status: 'missing-python',
                     })
                   }
-                  if (installingDeps) {
+                  if (mem0Deps.status === 'installing') {
                     return send(res, 409, {
                       ok: false,
-                      error: '正在安装 mem0 依赖，请稍候再切换',
+                      code: 'mem0_deps_installing',
+                      error: '正在安装 mem0 依赖，请等待安装完成后再切换',
                       needed: plan.needed, status: 'installing',
+                      mem0Deps: probeMem0Deps(),
                     })
                   }
-                  // Kick off the install and tell the panel exactly what and why.
-                  beginDeps('mem0')
+                  const missingList = Object.values(plan.missing || {}).flat()
                   return send(res, 409, {
                     ok: false,
-                    error: 'mem0 后端需要额外依赖，正在后台安装：'
-                      + Object.values(plan.missing || {}).flat().join(', ')
-                      + '。安装完成后再次切换即可。',
+                    code: 'mem0_deps_missing',
+                    error: '切换到 mem0 向量库前需要先安装 Python 依赖（' + missingList.join(', ') + '）。',
                     needed: plan.needed,
                     missing: plan.missing || {},
-                    status: 'installing',
-                    deps: depStatus,
+                    status: 'missing',
+                    mem0Deps: probeMem0Deps(),
                   })
                 }
               }
@@ -2111,7 +2240,63 @@ export function apply(ctx, config = {}) {
             const payload = data || { ok: false, error: unavailable || 'storage unavailable' }
             payload.deps = depStatus
             payload.installing = installingDeps
+            payload.mem0Deps = probeMem0Deps()
+            const mirrorCfg = readPipMirrorConfig()
+            payload.pipMirror = mirrorCfg.mirror
+            payload.pipIndexUrl = mirrorCfg.indexUrl
+            payload.mirrors = setup.PIP_MIRRORS
             return send(res, data ? 200 : 502, payload)
+          }
+          if (path === '/deps/status') {
+            const fresh = url.searchParams.get('fresh') === '1'
+            const mirrorCfg = readPipMirrorConfig()
+            return send(res, 200, {
+              ok: true,
+              mem0: probeMem0Deps(fresh),
+              wiki: depStatus,
+              pipMirror: mirrorCfg.mirror,
+              pipIndexUrl: mirrorCfg.indexUrl,
+              mirrors: setup.PIP_MIRRORS,
+            })
+          }
+          if (path === '/deps/install' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const targetBackend = String(body.backend || 'mem0').toLowerCase()
+            if (targetBackend !== 'mem0' && targetBackend !== 'wiki') {
+              return send(res, 400, { ok: false, error: 'backend must be wiki or mem0' })
+            }
+            const mirror = body.mirror !== undefined ? String(body.mirror || 'auto').trim().toLowerCase() : undefined
+            const indexUrl = body.indexUrl !== undefined ? String(body.indexUrl || '').trim() : undefined
+            if (mirror !== undefined) {
+              const allowedMirrors = setup.PIP_MIRRORS.map(function (it) { return it.id })
+              if (!allowedMirrors.includes(mirror)) return send(res, 400, { ok: false, error: 'bad mirror' })
+            }
+            if (indexUrl !== undefined && indexUrl && !/^https?:\/\//i.test(indexUrl)) {
+              return send(res, 400, { ok: false, error: 'indexUrl must start with http:// or https://' })
+            }
+            if (mirror !== undefined || indexUrl !== undefined) {
+              const settings = readSettings()
+              if (mirror !== undefined) settings.pipMirror = mirror || 'auto'
+              if (indexUrl !== undefined) settings.pipIndexUrl = indexUrl
+              else if (mirror !== undefined && settings.pipMirror !== 'custom') settings.pipIndexUrl = ''
+              writeJson(globalSettingsPath, settings)
+            }
+            const mirrorCfg = readPipMirrorConfig()
+            if (targetBackend === 'mem0') {
+              beginMem0Deps(mirrorCfg.mirror, mirrorCfg.indexUrl)
+              return send(res, 200, {
+                ok: true,
+                backend: 'mem0',
+                mem0: Object.assign({}, mem0Deps),
+                pipMirror: mirrorCfg.mirror,
+                pipIndexUrl: mirrorCfg.indexUrl,
+              })
+            }
+            beginDeps('wiki')
+            return send(res, 200, {
+              ok: true, backend: 'wiki', wiki: depStatus, pipMirror: mirrorCfg.mirror, pipIndexUrl: mirrorCfg.indexUrl,
+            })
           }
           if (path === '/migrate' && req.method === 'POST') {
             const body = await readBody(req)

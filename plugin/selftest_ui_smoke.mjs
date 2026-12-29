@@ -225,8 +225,10 @@ const harness = createReactHarness()
 const requests = []
 const apiState = {
   settings: { ok: true, policy: 'delete', autoAgentNote: false, autoInject: true, preStepRecall: true, wikiDistill: true, sessions: {} },
-  storage: { ok: true, backend: 'wiki', vault: 'C:\\mock\\data\\wiki', hybridVector: false, migration: { migrated: 0 } },
+  storage: { ok: true, backend: 'wiki', vault: 'C:\\mock\\data\\wiki', hybridVector: false, migration: { migrated: 0 }, pipMirror: 'auto', pipIndexUrl: '', mem0Deps: { ready: false, status: 'idle', missing: ['mem0', 'qdrant_client', 'openai'], error: '' } },
   embedReady: false,
+  mem0DepsReady: false,
+  mem0InstallFail: false,
   graphConfig: { layout: 'force', limit: 120, hops: 2, showOrphans: true, edges: { links: true, tags: true, hierarchy: true, similar: false } },
 }
 
@@ -250,6 +252,28 @@ globalThis.fetch = async (url, init = {}) => {
     return reply(Object.assign({ ok: true }, apiState.settings))
   }
   if (path === '/storage' && method === 'GET') return reply(apiState.storage)
+  if (path.startsWith('/deps/status')) {
+    return reply({
+      ok: true,
+      pipMirror: apiState.storage.pipMirror || 'auto',
+      pipIndexUrl: apiState.storage.pipIndexUrl || '',
+      mem0: apiState.mem0DepsReady
+        ? { ready: true, status: 'ready', missing: [], error: '' }
+        : (apiState.mem0InstallFail
+            ? { ready: false, status: 'failed', missing: ['mem0', 'qdrant_client'], error: '[清华大学镜像源] ReadTimeoutError' }
+            : { ready: false, status: 'idle', missing: ['mem0', 'qdrant_client', 'openai'], error: '' }),
+    })
+  }
+  if (path === '/deps/install' && method === 'POST') {
+    if (body && body.mirror) apiState.storage.pipMirror = body.mirror
+    if (apiState.mem0InstallFail) {
+      apiState.mem0DepsReady = false
+      return reply({ ok: true, backend: 'mem0', mem0: { ready: false, status: 'failed', missing: ['mem0'], error: '[清华大学镜像源] ReadTimeoutError' } })
+    }
+    apiState.mem0DepsReady = true
+    apiState.storage.mem0Deps = { ready: true, status: 'ready', missing: [], error: '' }
+    return reply({ ok: true, backend: 'mem0', mem0: { ready: true, status: 'ready', missing: [], error: '' } })
+  }
   if (path === '/storage' && method === 'POST') {
     if (apiState.storageSwitchDelayMs > 0 && body.backend) {
       await new Promise((r) => setTimeout(r, apiState.storageSwitchDelayMs))
@@ -526,6 +550,8 @@ try {
   storageTabBtn.props.onClick()
   await flush(20)
   check('Storage tab displays hybridVector switch label', textOf(harness.tree()).includes('混合向量检索'))
+  check('LLM Wiki shows no error banner when optional mem0 deps are missing and shows China mirror card',
+    textOf(harness.tree()).includes('Python 镜像源（PyPI）') && !textOf(harness.tree()).includes('Python 依赖安装失败'))
   check('LLM Wiki backend exposes 手动配置 button for embedding',
     findAll(harness.tree(), (n) => n.type === 'button' && (textOf(n) === '手动配置' || textOf(n) === '收起')).length >= 1)
   const hybridSwitch = findAll(harness.tree(), (n) => n.type === 'button' && n.props.role === 'switch')[0]
@@ -544,6 +570,36 @@ try {
   const mem0SwitchBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('mem0 向量库'))[0]
   check('Storage tab renders sliding segmented thumb and mem0 switch button',
     Boolean(mem0SwitchBtn) && findAll(harness.tree(), (n) => n.props && n.props.className === 'mem0-seg-thumb').length === 1)
+  // Step A: mem0 deps missing -> prompts user to install with domestic mirror, does NOT switch away from wiki
+  mem0SwitchBtn.props.onClick()
+  await flush(25)
+  check('Switching to mem0 without mem0 deps opens install prompt and stays on wiki',
+    !requests.some((r) => r.method === 'POST' && r.path === '/storage' && r.body && r.body.backend === 'mem0')
+      && textOf(harness.tree()).includes('切换到 mem0 向量库前需安装可选依赖')
+      && textOf(harness.tree()).includes('开始安装并切换'))
+  // Step B: simulated network install failure keeps wiki active and offers mirror retry
+  apiState.mem0InstallFail = true
+  const startInstBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('开始安装并切换'))[0]
+  startInstBtn.props.onClick()
+  await flush(25)
+  check('Failed mem0 dep install keeps wiki active and shows retry button + error reason',
+    apiState.storage.backend === 'wiki'
+      && textOf(harness.tree()).includes('mem0 依赖安装未成功，仍保持在 LLM Wiki 后端')
+      && textOf(harness.tree()).includes('ReadTimeoutError')
+      && textOf(harness.tree()).includes('换源重试安装'))
+  // Step C: retry install succeeds -> proceeds to embedding preflight (blocked while embedReady=false)
+  apiState.mem0InstallFail = false
+  requests.length = 0
+  const retryInstBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('换源重试安装'))[0]
+  retryInstBtn.props.onClick()
+  await flush(35)
+  check('Successful mem0 dep install proceeds to embedding preflight check',
+    requests.some((r) => r.method === 'POST' && r.path === '/deps/install')
+      && requests.some((r) => r.method === 'GET' && r.path === '/embed/status?probe=1')
+      && !requests.some((r) => r.method === 'POST' && r.path === '/storage' && r.body && r.body.backend === 'mem0')
+      && textOf(harness.tree()).includes('切换到 mem0 向量库前，请先在下方'))
+  // Step D: verify explicit click while deps ready & embed still unready also stays blocked
+  requests.length = 0
   mem0SwitchBtn.props.onClick()
   await flush(30)
   check('Switching to mem0 is blocked when embedding is not configured and stays on wiki',

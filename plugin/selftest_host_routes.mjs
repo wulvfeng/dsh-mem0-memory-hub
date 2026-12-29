@@ -105,6 +105,7 @@ try {
     ['POST', '/assistant/persona'], ['POST', '/assistant/config'], ['POST', '/assistant/scan'],
     ['POST', '/assistant/reports/read'], ['POST', '/assistant/reports/delete'], ['POST', '/assistant/reports/promote'],
     ['POST', '/assistant/chat'], ['POST', '/assistant/chat/clear'],
+    ['POST', '/deps/install'],
   ]
   const crossOrigin = await call('POST', '/delete', {
     headers: { origin: 'https://evil.example.com', 'content-type': 'application/json' },
@@ -307,6 +308,29 @@ try {
     body: JSON.stringify({ question: '   ' }),
   })
   check('POST /assistant/chat rejects empty question with 400', emptyChat.status === 400, emptyChat)
+
+  // --- pip mirror settings & isolated /deps endpoints ---------------------
+  const depsStatus = await call('GET', '/deps/status')
+  check('GET /deps/status reports mem0 dep snapshot and China mirrors cleanly',
+    depsStatus.status === 200 && depsStatus.doc && depsStatus.doc.ok === true
+      && depsStatus.doc.pipMirror === 'auto' && Array.isArray(depsStatus.doc.mirrors) && depsStatus.doc.mirrors.length >= 5
+      && depsStatus.doc.mem0 && depsStatus.doc.mem0.ready === false && !depsStatus.doc.mem0.error,
+    depsStatus)
+  const saveMirror = await call('POST', '/settings', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pipMirror: 'tsinghua', pipIndexUrl: '' }),
+  })
+  check('POST /settings persists pipMirror preference', saveMirror.status === 200 && saveMirror.doc && saveMirror.doc.pipMirror === 'tsinghua', saveMirror)
+  const badMirrorUrl = await call('POST', '/settings', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pipMirror: 'custom', pipIndexUrl: 'ftp://evil.example/simple' }),
+  })
+  check('POST /settings rejects non-http(s) pipIndexUrl with 400', badMirrorUrl.status === 400, badMirrorUrl)
+  const badInstallMirror = await call('POST', '/deps/install', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ backend: 'mem0', mirror: 'unknown-mirror' }),
+  })
+  check('POST /deps/install rejects unknown mirror with 400', badInstallMirror.status === 400, badInstallMirror)
 } finally {
   for (const dispose of cleanups.reverse()) {
     try { dispose() } catch (error) { void error }

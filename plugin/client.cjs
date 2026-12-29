@@ -286,6 +286,7 @@ const ICONS = {
   book: ['M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16.5H6.5A2.5 2.5 0 0 0 4 21z', 'M4 5.5V21', 'M8 7h8', 'M8 11h6'],
   code: ['M8.5 7L3.5 12l5 5', 'M15.5 7l5 5-5 5', 'M13.5 5l-3 14'],
   shield: ['M12 3l7 3v5c0 4.8-3 8.5-7 10-4-1.5-7-5.2-7-10V6l7-3z', 'M9.5 12.2l1.8 1.8 3.7-3.8'],
+  download: ['M12 4v11', 'M7 11l5 5 5-5', 'M5 19h14'],
 }
 
 function Icon(props) {
@@ -2909,6 +2910,14 @@ function Settings(props) {
   const [switching, setSwitching] = useState(false)
   const [switchingTarget, setSwitchingTarget] = useState('')
   const [switchToast, setSwitchToast] = useState(null)
+  const [mem0Deps, setMem0Deps] = useState(null)
+  const [mem0InstallPrompt, setMem0InstallPrompt] = useState(false)
+  const [pipMirror, setPipMirror] = useState('auto')
+  const [pipIndexUrl, setPipIndexUrl] = useState('')
+  const [pipMirrorMsg, setPipMirrorMsg] = useState('')
+  const [pipMirrorBusy, setPipMirrorBusy] = useState(false)
+  const autoSwitchAfterInstall = useRef(false)
+  const pipMirrorTouched = useRef(false)
   const [graphCfg, setGraphCfg] = useState(function () { return normalizeGraphConfig(DEFAULT_GRAPH_CONFIG) })
   const [graphCfgMsg, setGraphCfgMsg] = useState('')
   const deletedMemories = useRef(new Set())
@@ -2967,7 +2976,15 @@ function Settings(props) {
     const seq = ++storageSeq.current
     get('/storage').then(function (res) {
       if (seq !== storageSeq.current) return
-      if (res && res.ok) { setStorage(res); return }
+      if (res && res.ok) {
+        setStorage(res)
+        if (res.mem0Deps) setMem0Deps(res.mem0Deps)
+        if (!pipMirrorTouched.current) {
+          if (res.pipMirror) setPipMirror(res.pipMirror)
+          if (res.pipIndexUrl !== undefined) setPipIndexUrl(res.pipIndexUrl || '')
+        }
+        return
+      }
       setActionError('读取存储状态失败：' + errorText(res, '请稍后重试'))
     })
   }, [])
@@ -3002,6 +3019,11 @@ function Settings(props) {
         setSwitchingTarget('')
         if (!res || !res.ok) {
           setStorageMsg('')
+          if (res && (res.code === 'mem0_deps_missing' || res.code === 'mem0_deps_installing')) {
+            if (res.mem0Deps) setMem0Deps(res.mem0Deps)
+            setMem0InstallPrompt(true)
+            return
+          }
           if (res && res.code === 'embedding_required') {
             if (res.embed) setEmbed(res.embed)
             setShowEmbedForm(true)
@@ -3014,6 +3036,7 @@ function Settings(props) {
         // path and dependency status come from GET /storage. Merging instead of
         // replacing kept the old fields visible until the refresh lands.
         setStorage(function (prev) { return Object.assign({}, prev || {}, res) })
+        setMem0InstallPrompt(false)
         const isWiki = backend === 'wiki'
         const nowTs = Date.now()
         setStorageMsg(isWiki ? '切换 Markdown LLM Wiki 后端成功' : '切换 mem0 向量库后端成功（无图谱/百科视图）')
@@ -3036,27 +3059,116 @@ function Settings(props) {
       })
     }
     if (backend === 'mem0') {
-      setStorageMsg('正在检查向量化（Embedding）前置条件…')
-      get('/embed/status?probe=1').then(function (probe) {
-        if (probe) {
-          setEmbed(probe)
-          if (probe.saved && probe.saved.baseUrl) setEmbedBase(probe.saved.baseUrl)
-          if (probe.saved && probe.saved.model) setEmbedModel(probe.saved.model)
+      setStorageMsg('正在检查 mem0 依赖与向量化前置条件…')
+      get('/deps/status?fresh=1').then(function (depsRes) {
+        if (depsRes && depsRes.ok && depsRes.mem0) {
+          setMem0Deps(depsRes.mem0)
+          if (!depsRes.mem0.ready) {
+            setSwitching(false)
+            setSwitchingTarget('')
+            setStorageMsg('')
+            setMem0InstallPrompt(true)
+            return
+          }
         }
-        if (!probe || !probe.ok) {
-          setSwitching(false)
-          setSwitchingTarget('')
-          setStorageMsg('')
-          setShowEmbedForm(true)
-          setActionError('切换到 mem0 向量库前，请先在下方「向量化（Embedding）」中配置并检测通过可用的接口。')
-          return
-        }
-        doSwitch()
+        setStorageMsg('正在检查向量化（Embedding）前置条件…')
+        get('/embed/status?probe=1').then(function (probe) {
+          if (probe) {
+            setEmbed(probe)
+            if (probe.saved && probe.saved.baseUrl) setEmbedBase(probe.saved.baseUrl)
+            if (probe.saved && probe.saved.model) setEmbedModel(probe.saved.model)
+          }
+          if (!probe || !probe.ok) {
+            setSwitching(false)
+            setSwitchingTarget('')
+            setStorageMsg('')
+            setShowEmbedForm(true)
+            setActionError('切换到 mem0 向量库前，请先在下方「向量化（Embedding）」中配置并检测通过可用的接口。')
+            return
+          }
+          doSwitch()
+        })
       })
       return
     }
     doSwitch()
   }, [switching, storage, loadStorage, loadEmbed])
+
+  const savePipMirror = useCallback(function (nextMirror, nextUrl) {
+    const mirrorVal = String(nextMirror !== undefined ? nextMirror : pipMirror || 'auto').trim()
+    const urlVal = mirrorVal === 'custom' ? String(nextUrl !== undefined ? nextUrl : pipIndexUrl || '').trim() : ''
+    if (mirrorVal === 'custom' && !/^https?:\/\//i.test(urlVal)) {
+      setPipMirrorMsg('自定义镜像源地址必须以 http:// 或 https:// 开头')
+      return
+    }
+    setPipMirrorBusy(true)
+    setPipMirrorMsg('保存中…')
+    post('/settings', { pipMirror: mirrorVal, pipIndexUrl: urlVal }).then(function (res) {
+      setPipMirrorBusy(false)
+      if (!res || !res.ok) {
+        setPipMirrorMsg('保存失败：' + errorText(res, '请稍后重试'))
+        return
+      }
+      setPipMirrorMsg('已保存镜像源配置')
+      loadStorage()
+    })
+  }, [pipMirror, pipIndexUrl, loadStorage])
+
+  const startMem0Install = useCallback(function () {
+    const urlVal = pipMirror === 'custom' ? pipIndexUrl.trim() : ''
+    if (pipMirror === 'custom' && !/^https?:\/\//i.test(urlVal)) {
+      setPipMirrorMsg('自定义镜像源地址必须以 http:// 或 https:// 开头')
+      return
+    }
+    autoSwitchAfterInstall.current = true
+    setActionError('')
+    setPipMirrorMsg('')
+    setMem0Deps(function (prev) {
+      return Object.assign({}, prev || {}, { ready: false, status: 'installing', error: '' })
+    })
+    post('/deps/install', { backend: 'mem0', mirror: pipMirror, indexUrl: urlVal }).then(function (res) {
+      if (!res || !res.ok) {
+        autoSwitchAfterInstall.current = false
+        setMem0Deps(function (prev) {
+          return Object.assign({}, prev || {}, { ready: false, status: 'failed', error: errorText(res, '启动安装失败') })
+        })
+        return
+      }
+      if (res.mem0) {
+        setMem0Deps(res.mem0)
+        if (res.mem0.ready) {
+          autoSwitchAfterInstall.current = false
+          setMem0InstallPrompt(false)
+          switchStorage('mem0')
+        } else if (res.mem0.status !== 'installing') {
+          autoSwitchAfterInstall.current = false
+        }
+      }
+    })
+  }, [pipMirror, pipIndexUrl, switchStorage])
+
+  useEffect(function () {
+    if (!mem0Deps || mem0Deps.status !== 'installing') return undefined
+    let stopped = false
+    const poll = function () {
+      get('/deps/status').then(function (res) {
+        if (stopped || !res || !res.ok || !res.mem0) return
+        setMem0Deps(res.mem0)
+        if (res.mem0.ready) {
+          if (autoSwitchAfterInstall.current) {
+            autoSwitchAfterInstall.current = false
+            setMem0InstallPrompt(false)
+            switchStorage('mem0')
+          }
+          loadStorage()
+        } else if (res.mem0.status === 'failed' || res.mem0.status === 'timeout') {
+          autoSwitchAfterInstall.current = false
+        }
+      })
+    }
+    const timer = setInterval(poll, 2000)
+    return function () { stopped = true; clearInterval(timer) }
+  }, [mem0Deps && mem0Deps.status, switchStorage, loadStorage])
 
   const runMigrate = useCallback(function () {
     setMigrating(true)
@@ -4104,6 +4216,64 @@ function Settings(props) {
               '正在切换至 ' + (switchingTarget === 'wiki' ? 'Markdown LLM Wiki' : 'mem0 向量库') + '…'),
             h('div', { className: 'mem0-progress-track' }, h('div', { className: 'mem0-progress-bar' })))
         : null,
+      (mem0InstallPrompt || (mem0Deps && mem0Deps.status === 'installing'))
+        ? (function () {
+            const mStatus = (mem0Deps && mem0Deps.status) || 'idle'
+            const isInstalling = mStatus === 'installing'
+            const isFailed = mStatus === 'failed' || mStatus === 'timeout' || mStatus === 'missing-python' || mStatus === 'missing-req' || mStatus === 'skipped'
+            const missingArr = (mem0Deps && Array.isArray(mem0Deps.missing) && mem0Deps.missing.length) ? mem0Deps.missing : ['mem0', 'qdrant_client', 'openai']
+            const mirrorOptions = (storage && Array.isArray(storage.mirrors) && storage.mirrors.length)
+              ? storage.mirrors
+              : [
+                  { id: 'auto', label: '自动（国内源优先：清华 → 阿里云 → PyPI）' },
+                  { id: 'tsinghua', label: '清华大学镜像源（TUNA）' },
+                  { id: 'aliyun', label: '阿里云镜像源' },
+                  { id: 'tencent', label: '腾讯云镜像源' },
+                  { id: 'ustc', label: '中科大镜像源（USTC）' },
+                  { id: 'pypi', label: '官方 PyPI' },
+                  { id: 'custom', label: '自定义镜像源' },
+                ]
+            return h('div', {
+              className: 'mem0-switch-fx',
+              role: 'status',
+              style: {
+                padding: '11px 12px', borderRadius: '10px',
+                border: '1px solid ' + (isFailed ? T.dangerLine : T.accentLine),
+                background: isFailed ? T.dangerSoft : T.accentSoft,
+                display: 'flex', flexDirection: 'column', gap: '8px',
+              },
+            },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', fontSize: '12px', fontWeight: 640, color: T.text } },
+                isInstalling ? h('span', { className: 'mem0-spin', style: { display: 'inline-flex', color: T.accent } }, h(Icon, { name: 'rotate', size: 13 })) : h(Icon, { name: isFailed ? 'alert' : 'download', size: 13, style: { color: isFailed ? T.danger : T.accent } }),
+                h('span', { style: { flex: 1 } }, isInstalling ? '正在安装 mem0 向量库依赖（不影响当前 LLM Wiki 使用）…' : (isFailed ? 'mem0 依赖安装未成功，仍保持在 LLM Wiki 后端' : '切换到 mem0 向量库前需安装可选依赖')),
+                !isInstalling ? h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setMem0InstallPrompt(false) } }, '暂不切换') : null),
+              h('div', { style: { fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55 } },
+                isInstalling
+                  ? ('正在通过 ' + ((mem0Deps && mem0Deps.currentMirror) || '国内镜像源') + ' 安装 ' + missingArr.join(', ') + '，安装完成后将自动进入切换检查；如遇网络失败不会切换后端。')
+                  : (isFailed
+                      ? ('失败原因：' + ((mem0Deps && mem0Deps.error) || '网络异常或当前源不可达') + '。可切换下方国内镜像源重试，或继续使用 LLM Wiki。')
+                      : ('缺少模块：' + missingArr.join(', ') + '。不影响 LLM Wiki 正常使用；点击下方按钮将使用国内源加速安装，仅在安装成功后才会切换至 mem0。'))),
+              isInstalling
+                ? h('div', { className: 'mem0-progress-track' }, h('div', { className: 'mem0-progress-bar' }))
+                : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '7px' } },
+                    h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+                      h('select', {
+                        style: Object.assign({}, S.selectWide, { flex: '1 1 220px', width: 'auto' }),
+                        value: pipMirror,
+                        onChange: function (e) { pipMirrorTouched.current = true; setPipMirror(e.target.value); setPipMirrorMsg('') },
+                      }, mirrorOptions.map(function (m) { return h('option', { key: m.id, value: m.id }, m.label) })),
+                      h(Button, { kind: 'primary', size: 'sm', icon: 'download', onClick: startMem0Install }, isFailed ? '换源重试安装' : '开始安装并切换')),
+                    pipMirror === 'custom'
+                      ? h('input', {
+                          style: Object.assign({}, S.input, { height: '30px', width: '100%' }),
+                          value: pipIndexUrl,
+                          placeholder: '自定义 PyPI 源地址，如 https://pypi.tuna.tsinghua.edu.cn/simple',
+                          onChange: function (e) { pipMirrorTouched.current = true; setPipIndexUrl(e.target.value) },
+                        })
+                      : null,
+                    pipMirrorMsg ? h('div', { style: { fontSize: '11px', color: T.danger } }, pipMirrorMsg) : null))
+          })()
+        : null,
       h('div', {
         key: 'backend-cards-' + (wikiActive ? 'wiki' : 'mem0'),
         className: 'mem0-switch-fx',
@@ -4148,9 +4318,42 @@ function Settings(props) {
               }))))
         : null,
       storageMsg ? h('div', { style: S.hint }, storageMsg) : null,
-      storage && storage.deps && storage.deps.status && storage.deps.status !== 'idle' && storage.deps.status !== 'ready'
-        ? h(ErrorBox, null, '依赖状态：' + storage.deps.status + (storage.deps.error ? ' · ' + storage.deps.error : ''))
-        : null),
+      storage && storage.deps && storage.deps.status === 'missing-python'
+        ? h(ErrorBox, null, '未检测到可用 Python 3.10+ 解释器：' + (storage.deps.error || '请安装 Python 3.10+ 或配置 pythonPath'))
+        : (storage && storage.deps && storage.deps.status === 'failed' && storage.deps.backend === 'wiki'
+            ? h('div', { style: { fontSize: '11.5px', color: T.dim, padding: '7px 10px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border, display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                h('span', { style: { flex: 1 } }, '会话日志解码依赖（zstandard）尚未就绪（不影响 LLM Wiki 手动记忆与面板使用）：' + (storage.deps.error || '请切换国内源重试')),
+                h(Button, { kind: 'ghost', size: 'xs', icon: 'refresh', onClick: function () { setStorageMsg('正在使用所选镜像源重试安装 zstandard…'); post('/deps/install', { backend: 'wiki', mirror: pipMirror, indexUrl: pipMirror === 'custom' ? pipIndexUrl.trim() : '' }).then(function () { loadStorage() }) } }, '重试安装'))
+            : null)),
+    h(Card, {
+      title: 'Python 镜像源（PyPI）',
+      hint: '安装可选依赖（如 mem0 向量库或 zstandard）时使用；默认优先走国内高速源并在失败时自动回退，解决官方 PyPI 下载慢或超时问题。',
+    },
+      h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+        h('select', {
+          style: Object.assign({}, S.selectWide, { flex: '1 1 240px', width: 'auto' }),
+          value: pipMirror,
+          onChange: function (e) { pipMirrorTouched.current = true; setPipMirror(e.target.value); setPipMirrorMsg('') },
+        },
+          ((storage && Array.isArray(storage.mirrors) && storage.mirrors.length) ? storage.mirrors : [
+            { id: 'auto', label: '自动（国内源优先：清华 → 阿里云 → PyPI）' },
+            { id: 'tsinghua', label: '清华大学镜像源（TUNA）' },
+            { id: 'aliyun', label: '阿里云镜像源' },
+            { id: 'tencent', label: '腾讯云镜像源' },
+            { id: 'ustc', label: '中科大镜像源（USTC）' },
+            { id: 'pypi', label: '官方 PyPI' },
+            { id: 'custom', label: '自定义镜像源' },
+          ]).map(function (m) { return h('option', { key: m.id, value: m.id }, m.label) })),
+        h(Button, { size: 'sm', icon: 'check', disabled: pipMirrorBusy, onClick: function () { savePipMirror(pipMirror, pipIndexUrl) } }, pipMirrorBusy ? '保存中…' : '保存源设置')),
+      pipMirror === 'custom'
+        ? h('input', {
+            style: Object.assign({}, S.input, { height: '32px', width: '100%' }),
+            value: pipIndexUrl,
+            placeholder: '自定义 PyPI 源地址，例如 https://pypi.tuna.tsinghua.edu.cn/simple',
+            onChange: function (e) { pipMirrorTouched.current = true; setPipIndexUrl(e.target.value) },
+          })
+        : null,
+      pipMirrorMsg ? h('div', { style: S.hint }, pipMirrorMsg) : null),
     h(Card, {
       title: '向量化（Embedding）',
       hint: wikiActive
