@@ -255,6 +255,19 @@ try {
 
   const current = await call('GET', '/current')
   check('/current answers ok', current.status === 200 && current.doc && current.doc.ok === true, current)
+
+  // --- actionable errors when Python is missing ---------------------------
+  const panelMissing = await call('GET', '/panel')
+  check('GET /panel explains missing Python instead of generic panel load failed',
+    panelMissing.status === 503 && panelMissing.doc && panelMissing.doc.ok === false
+      && /Python/i.test(String(panelMissing.doc.error || '')),
+    panelMissing)
+
+  const storageMissing = await call('GET', '/storage')
+  check('GET /storage explains missing Python instead of generic storage unavailable',
+    storageMissing.status === 502 && storageMissing.doc && storageMissing.doc.ok === false
+      && /Python/i.test(String(storageMissing.doc.error || '')),
+    storageMissing)
 } finally {
   for (const dispose of cleanups.reverse()) {
     try { dispose() } catch (error) { void error }

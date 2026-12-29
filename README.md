@@ -205,7 +205,7 @@ dsh plugin --profile desktop add github:wulvfeng/dsh-mem0-memory-hub#<40位commi
 - 首次加载插件时，`plugin/setup.cjs` 的 `ensureDepsAsync()` 在后台按当前存储后端安装依赖（默认 `wiki` 只装 `zstandard`）。有 `uv` 时优先走 `uv pip install --no-compile`，否则回落 `pip --prefer-binary --no-compile`，装进 `<安装目录>/pylibs/`，装完自动拉起服务，不阻塞 DSH 启动。
 - `pylibs/` 以及运行期追加安装，在服务启动时已加入 `sys.path`（含 Windows 的 `win32`、`win32/lib` 子目录）；每次准备 import 前会重新激活并清理导入缓存，所以**运行中刚装好的依赖立即可用**。
 - 幂等与自检：已能真实 import 就跳过（0ms）；失败只告警不阻断插件加载（手动记忆工具仍可用，但缺 `zstandard` 时自动提炼和原文索引不会工作）。
-- 解释器查找顺序：`MEM0_PYTHON` → 自带 `runtime/python/` → PATH 中的 `python` / `python3`（Windows 也尝试 `py`）。
+- 解释器查找顺序：插件配置 `pythonPath` → `MEM0_PYTHON` → 插件自带 `runtime/python/` → PATH 中的 `python` / `python3`（Windows 也尝试 `py`）→ **DSH 自带主运行时 Python**（`%DSH_HOME%/dsh-runtimes/dsh-primary-runtime` 与桌面端 `<resources>/runtime/primary-runtime`）。因此即使系统未安装 Python，从插件市场安装后也能直接复用 DSH 内置 Python 自动装依赖并启动。
 - 离线或自管环境可设 `MEM0_SKIP_SETUP=1`，强制重装设 `MEM0_FORCE=1`，自定义 pip 源设 `MEM0_PIP_INDEX`。也可提前手动执行 `node plugin/setup.cjs` 或 `pip install -r requirements-wiki.txt`。
 
 > **为什么不在 `postinstall` 里装依赖**：pnpm 10+ 默认拦截第三方包安装脚本，带 `postinstall` 会让 `dsh plugin add` 报 `ERR_PNPM_IGNORED_BUILDS`。改到首次加载时后台安装，任何 pnpm 配置下都能一行装成功。

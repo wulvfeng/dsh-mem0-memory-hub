@@ -14,7 +14,7 @@
  */
 'use strict'
 
-const { existsSync } = require('node:fs')
+const { existsSync, readdirSync } = require('node:fs')
 const { spawn, spawnSync } = require('node:child_process')
 const { homedir } = require('node:os')
 const { dirname, join } = require('node:path')
@@ -39,14 +39,84 @@ function run(cmd, args) {
   return spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true, timeout: 10 * 60 * 1000 })
 }
 
-function findPython(root) {
-  if (process.env.MEM0_PYTHON) return process.env.MEM0_PYTHON
-  const bundled = join(root, 'runtime', 'python', process.platform === 'win32' ? 'python.exe' : 'python')
-  if (existsSync(bundled)) return bundled
-  for (const name of (process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'])) {
+function isExecutablePython(cmd) {
+  if (!cmd) return false
+  if (/[\\/]/.test(cmd) && !existsSync(cmd)) return false
+  try {
+    const probe = spawnSync(cmd, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 })
+    return Boolean(probe && probe.status === 0)
+  } catch (error) {
+    void error
+    return false
+  }
+}
+
+/**
+ * Locate Python interpreters bundled with DeepSeek Harness itself.
+ *
+ * DSH Desktop ships an offline Python distribution under
+ * `<resourcesPath>/runtime/primary-runtime` and extracts it to
+ * `<DSH_HOME>/dsh-runtimes/dsh-primary-runtime` on first workspace-deps use.
+ * Checking both lets marketplace installs work out of the box even when the
+ * host OS has no system Python (or only the Windows Store alias).
+ */
+function findDshRuntimePythons(options = {}) {
+  const platform = options.platform || process.platform
+  const home = options.home || process.env.DSH_HOME || join(homedir(), '.dsh')
+  const resourcesPath = options.resourcesPath !== undefined ? options.resourcesPath : (process.resourcesPath || '')
+  const relPaths = platform === 'win32'
+    ? [['dependencies', 'python', 'python.exe']]
+    : [['dependencies', 'python', 'bin', 'python3'], ['dependencies', 'python', 'bin', 'python']]
+  const roots = []
+  if (home) {
+    const runtimesDir = join(home, 'dsh-runtimes')
+    roots.push(join(runtimesDir, 'dsh-primary-runtime'))
     try {
-      if (run(name, ['--version']).status === 0) return name
+      if (existsSync(runtimesDir)) {
+        const entries = readdirSync(runtimesDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+        for (const entry of entries) {
+          if (!entry.isDirectory() || entry.name === 'dsh-primary-runtime') continue
+          roots.push(join(runtimesDir, entry.name))
+        }
+      }
     } catch (error) { void error }
+  }
+  if (resourcesPath) {
+    roots.push(join(resourcesPath, 'runtime', 'primary-runtime'))
+  }
+  const seen = new Set()
+  const found = []
+  for (const rtRoot of roots) {
+    for (const rel of relPaths) {
+      const candidate = join(rtRoot, ...rel)
+      if (seen.has(candidate)) continue
+      seen.add(candidate)
+      if (existsSync(candidate)) found.push(candidate)
+    }
+  }
+  return found
+}
+
+function findPython(root, options = {}) {
+  if (!options.ignoreEnv && process.env.MEM0_PYTHON) return process.env.MEM0_PYTHON
+  const platform = options.platform || process.platform
+  const bundledRel = platform === 'win32'
+    ? [['runtime', 'python', 'python.exe']]
+    : [['runtime', 'python', 'bin', 'python3'], ['runtime', 'python', 'python']]
+  if (root) {
+    for (const rel of bundledRel) {
+      const bundled = join(root, ...rel)
+      if (existsSync(bundled)) return bundled
+    }
+  }
+  const pathCandidates = options.pathCandidates !== undefined
+    ? options.pathCandidates
+    : (platform === 'win32' ? ['python', 'py'] : ['python3', 'python'])
+  for (const name of pathCandidates) {
+    if (isExecutablePython(name)) return name
+  }
+  for (const candidate of findDshRuntimePythons(options)) {
+    if (options.skipProbe || isExecutablePython(candidate)) return candidate
   }
   return ''
 }
@@ -253,6 +323,8 @@ function resolveBackend(root, dataDir) {
 function prepareContext(options = {}) {
   const log = options.logger || consoleLogger
   const root = options.root || resolveRoot()
+  const home = options.home || process.env.DSH_HOME || join(homedir(), '.dsh')
+  const resourcesPath = options.resourcesPath
   const dataDir = options.dataDir || join(root, 'data')
   const pylibs = join(root, 'pylibs')
   const force = options.force != null ? options.force : process.env.MEM0_FORCE === '1'
@@ -264,7 +336,7 @@ function prepareContext(options = {}) {
   // setup check and the running service disagree about which Python owns
   // pylibs.
   const python = options.python || ''
-  return { log, root, dataDir, pylibs, force, skip, backend, distro, python }
+  return { log, root, home, resourcesPath, dataDir, pylibs, force, skip, backend, distro, python }
 }
 
 /**
@@ -275,7 +347,7 @@ function prepareContext(options = {}) {
  * path (ensureDepsAsync) and the manual entry point (ensureDeps).
  */
 function planInstall(ctx) {
-  let python = ctx.python || findPython(ctx.root)
+  let python = ctx.python || findPython(ctx.root, { home: ctx.home, resourcesPath: ctx.resourcesPath })
   if (ctx.python && /[\\/]/.test(ctx.python) && !existsSync(ctx.python)) python = ''
   if (!python) return { ok: false, status: 'missing-python', python: '', needed: [] }
   const missing = missingForBackend(python, ctx.pylibs, ctx.backend, ctx.dataDir)
@@ -478,6 +550,7 @@ module.exports = {
   resolveRoot,
   resolveReq,
   findPython,
+  findDshRuntimePythons,
   findUv,
   resolveBackend,
   requirementsFor,

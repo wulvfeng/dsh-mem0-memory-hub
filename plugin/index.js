@@ -39,21 +39,15 @@ function resolveRoot() {
   return dirname(dir) // last resort: one level above plugin/
 }
 
-// Prefer an explicit setting, then a bundled runtime, then whatever Python is
-// on PATH. Returns either an absolute path or a bare command name (e.g. "python"),
-// so callers must not use existsSync to decide availability.
-function resolvePython(configured, root) {
+// Prefer an explicit setting, then MEM0_PYTHON, a plugin-bundled runtime, PATH
+// Python, and finally DSH's own bundled primary-runtime Python. Returns either
+// an absolute path or a bare command name (e.g. "python"), so callers must not
+// use existsSync on bare names to decide availability.
+export function resolvePython(configured, root, options = {}) {
   if (configured) return configured
-  if (process.env.MEM0_PYTHON) return process.env.MEM0_PYTHON
-  const bundled = join(root, 'runtime', 'python', process.platform === 'win32' ? 'python.exe' : 'python')
-  if (existsSync(bundled)) return bundled
-  for (const name of (process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'])) {
-    try {
-      const probe = spawnSync(name, ['--version'], { windowsHide: true, timeout: 5000 })
-      if (probe && probe.status === 0) return name
-    } catch (error) { void error }
-  }
-  return bundled // not found; keep a stable default for error messages
+  const found = setup.findPython(root, options)
+  if (found) return found
+  return join(root, 'runtime', 'python', process.platform === 'win32' ? 'python.exe' : 'python')
 }
 
 /**
@@ -222,7 +216,7 @@ function contextMessage(text) {
 export function apply(ctx, config = {}) {
   const home = config.home || process.env.DSH_HOME || join(homedir(), '.dsh')
   const root = config.root || resolveRoot()
-  const pythonPath = resolvePython(config.pythonPath, root)
+  const pythonPath = resolvePython(config.pythonPath, root, { home })
   let dataDir = resolveDataDir(config, home, root)
   const explicitDir = Boolean((config && config.dataDir) || process.env.MEM0_STATE_DIR || process.env.MEM0_DATA_DIR)
   if (!explicitDir && resolve(dataDir) !== resolve(join(root, 'data')) && !canPythonWriteDir(pythonPath, dataDir)) {
@@ -373,7 +367,7 @@ export function apply(ctx, config = {}) {
       })
       child.unref()
       mem0Child = child
-      ctx.logger.info('dsh-mem0: started loopback memory service')
+      ctx.logger.info('dsh-mem0: started loopback memory service (python=' + pythonPath + ')')
       // The token is what proves /health came from THIS spawn; `pid` is kept
       // for logging only and must not be used for identity.
       return { child: child, pid: child.pid || 0, token: instanceToken, port: 0 }
@@ -388,6 +382,7 @@ export function apply(ctx, config = {}) {
   function beginDeps(targetBackend, onReady) {
     depTask = setup.ensureDepsAsync({
       root,
+      home,
       dataDir,
       backend: targetBackend,
       python: pythonPath,
@@ -468,9 +463,29 @@ export function apply(ctx, config = {}) {
     return port
   }
 
+  function serviceUnavailableReason() {
+    if (installingDeps) {
+      return '正在后台安装 Python 依赖，请几秒后刷新重试'
+    }
+    if ((pythonLooksAbsolute && !existsSync(pythonPath)) || depStatus.status === 'missing-python') {
+      return '未找到可用的 Python 3.10+ 解释器（请安装 Python 3.10+，或在插件设置中配置 pythonPath / MEM0_PYTHON）'
+    }
+    if (!existsSync(serverPath)) {
+      return '未找到后端服务脚本：' + serverPath
+    }
+    if (depStatus.status === 'failed') {
+      return 'Python 依赖安装失败：' + (depStatus.error || '请查看 plugin.log')
+    }
+    return ''
+  }
+
   function memoryRequest(path, payload) {
     if (installingDeps) {
       return Promise.resolve({ ok: false, error: 'mem0 Python dependencies are installing in the background; please retry shortly.' })
+    }
+    const unavailable = serviceUnavailableReason()
+    if (unavailable) {
+      return Promise.resolve({ ok: false, error: unavailable })
     }
     // Delegates to request-recovery.cjs: one request, one verified-port retry.
     // The retry uses the port recovery just proved healthy, even when it is the
@@ -1848,6 +1863,12 @@ export function apply(ctx, config = {}) {
               }
               return send(res, 200, withLiveSessions(cleanData))
             }
+            const preUnavailable = serviceUnavailableReason()
+            if (preUnavailable) {
+              return send(res, 503, {
+                ok: false, error: preUnavailable, status: depStatus.status, installing: installingDeps, deps: depStatus,
+              })
+            }
             await refreshPanel()
             if (panelCache.data) {
               const cleanData = dropHidden(Object.assign({}, panelCache.data, {
@@ -1858,6 +1879,12 @@ export function apply(ctx, config = {}) {
                 cleanData.stats.total = cleanData.results.length
               }
               return send(res, 200, withLiveSessions(cleanData))
+            }
+            const unavailable = serviceUnavailableReason()
+            if (unavailable) {
+              return send(res, 503, {
+                ok: false, error: unavailable, status: depStatus.status, installing: installingDeps, deps: depStatus,
+              })
             }
             return send(res, 500, { ok: false, error: 'panel load failed' })
           }
@@ -1993,7 +2020,7 @@ export function apply(ctx, config = {}) {
               // installed. Check them before flipping: a switch that reported
               // success while the store could not open would lose every write.
               if (hasBackend && target === 'mem0') {
-                const plan = setup.planInstall({ root, dataDir, pylibs: join(root, 'pylibs'), backend: 'mem0', python: pythonPath })
+                const plan = setup.planInstall({ root, home, dataDir, pylibs: join(root, 'pylibs'), backend: 'mem0', python: pythonPath })
                 if (!plan.ok) {
                   if (plan.status === 'missing-python') {
                     return send(res, 409, {
@@ -2030,8 +2057,15 @@ export function apply(ctx, config = {}) {
               if (data && data.ok) invalidatePanel()
               return send(res, data ? 200 : 502, data || { ok: false, error: 'storage switch failed' })
             }
+            const preUnavailable = serviceUnavailableReason()
+            if (preUnavailable) {
+              return send(res, 502, {
+                ok: false, error: preUnavailable, status: depStatus.status, installing: installingDeps, deps: depStatus,
+              })
+            }
             const data = await httpJsonAll('/storage', 15000)
-            const payload = data || { ok: false, error: 'storage unavailable' }
+            const unavailable = !data ? serviceUnavailableReason() : ''
+            const payload = data || { ok: false, error: unavailable || 'storage unavailable' }
             payload.deps = depStatus
             payload.installing = installingDeps
             return send(res, data ? 200 : 502, payload)

@@ -1,5 +1,20 @@
 # 更新日志
 
+## [0.6.1] - 2026-12-29
+
+### 修复与体验优化
+
+- **自动发现 DSH 内置主运行时 Python**：统一 `plugin/setup.cjs` 与 `plugin/index.js` 的 Python 探测逻辑（新增 `findDshRuntimePythons`），当系统 `PATH` 上没有可用 Python（或仅命中 WindowsApps 商店占位程序）时，自动回退复用 `%DSH_HOME%/dsh-runtimes/dsh-primary-runtime` 或 Electron 安装目录 `<resourcesPath>/runtime/primary-runtime` 中的 DSH 内置 Python，让插件市场用户在无系统 Python 环境下也可开箱即用；同步补齐 `mem0.cmd` 回退链。
+- **明确服务不可用诊断提示**：在缺失可用 Python、后台正在安装依赖或依赖安装失败时，`GET /mem0/api/panel`、`GET /mem0/api/storage` 与模型工具调用直接返回明确的中文诊断原因与依赖状态，消除模糊的 `panel load failed` / `storage unavailable` 报错。
+- **存储后端切换过渡动画与成功反馈**：为「存储后端」选择器新增平滑滑动胶囊（`Segmented` `sliding` 模式）、切换进行中的旋转指示器与横向流动进度条、切换成功的弹性对勾扫光横幅、弹窗底部浮动成功 Toast（明确提示「切换 Markdown LLM Wiki / mem0 向量库后端成功」），以及设置侧栏与主面板顶部后端状态胶囊的脉冲联动。
+- **插件详情页与市场文案同步**：更新中英文详情页、`locale/*.json`、`README.md` 与 `skill/SKILL.md`，明确默认本地 Markdown LLM Wiki 与可选 mem0 向量双后端定位。
+
+## [0.6.0] - 2026-12-28
+
+### 变更
+
+- **更名 npm 包为 `dsh-llmwiki-mem0`**：同步更新 `package.json`、`plugin/package.json`、`plugin/cordis.patch.yml`、客户端模块 ID、`scripts/release.mjs` 与市场索引 `index.json`（保留 Cordis ID `dsh-mem0` 与 GitHub 仓库地址不变）。
+
 ## [0.5.3] - 2026-12-28
 
 ### 适配（DeepSeek Harness 0.4.0-rc.1 最新版本）

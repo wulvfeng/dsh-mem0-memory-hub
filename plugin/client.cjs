@@ -373,8 +373,21 @@ const STYLE_CSS = [
     '@keyframes mem0-pop-in { from { opacity: 0; transform: translateY(6px) scale(.985) } to { opacity: 1; transform: none } }',
     '@keyframes mem0-slide-in { from { opacity: 0; transform: translateX(14px) } to { opacity: 1; transform: none } }',
     '@keyframes mem0-backend-pulse { 0% { box-shadow: 0 0 0 0 var(--mem0-accent-line); } 50% { box-shadow: 0 0 0 6px var(--mem0-accent-soft); } 100% { box-shadow: 0 0 0 0 transparent; } }',
+    '@keyframes mem0-spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }',
+    '@keyframes mem0-progress-indet { 0% { transform: translateX(-110%) } 100% { transform: translateX(260%) } }',
+    '@keyframes mem0-check-pop { 0% { opacity: 0; transform: scale(.45) rotate(-18deg) } 65% { opacity: 1; transform: scale(1.16) rotate(4deg) } 100% { opacity: 1; transform: scale(1) rotate(0deg) } }',
+    '@keyframes mem0-shimmer-sweep { 0% { transform: translateX(-130%) } 100% { transform: translateX(230%) } }',
+    '@keyframes mem0-toast-in { 0% { opacity: 0; transform: translate(-50%, 14px) scale(.95) } 100% { opacity: 1; transform: translate(-50%, 0) scale(1) } }',
+    '@keyframes mem0-chip-flash { 0% { transform: scale(.92); box-shadow: 0 0 0 0 var(--mem0-accent-line) } 45% { transform: scale(1.07); box-shadow: 0 0 0 6px var(--mem0-accent-soft) } 100% { transform: scale(1); box-shadow: 0 0 0 0 transparent } }',
     '.mem0-switch-fx { animation: mem0-pop-in .28s cubic-bezier(.22,1,.36,1); }',
-    '.mem0-backend-banner { animation: mem0-pop-in .26s ease-out, mem0-backend-pulse .85s ease-out; }',
+    '.mem0-spin { animation: mem0-spin .85s linear infinite; }',
+    '.mem0-check-pop { animation: mem0-check-pop .4s cubic-bezier(.22,1,.36,1); }',
+    '.mem0-chip-flash { animation: mem0-chip-flash .75s cubic-bezier(.22,1,.36,1); }',
+    '.mem0-progress-track { position: relative; height: 3px; border-radius: 999px; background: var(--mem0-border); overflow: hidden; }',
+    '.mem0-progress-bar { position: absolute; inset: 0 auto 0 0; width: 42%; border-radius: 999px; background: var(--mem0-accent); animation: mem0-progress-indet 1.05s cubic-bezier(.4,0,.2,1) infinite; }',
+    '.mem0-backend-banner { position: relative; overflow: hidden; animation: mem0-pop-in .28s cubic-bezier(.22,1,.36,1), mem0-backend-pulse .9s ease-out; }',
+    '.mem0-backend-banner::after { content: ""; position: absolute; inset: 0; width: 45%; background: linear-gradient(90deg, transparent, rgba(255,255,255,.22), transparent); pointer-events: none; animation: mem0-shimmer-sweep .95s ease-out 1 both; }',
+    '.mem0-switch-toast { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 30; animation: mem0-toast-in .28s cubic-bezier(.22,1,.36,1), mem0-backend-pulse .95s ease-out; }',
     // Markdown typography shared by WikiView, PageView, MemoryDrawer, and expanded home cards.
     '.mem0-md { font-size: 12.8px; line-height: 1.68; color: var(--mem0-text); word-break: break-word; }',
     '.mem0-md > :first-child { margin-top: 0 !important; }',
@@ -708,29 +721,57 @@ function Toggle(props) {
 
 /** Two-and-more option segmented control, replacing loose button pairs. */
 function Segmented(props) {
+  const sliding = Boolean(props.sliding && props.options && props.options.length > 0)
+  const activeIdx = sliding ? props.options.findIndex(function (opt) { return opt.value === props.value }) : -1
+  const count = props.options ? props.options.length : 0
   return h('div', {
     style: Object.assign({
       display: 'inline-flex', gap: '2px', padding: '2px', borderRadius: '9px',
       background: T.sunken, border: '1px solid ' + T.border,
+      position: sliding ? 'relative' : undefined,
+      boxSizing: 'border-box',
     }, props.style || {}),
-  }, props.options.map(function (option) {
+  },
+    (sliding && activeIdx >= 0)
+      ? h('div', {
+          'aria-hidden': 'true',
+          className: 'mem0-seg-thumb',
+          style: {
+            position: 'absolute', top: '2px', bottom: '2px', left: '2px',
+            width: 'calc((100% - 4px) / ' + count + ')',
+            borderRadius: '7px', background: T.surface, boxShadow: T.shadowSm,
+            border: '1px solid ' + T.border,
+            transform: 'translateX(' + (activeIdx * 100) + '%)',
+            transition: 'transform .28s cubic-bezier(.22, 1, .36, 1)',
+            pointerEvents: 'none', zIndex: 0, boxSizing: 'border-box',
+          },
+        })
+      : null,
+    props.options.map(function (option) {
     const on = option.value === props.value
     return h('button', {
       key: option.value, type: 'button',
       className: 'mem0-btn',
       disabled: option.disabled,
       title: option.title || undefined,
+      'aria-pressed': on ? 'true' : 'false',
       onClick: function () { if (!option.disabled && props.onChange) props.onChange(option.value) },
       style: {
-        display: 'inline-flex', alignItems: 'center', gap: '5px', height: '24px', padding: '0 10px',
+        display: 'inline-flex', alignItems: 'center', justifyContent: sliding ? 'center' : undefined, gap: '5px',
+        flex: sliding ? '1 1 0' : undefined, minWidth: sliding ? 0 : undefined,
+        position: sliding ? 'relative' : undefined, zIndex: sliding ? 1 : undefined,
+        height: sliding ? '28px' : '24px', padding: '0 10px',
         borderRadius: '7px', border: 'none', fontSize: '11.5px', fontFamily: 'inherit',
         cursor: option.disabled ? 'default' : 'pointer', whiteSpace: 'nowrap',
-        background: on ? T.surface : 'transparent',
+        background: sliding ? 'transparent' : (on ? T.surface : 'transparent'),
         color: on ? T.text : T.dim, fontWeight: on ? 620 : 500,
-        boxShadow: on ? T.shadowSm : 'none',
-        opacity: option.disabled ? 0.5 : 1,
+        boxShadow: sliding ? 'none' : (on ? T.shadowSm : 'none'),
+        opacity: option.disabled && !option.loading ? 0.55 : 1,
+        transition: 'color .2s ease, opacity .2s ease',
       },
-    }, option.icon ? h(Icon, { name: option.icon, size: 11 }) : null, option.label)
+    }, option.loading
+      ? h('span', { className: 'mem0-spin', style: { display: 'inline-flex', color: T.accent } }, h(Icon, { name: 'rotate', size: 11 }))
+      : (option.icon ? h(Icon, { name: option.icon, size: 11 }) : null), option.label)
   }))
 }
 
@@ -2131,6 +2172,8 @@ function Settings(props) {
   const [configSession, setConfigSession] = useState('')
   const [adding, setAdding] = useState('')
   const [switching, setSwitching] = useState(false)
+  const [switchingTarget, setSwitchingTarget] = useState('')
+  const [switchToast, setSwitchToast] = useState(null)
   const [graphCfg, setGraphCfg] = useState(function () { return normalizeGraphConfig(DEFAULT_GRAPH_CONFIG) })
   const [graphCfgMsg, setGraphCfgMsg] = useState('')
   const deletedMemories = useRef(new Set())
@@ -2200,14 +2243,24 @@ function Settings(props) {
 
   useEffect(function () { loadStorage() }, [loadStorage])
 
+  useEffect(function () {
+    if (!switchToast) return undefined
+    const timer = setTimeout(function () { setSwitchToast(null) }, 4000)
+    return function () { clearTimeout(timer) }
+  }, [switchToast])
+
   const switchStorage = useCallback(function (backend) {
     if (switching || !storage || !storage.backend) return
     if (backend === storage.backend) return
+    const targetLabel = backend === 'wiki' ? 'Markdown LLM Wiki' : 'mem0 向量库'
     setSwitching(true)
-    setStorageMsg('切换中…')
+    setSwitchingTarget(backend)
+    setSwitchToast(null)
+    setStorageMsg('正在切换至 ' + targetLabel + '…')
     setActionError('')
     post('/storage', { backend: backend }).then(function (res) {
       setSwitching(false)
+      setSwitchingTarget('')
       if (!res || !res.ok) {
         setStorageMsg('')
         setActionError('切换存储后端失败：' + errorText(res, '请稍后重试'))
@@ -2219,14 +2272,20 @@ function Settings(props) {
       // replacing kept the old fields visible until the refresh lands.
       setStorage(function (prev) { return Object.assign({}, prev || {}, res) })
       const isWiki = backend === 'wiki'
-      setStorageMsg(isWiki ? '已切换到 Markdown LLM Wiki 记忆库' : '已切换到 mem0 向量库（无图谱/百科视图）')
+      const nowTs = Date.now()
+      setStorageMsg(isWiki ? '切换 Markdown LLM Wiki 后端成功' : '切换 mem0 向量库后端成功（无图谱/百科视图）')
       setSwitchBanner({
         backend: backend,
-        ts: Date.now(),
-        title: isWiki ? '已切换至 Markdown LLM Wiki 模式' : '已切换至 mem0 向量检索模式',
+        ts: nowTs,
+        title: isWiki ? '切换成功：已启用 Markdown LLM Wiki 后端' : '切换成功：已启用 mem0 向量库后端',
         detail: isWiki
           ? '已启用：主题百科（index.md / topics）、双链知识图谱、冲突合并与演进日志。'
           : '已启用：Qdrant 向量语义召回；注意 mem0 模式不含知识图谱与主题百科。',
+      })
+      setSwitchToast({
+        backend: backend,
+        ts: nowTs,
+        text: isWiki ? '切换 Markdown LLM Wiki 后端成功' : '切换 mem0 向量库后端成功',
       })
       if (cbRef.current.onBackendChanged) cbRef.current.onBackendChanged(backend)
       loadStorage()
@@ -3083,6 +3142,7 @@ function Settings(props) {
         ? h('div', {
             key: switchBanner.ts,
             className: 'mem0-backend-banner',
+            role: 'status',
             style: {
               padding: '9px 11px', borderRadius: '9px',
               border: '1px solid ' + (switchBanner.backend === 'wiki' ? T.success : T.accentLine),
@@ -3091,19 +3151,55 @@ function Settings(props) {
             },
           },
             h('div', { style: { fontSize: '12px', fontWeight: 650, color: T.text, display: 'flex', alignItems: 'center', gap: '6px' } },
-              h(Icon, { name: switchBanner.backend === 'wiki' ? 'sparkles' : 'database', size: 12 }),
-              switchBanner.title),
-            h('div', { style: { fontSize: '11px', color: T.textSoft } }, switchBanner.detail))
+              h('span', {
+                className: 'mem0-check-pop',
+                style: {
+                  width: '18px', height: '18px', borderRadius: '50%', flex: 'none',
+                  display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                  background: switchBanner.backend === 'wiki' ? T.success : T.accent, color: T.onAccent,
+                },
+              }, h(Icon, { name: 'check', size: 11, stroke: 2.5 })),
+              h('span', { style: { flex: 1 } }, switchBanner.title),
+              h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setSwitchBanner(null) } }, '收起')),
+            h('div', { style: { fontSize: '11px', color: T.textSoft, paddingLeft: '24px' } }, switchBanner.detail))
         : null,
       h(Segmented, {
-        value: storage && storage.backend ? (wikiActive ? 'wiki' : 'mem0') : '',
+        sliding: true,
+        value: switchingTarget || (storage && storage.backend ? (wikiActive ? 'wiki' : 'mem0') : ''),
         onChange: switchStorage,
         style: { width: '100%' },
         options: [
-          { value: 'wiki', label: 'Markdown LLM Wiki', icon: 'file', disabled: switching || !(storage && storage.backend) },
-          { value: 'mem0', label: 'mem0 向量库', icon: 'database', disabled: switching || !(storage && storage.backend) },
+          {
+            value: 'wiki',
+            label: switchingTarget === 'wiki' ? '切换至 Markdown LLM Wiki…' : 'Markdown LLM Wiki',
+            icon: 'file',
+            loading: switchingTarget === 'wiki',
+            disabled: switching || !(storage && storage.backend),
+          },
+          {
+            value: 'mem0',
+            label: switchingTarget === 'mem0' ? '切换至 mem0 向量库…' : 'mem0 向量库',
+            icon: 'database',
+            loading: switchingTarget === 'mem0',
+            disabled: switching || !(storage && storage.backend),
+          },
         ],
       }),
+      switching && switchingTarget
+        ? h('div', {
+            className: 'mem0-switch-fx',
+            role: 'status',
+            style: {
+              padding: '8px 10px', borderRadius: '8px',
+              border: '1px solid ' + T.accentLine, background: T.accentSoft,
+              display: 'flex', flexDirection: 'column', gap: '6px',
+            },
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', fontWeight: 600, color: T.text } },
+              h('span', { className: 'mem0-spin', style: { display: 'inline-flex', color: T.accent } }, h(Icon, { name: 'rotate', size: 12 })),
+              '正在切换至 ' + (switchingTarget === 'wiki' ? 'Markdown LLM Wiki' : 'mem0 向量库') + '…'),
+            h('div', { className: 'mem0-progress-track' }, h('div', { className: 'mem0-progress-bar' })))
+        : null,
       h('div', {
         key: 'backend-cards-' + (wikiActive ? 'wiki' : 'mem0'),
         className: 'mem0-switch-fx',
@@ -3257,7 +3353,7 @@ function Settings(props) {
     escape: !drawerRow,
     onClose: props.onClose,
   },
-      h('div', { style: { display: 'flex', flex: 1, minHeight: 0 } },
+      h('div', { style: { display: 'flex', flex: 1, minHeight: 0, position: 'relative' } },
         h('div', {
           className: 'mem0-scroll',
           style: {
@@ -3272,8 +3368,18 @@ function Settings(props) {
             })
           }),
           h('div', { style: { flex: 1, minHeight: '10px' } }),
-          h('div', { style: Object.assign({}, S.hint, { padding: '0 8px 2px', fontSize: '10.5px', color: T.faint }) },
-            wikiActive ? 'Markdown 记忆库' : 'mem0 向量库')),
+          h('div', {
+            key: 'sidebar-backend-' + (switchBanner ? switchBanner.ts : (wikiActive ? 'wiki' : 'mem0')),
+            className: switchBanner ? 'mem0-chip-flash' : undefined,
+            style: Object.assign({}, S.hint, {
+              padding: '4px 8px', borderRadius: '7px', fontSize: '10.5px',
+              color: wikiActive ? T.success : T.accent,
+              background: wikiActive ? T.successSoft : T.accentSoft,
+              display: 'inline-flex', alignItems: 'center', gap: '5px', fontWeight: 600,
+            }),
+          },
+            h(Icon, { name: wikiActive ? 'file' : 'database', size: 10 }),
+            wikiActive ? 'Markdown LLM Wiki' : 'mem0 向量库')),
         h('div', { className: 'mem0-scroll', style: { flex: 1, minWidth: 0, overflowY: 'auto', padding: '14px 16px 18px' } },
           h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '8px', marginBottom: '12px' } },
             h(Icon, { name: current.icon, size: 13, style: { color: T.accent, marginTop: '3px' } }),
@@ -3285,7 +3391,35 @@ function Settings(props) {
                 h('div', { style: { flex: 1, minWidth: 0 } }, h(ErrorBox, null, actionError)),
                 h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setActionError('') } }, '知道了'))
             : null,
-          renderActivePane())),
+          renderActivePane()),
+        switchToast
+          ? h('div', {
+              key: switchToast.ts,
+              className: 'mem0-switch-toast',
+              role: 'status',
+              style: {
+                display: 'inline-flex', alignItems: 'center', gap: '8px',
+                padding: '8px 13px', borderRadius: '10px',
+                background: T.surface, color: T.text, fontSize: '12px', fontWeight: 620,
+                border: '1px solid ' + (switchToast.backend === 'wiki' ? T.success : T.accentLine),
+                boxShadow: T.shadowLg, whiteSpace: 'nowrap',
+              },
+            },
+              h('span', {
+                className: 'mem0-check-pop',
+                style: {
+                  width: '18px', height: '18px', borderRadius: '50%', flex: 'none',
+                  display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                  background: switchToast.backend === 'wiki' ? T.success : T.accent, color: T.onAccent,
+                },
+              }, h(Icon, { name: 'check', size: 11, stroke: 2.5 })),
+              h('span', null, switchToast.text),
+              h('button', {
+                type: 'button', title: '关闭提示',
+                onClick: function () { setSwitchToast(null) },
+                style: { border: 'none', background: 'transparent', color: T.dim, cursor: 'pointer', display: 'inline-flex', padding: '2px', borderRadius: '4px' },
+              }, h(Icon, { name: 'x', size: 11 })))
+          : null),
     // A sibling of the settings modal, not a child: it is its own dialog with
     // its own Escape and focus handling, and it is rendered after the settings
     // modal so it stacks above it.
@@ -4933,8 +5067,8 @@ function MemoryPanel() {
       backend: nextBackend,
       ts: Date.now(),
       text: isWiki
-        ? '已切换至 Markdown LLM Wiki：已解锁「百科」与「图谱」视图'
-        : '已切换至 mem0 向量库：图谱与主题百科已隐藏（仅 Wiki 后端支持）',
+        ? '切换 Markdown LLM Wiki 后端成功：已解锁「百科」与「图谱」视图'
+        : '切换 mem0 向量库后端成功：图谱与主题百科已隐藏（仅 Wiki 后端支持）',
     })
     loadStorage()
     load()
@@ -5590,10 +5724,14 @@ function MemoryPanel() {
           h(Icon, { name: 'database', size: 16, style: { color: T.accent } }),
           '长期记忆'),
         storage
-          ? h(Chip, {
+          ? h('span', {
+              key: 'backend-chip-' + backendSwitchSeq,
+              className: backendSwitchSeq > 0 ? 'mem0-chip-flash' : undefined,
+              style: { display: 'inline-flex', borderRadius: '999px' },
+            }, h(Chip, {
               tone: wikiActive ? 'success' : 'accent',
               title: wikiActive ? 'Markdown LLM Wiki：主题百科、全文检索与双链图谱' : 'mem0 向量库：语义检索（无图谱/百科）',
-            }, h(Icon, { name: wikiActive ? 'file' : 'database', size: 9 }), wikiActive ? 'LLM Wiki' : 'mem0')
+            }, h(Icon, { name: wikiActive ? 'file' : 'database', size: 9 }), wikiActive ? 'LLM Wiki' : 'mem0'))
           : null,
         h('span', { style: S.spacer }),
         wikiActive ? h(Button, { kind: 'ghost', size: 'sm', icon: 'book', title: '主题百科（index.md / topics / log.md）', onClick: function () { setWikiTarget({ scope: project ? 'project' : 'global', project: project || '', topicId: '' }) } }, '百科') : null,
@@ -5656,6 +5794,7 @@ function MemoryPanel() {
         ? h('div', {
             key: backendNotice.ts,
             className: 'mem0-backend-banner',
+            role: 'status',
             style: {
               display: 'flex', alignItems: 'center', gap: '7px', padding: '7px 10px', borderRadius: '8px',
               background: backendNotice.backend === 'wiki' ? T.successSoft : T.accentSoft,
@@ -5663,8 +5802,15 @@ function MemoryPanel() {
               fontSize: '11.5px', color: T.text,
             },
           },
-            h(Icon, { name: backendNotice.backend === 'wiki' ? 'sparkles' : 'database', size: 12 }),
-            h('span', { style: { flex: 1 } }, backendNotice.text),
+            h('span', {
+              className: 'mem0-check-pop',
+              style: {
+                width: '16px', height: '16px', borderRadius: '50%', flex: 'none',
+                display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                background: backendNotice.backend === 'wiki' ? T.success : T.accent, color: T.onAccent,
+              },
+            }, h(Icon, { name: 'check', size: 10, stroke: 2.5 })),
+            h('span', { style: { flex: 1, fontWeight: 560 } }, backendNotice.text),
             h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setBackendNotice(null) } }, '知道了'))
         : null,
       backfill.state === 'running'

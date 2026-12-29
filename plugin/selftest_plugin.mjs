@@ -14,7 +14,7 @@ import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { apply, resolveDataDir, migrateRootDataIfNeeded } from './index.js'
+import { apply, resolveDataDir, resolvePython, migrateRootDataIfNeeded } from './index.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
@@ -339,6 +339,57 @@ try {
       badPlan.ok === false && badPlan.status === 'missing-python', badPlan.status)
   } finally {
     rmSync(probeRoot, { recursive: true, force: true })
+  }
+}
+
+// --- DSH bundled primary-runtime Python auto-discovery -------------------
+{
+  const pyWork = mkdtempSync(join(TEST_TMP, '.selftest-dsh-py-'))
+  try {
+    const fakeRoot = join(pyWork, 'install')
+    const fakeHome = join(pyWork, 'dsh-home')
+    const fakeRes = join(pyWork, 'app-resources')
+    const winRel = ['dependencies', 'python', 'python.exe']
+    const posixRel = ['dependencies', 'python', 'bin', 'python3']
+    const homeWinPy = join(fakeHome, 'dsh-runtimes', 'dsh-primary-runtime', ...winRel)
+    const resWinPy = join(fakeRes, 'runtime', 'primary-runtime', ...winRel)
+    const homePosixPy = join(fakeHome, 'dsh-runtimes', 'dsh-primary-runtime', ...posixRel)
+    mkdirSync(join(fakeHome, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'bin'), { recursive: true })
+    mkdirSync(join(fakeRes, 'runtime', 'primary-runtime', 'dependencies', 'python'), { recursive: true })
+    writeFileSync(homeWinPy, '', 'utf8')
+    writeFileSync(resWinPy, '', 'utf8')
+    writeFileSync(homePosixPy, '', 'utf8')
+
+    const winCandidates = setupModule.findDshRuntimePythons({ home: fakeHome, resourcesPath: fakeRes, platform: 'win32' })
+    check('findDshRuntimePythons finds DSH home and resources Pythons on win32',
+      winCandidates[0] === homeWinPy && winCandidates[1] === resWinPy, winCandidates)
+
+    const posixCandidates = setupModule.findDshRuntimePythons({ home: fakeHome, resourcesPath: fakeRes, platform: 'linux' })
+    check('findDshRuntimePythons finds dependencies/python/bin/python3 on POSIX',
+      posixCandidates[0] === homePosixPy, posixCandidates)
+
+    const pickedHome = setupModule.findPython(fakeRoot, {
+      home: fakeHome, resourcesPath: fakeRes, platform: 'win32', ignoreEnv: true, pathCandidates: [], skipProbe: true,
+    })
+    check('findPython falls back to DSH home primary-runtime when PATH has no Python',
+      pickedHome === homeWinPy, pickedHome)
+
+    const pickedRes = setupModule.findPython(fakeRoot, {
+      home: join(pyWork, 'empty-home'), resourcesPath: fakeRes, platform: 'win32', ignoreEnv: true, pathCandidates: [], skipProbe: true,
+    })
+    check('findPython falls back to Electron resourcesPath primary-runtime before workspace-deps runs',
+      pickedRes === resWinPy, pickedRes)
+
+    const viaResolve = resolvePython('', fakeRoot, {
+      home: fakeHome, resourcesPath: fakeRes, platform: 'win32', ignoreEnv: true, pathCandidates: [], skipProbe: true,
+    })
+    check('resolvePython reuses setup.findPython DSH runtime discovery', viaResolve === homeWinPy, viaResolve)
+
+    // Explicit config.pythonPath always wins.
+    check('resolvePython preserves explicit pythonPath over DSH runtime',
+      resolvePython('/custom/python', fakeRoot, { home: fakeHome, skipProbe: true }) === '/custom/python')
+  } finally {
+    rmSync(pyWork, { recursive: true, force: true })
   }
 }
 

@@ -250,6 +250,9 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (path === '/storage' && method === 'GET') return reply(apiState.storage)
   if (path === '/storage' && method === 'POST') {
+    if (apiState.storageSwitchDelayMs > 0 && body.backend) {
+      await new Promise((r) => setTimeout(r, apiState.storageSwitchDelayMs))
+    }
     if (body.backend) apiState.storage.backend = body.backend
     if (body.hybridVector !== undefined) apiState.storage.hybridVector = Boolean(body.hybridVector)
     return reply(Object.assign({ ok: true }, apiState.storage))
@@ -472,6 +475,31 @@ try {
   check('hybridVector toggle sends POST /storage { hybridVector: true }',
     requests.some((r) => r.method === 'POST' && r.path === '/storage' && r.body.hybridVector === true),
     requests.filter((r) => r.path === '/storage'))
+
+  // Switch storage backend wiki -> mem0 -> wiki and verify animated progress + success feedback
+  apiState.storageSwitchDelayMs = 40
+  const mem0SwitchBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('mem0 向量库'))[0]
+  check('Storage tab renders sliding segmented thumb and mem0 switch button',
+    Boolean(mem0SwitchBtn) && findAll(harness.tree(), (n) => n.props && n.props.className === 'mem0-seg-thumb').length === 1)
+  mem0SwitchBtn.props.onClick()
+  await flush(10)
+  check('Switching to mem0 renders animated progress bar and switching status',
+    textOf(harness.tree()).includes('正在切换至 mem0 向量库')
+      && findAll(harness.tree(), (n) => n.props && n.props.className === 'mem0-progress-bar').length === 1)
+  await flush(60)
+  check('Switching to mem0 displays success toast and banner with backend name',
+    textOf(harness.tree()).includes('切换 mem0 向量库后端成功')
+      && textOf(harness.tree()).includes('切换成功：已启用 mem0 向量库后端')
+      && findAll(harness.tree(), (n) => n.props && n.props.className === 'mem0-switch-toast').length === 1
+      && findAll(harness.tree(), (n) => n.props && n.props.className === 'mem0-check-pop').length >= 1)
+
+  const wikiSwitchBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('Markdown LLM Wiki'))[0]
+  wikiSwitchBtn.props.onClick()
+  await flush(60)
+  check('Switching back to wiki displays Markdown LLM Wiki success toast and banner',
+    textOf(harness.tree()).includes('切换 Markdown LLM Wiki 后端成功')
+      && textOf(harness.tree()).includes('切换成功：已启用 Markdown LLM Wiki 后端'))
+  apiState.storageSwitchDelayMs = 0
   harness.unmount()
 } catch (error) {
   check('Settings interactive smoke throws no errors', false, String(error && error.stack ? error.stack : error))
