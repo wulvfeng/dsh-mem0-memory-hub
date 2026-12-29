@@ -1,12 +1,12 @@
 {
   "format": 1,
   "title": {
-    "en": "LLM Wiki & mem0 Memory Hub",
-    "zh": "LLM Wiki + mem0 长期记忆中心"
+    "en": "LLM Wiki, mem0 Memory & Dot Assistant",
+    "zh": "LLM Wiki + mem0 长期记忆与 Dot 助理"
   },
   "description": {
-    "en": "Markdown LLM Wiki (default) with optional mem0 vector backend, three-tier memory scopes, layered personas, and a sidebar manager for DeepSeek Harness.",
-    "zh": "默认本地 Markdown LLM Wiki、可选 mem0 向量后端，支持会话/项目/全局三层记忆隔离、分层人设注入与侧边栏百科和记忆管理面板。"
+    "en": "Local Markdown LLM Wiki (default), optional mem0 vector backend with PyPI mirror fallback, three-tier memory scopes, layered personas/instructions, themed Canvas knowledge graph, and the Dot Global Project Assistant (progress reports + SSE streaming Q&A).",
+    "zh": "默认本地 Markdown LLM Wiki、可选 mem0 向量后端（内置国内 PyPI 镜像自动回退与依赖隔离），支持三层记忆与人设/指令热更新、深浅画布知识图谱，以及 Dot 全局项目助理（实时汇报 + SSE 流式问答）。"
   },
   "metadata": {
     "categories": {
@@ -36,12 +36,12 @@
     {
       "name": "dsh-llmwiki-mem0",
       "title": {
-        "en": "LLM Wiki & mem0 Long-Term Memory",
-        "zh": "LLM Wiki + mem0 长期记忆"
+        "en": "LLM Wiki, mem0 Memory & Dot Assistant",
+        "zh": "LLM Wiki + mem0 长期记忆与 Dot 助理"
       },
       "description": {
-        "en": "Markdown LLM Wiki and optional mem0 long-term memory, per-session persona, and a sidebar memory manager for DeepSeek Harness",
-        "zh": "Markdown LLM Wiki（默认）与可选 mem0 向量记忆，支持三层作用域隔离、主题百科与冲突合并、原文溯源、分层人设与侧边栏管理面板。"
+        "en": "Markdown LLM Wiki (default), optional mem0 vector memory, layered personas/instructions, themed Canvas 2D knowledge graph, and the Dot Global Project Assistant with SSE streaming Q&A.",
+        "zh": "默认 Markdown LLM Wiki 与可选 mem0 向量记忆（国内源自动回退+依赖隔离），内置三层隔离与热更新人设/指令、深浅画布知识图谱，以及 Dot 全局项目助理（实时汇报+SSE 流式问答）。"
       },
       "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9Im1lbTAgbWVtb3J5Ij4NCiAgPGRlZnM+DQogICAgPGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+DQogICAgICA8c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM0ZjdjZmYiLz4NCiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzdiNWNmZiIvPg0KICAgIDwvbGluZWFyR3JhZGllbnQ+DQogIDwvZGVmcz4NCiAgPHJlY3QgeD0iNCIgeT0iNCIgd2lkdGg9IjU2IiBoZWlnaHQ9IjU2IiByeD0iMTQiIGZpbGw9InVybCgjZykiLz4NCiAgPGcgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS13aWR0aD0iMy4yIiBvcGFjaXR5PSIwLjk1Ij4NCiAgICA8cmVjdCB4PSIxNyIgeT0iMTgiIHdpZHRoPSIzMCIgaGVpZ2h0PSI5IiByeD0iNC41Ii8+DQogICAgPHJlY3QgeD0iMTciIHk9IjI5LjUiIHdpZHRoPSIyMiIgaGVpZ2h0PSI5IiByeD0iNC41IiBvcGFjaXR5PSIwLjgiLz4NCiAgICA8cmVjdCB4PSIxNyIgeT0iNDEiIHdpZHRoPSIxNCIgaGVpZ2h0PSI3IiByeD0iMy41IiBvcGFjaXR5PSIwLjYiLz4NCiAgPC9nPg0KICA8Y2lyY2xlIGN4PSI0NSIgY3k9IjQ0LjUiIHI9IjQuNSIgZmlsbD0iI2ZmZmZmZiIgb3BhY2l0eT0iMC45MiIvPg0KPC9zdmc+DQo=",
       "author": "wulvfeng",
@@ -59,6 +59,9 @@
           "markdown",
           "qdrant",
           "persona",
+          "assistant",
+          "dot",
+          "knowledge-graph",
           "long-term-memory"
         ],
         "labels": [
@@ -73,7 +76,7 @@
           "source": {
             "type": "git",
             "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "24b201e38fc52424e6b7d62cd7f7455072ec4e49"
+            "commit": "abb657a351090e1647b4c7e299f7aaab01e33718"
           },
           "engines": {
             "dsh": "^0.3.0-rc.1 || ^0.4.0-rc.1"
