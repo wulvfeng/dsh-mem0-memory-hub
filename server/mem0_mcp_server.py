@@ -1702,6 +1702,7 @@ DEFAULT_GRAPH_CONFIG = {
     "limit": 120,
     "hops": 2,
     "showOrphans": True,
+    "theme": "auto",
     "edges": {
         "links": True,
         "tags": True,
@@ -1725,11 +1726,15 @@ def _normalize_graph_config(raw: dict | None) -> dict:
         hops = max(1, min(int(src.get("hops") or DEFAULT_GRAPH_CONFIG["hops"]), 3))
     except (TypeError, ValueError):
         hops = DEFAULT_GRAPH_CONFIG["hops"]
+    theme = str(src.get("theme") or DEFAULT_GRAPH_CONFIG["theme"]).strip().lower()
+    if theme not in ("auto", "light", "dark"):
+        theme = DEFAULT_GRAPH_CONFIG["theme"]
     return {
         "layout": layout,
         "limit": limit,
         "hops": hops,
         "showOrphans": bool(src.get("showOrphans", DEFAULT_GRAPH_CONFIG["showOrphans"])),
+        "theme": theme,
         "edges": {
             "links": bool(edges_src.get("links", DEFAULT_GRAPH_CONFIG["edges"]["links"])),
             "tags": bool(edges_src.get("tags", DEFAULT_GRAPH_CONFIG["edges"]["tags"])),

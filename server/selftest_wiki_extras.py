@@ -355,11 +355,11 @@ def main() -> int:
     ego = wiki.graph_overview(focus_id=g_b["id"], hops=1, include_links=True, include_tags=False, include_hierarchy=False)
     ego_ids = {n["id"] for n in ego["nodes"]}
     check("focus ego graph reaches linked neighbor", g_a["id"] in ego_ids and g_b["id"] in ego_ids and g_other["id"] not in ego_ids, ego_ids)
-    saved_cfg = srv.save_graph_config({"layout": "cluster", "limit": 240, "showOrphans": False, "edges": {"links": True, "tags": False, "hierarchy": True, "similar": True}})
+    saved_cfg = srv.save_graph_config({"layout": "cluster", "limit": 240, "showOrphans": False, "theme": "light", "edges": {"links": True, "tags": False, "hierarchy": True, "similar": True}})
     check("graph config persists normalized defaults",
           saved_cfg.get("ok") is True and srv.graph_config()["layout"] == "cluster"
           and srv.graph_config()["limit"] == 240 and srv.graph_config()["edges"]["similar"] is True
-          and srv.graph_config()["showOrphans"] is False, saved_cfg)
+          and srv.graph_config()["showOrphans"] is False and srv.graph_config()["theme"] == "light", saved_cfg)
 
     print()
     print("failures:", len(FAILURES), FAILURES if FAILURES else "")

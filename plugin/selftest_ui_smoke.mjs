@@ -685,6 +685,16 @@ try {
   await flush(30)
   const canvases = findAll(harness.tree(), (n) => n.type === 'canvas')
   check('GraphView renders Canvas graph cleanly', canvases.length > 0 && requests.some((r) => r.path.startsWith('/wiki/graph/all')))
+  const themeSel = findAll(harness.tree(), (n) => n.type === 'select' && n.props.title === '切换知识图谱画布主题')[0]
+  check('GraphView renders canvas theme selector (auto/light/dark)', Boolean(themeSel))
+  if (themeSel) {
+    const prevGraphCalls = requests.filter((r) => r.path.startsWith('/wiki/graph/all')).length
+    themeSel.props.onChange({ target: { value: 'light' } })
+    await flush(20)
+    check('Changing graph theme persists /wiki/graph/config without refetching graph nodes',
+      requests.some((r) => r.method === 'POST' && r.path === '/wiki/graph/config' && r.body && r.body.config && r.body.config.theme === 'light')
+        && requests.filter((r) => r.path.startsWith('/wiki/graph/all')).length === prevGraphCalls)
+  }
   const cfgBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('配置'))[0]
   if (cfgBtn) {
     cfgBtn.props.onClick()

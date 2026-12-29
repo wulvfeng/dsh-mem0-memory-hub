@@ -1028,6 +1028,7 @@ const DEFAULT_GRAPH_CONFIG = {
   limit: 120,
   hops: 2,
   showOrphans: true,
+  theme: 'auto',
   edges: { links: true, tags: true, hierarchy: true, similar: false },
 }
 
@@ -1035,6 +1036,8 @@ function normalizeGraphConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const e = src.edges && typeof src.edges === 'object' ? src.edges : {}
   const layout = src.layout === 'cluster' ? 'cluster' : 'force'
+  const rawTheme = String(src.theme || DEFAULT_GRAPH_CONFIG.theme).trim().toLowerCase()
+  const theme = (rawTheme === 'light' || rawTheme === 'dark' || rawTheme === 'auto') ? rawTheme : 'auto'
   const limitRaw = Number(src.limit)
   const limit = Number.isFinite(limitRaw) ? Math.max(20, Math.min(500, Math.round(limitRaw))) : DEFAULT_GRAPH_CONFIG.limit
   const hopsRaw = Number(src.hops)
@@ -1044,6 +1047,7 @@ function normalizeGraphConfig(raw) {
     limit: limit,
     hops: hops,
     showOrphans: src.showOrphans === undefined ? DEFAULT_GRAPH_CONFIG.showOrphans : Boolean(src.showOrphans),
+    theme: theme,
     edges: {
       links: e.links === undefined ? DEFAULT_GRAPH_CONFIG.edges.links : Boolean(e.links),
       tags: e.tags === undefined ? DEFAULT_GRAPH_CONFIG.edges.tags : Boolean(e.tags),
@@ -5241,6 +5245,71 @@ function resolveGraphHoverText(node, titles) {
   return raw.length > 64 ? raw.slice(0, 63) + '…' : raw
 }
 
+function resolveGraphPalette(themeMode, hostIsDark) {
+  const mode = themeMode === 'light' ? 'light' : (themeMode === 'dark' ? 'dark' : (hostIsDark ? 'dark' : 'light'))
+  if (mode === 'dark') {
+    return {
+      mode: 'dark',
+      canvasBg: '#131826',
+      gridDot: 'rgba(148, 163, 184, 0.16)',
+      accent: '#60a5fa',
+      success: '#34d399',
+      warn: '#fbbf24',
+      hierarchyEdge: 'rgba(148, 163, 184, 0.48)',
+      border: 'rgba(148, 163, 184, 0.52)',
+      surface: '#1e293b',
+      pillBg: 'rgba(30, 41, 59, 0.94)',
+      halo: 'rgba(19, 24, 38, 0.92)',
+      text: '#f1f5f9',
+      textSoft: '#cbd5e1',
+      legendBg: 'rgba(30, 41, 59, 0.88)',
+      legendBorder: 'rgba(148, 163, 184, 0.3)',
+      legendText: '#cbd5e1',
+    }
+  }
+  return {
+    mode: 'light',
+    canvasBg: '#f8fafc',
+    gridDot: 'rgba(15, 23, 42, 0.085)',
+    accent: '#4f6ef7',
+    success: '#0f9d6e',
+    warn: '#d97706',
+    hierarchyEdge: 'rgba(100, 116, 139, 0.42)',
+    border: 'rgba(148, 163, 184, 0.6)',
+    surface: '#ffffff',
+    pillBg: 'rgba(255, 255, 255, 0.95)',
+    halo: 'rgba(248, 250, 252, 0.94)',
+    text: '#0f172a',
+    textSoft: '#334155',
+    legendBg: 'rgba(255, 255, 255, 0.9)',
+    legendBorder: 'rgba(148, 163, 184, 0.38)',
+    legendText: '#475569',
+  }
+}
+
+function detectHostDark(el) {
+  try {
+    if (el && typeof window !== 'undefined' && typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof window.getComputedStyle === 'function') {
+      const probe = document.createElement('span')
+      probe.style.position = 'absolute'
+      probe.style.visibility = 'hidden'
+      probe.style.color = 'var(--mem0-bg, Canvas)'
+      el.appendChild(probe)
+      const out = String(window.getComputedStyle(probe).color || '').trim()
+      if (probe.parentNode) probe.parentNode.removeChild(probe)
+      const m = out.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i)
+      if (m) {
+        const lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3])
+        return lum < 140
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return Boolean(window.matchMedia('(prefers-color-scheme: dark)').matches)
+    }
+  } catch (error) { void error }
+  return false
+}
+
 function drawRoundedRectPath(ctx, x, y, w, h, r) {
   const rr = Math.min(r, w / 2, h / 2)
   ctx.beginPath()
@@ -5366,50 +5435,18 @@ function GraphView(props) {
   useEffect(function () {
     if (!configSyncedRef.current) return
     fetchGraph(config, project, scopeFilter, focusId)
-  }, [config, project, scopeFilter, focusId, fetchGraph])
+  }, [config.layout, config.limit, config.hops, config.showOrphans, config.edges.links, config.edges.tags, config.edges.hierarchy, config.edges.similar, project, scopeFilter, focusId, fetchGraph])
 
   const W = 920
   const H = 560
 
   const readPalette = useCallback(function () {
     const el = boxRef.current || canvasRef.current
-    const fallback = {
-      accent: '#4f6ef7', success: '#0f9d6e', warn: '#b7791f',
-      border: 'rgba(128,128,128,0.35)', text: '#111827', textSoft: '#6b7280', surface: '#ffffff',
-    }
-    if (!el || typeof window === 'undefined' || typeof document === 'undefined' || typeof document.createElement !== 'function' || typeof window.getComputedStyle !== 'function') {
-      paletteRef.current = fallback
-      return fallback
-    }
-    try {
-      const probe = document.createElement('span')
-      probe.style.position = 'absolute'
-      probe.style.visibility = 'hidden'
-      probe.style.pointerEvents = 'none'
-      el.appendChild(probe)
-      const resolveColor = function (expr, def) {
-        probe.style.color = ''
-        probe.style.color = expr
-        const out = String(window.getComputedStyle(probe).color || '').trim()
-        return out || def
-      }
-      const pal = {
-        accent: resolveColor('var(--mem0-accent, #4f6ef7)', fallback.accent),
-        success: resolveColor('var(--mem0-success, #0f9d6e)', fallback.success),
-        warn: resolveColor('var(--mem0-warn, #b7791f)', fallback.warn),
-        border: resolveColor('var(--mem0-border-strong, rgba(128,128,128,0.35))', fallback.border),
-        text: resolveColor('var(--mem0-text, #111827)', fallback.text),
-        textSoft: resolveColor('var(--mem0-text-soft, #6b7280)', fallback.textSoft),
-        surface: resolveColor('var(--mem0-surface, #ffffff)', fallback.surface),
-      }
-      if (probe.parentNode) probe.parentNode.removeChild(probe)
-      paletteRef.current = pal
-      return pal
-    } catch (e) {
-      paletteRef.current = fallback
-      return fallback
-    }
-  }, [])
+    const hostDark = detectHostDark(el)
+    const pal = resolveGraphPalette(config.theme || 'auto', hostDark)
+    paletteRef.current = pal
+    return pal
+  }, [config.theme])
 
   const drawGraph = useCallback(function () {
     const canvas = canvasRef.current
@@ -5432,6 +5469,20 @@ function GraphView(props) {
     ctx.save()
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, cw, ch)
+    // Subtle spatial dot-grid backdrop so both light and dark canvases feel clean and legible.
+    if (typeof ctx.fillRect === 'function') {
+      ctx.fillStyle = pal.canvasBg
+      ctx.fillRect(0, 0, cw, ch)
+      const gridStep = Math.max(18, Math.min(44, 24 * Math.max(0.75, Math.min(1.6, v.zoom))))
+      const gx0 = ((offX + v.x * fit) % gridStep + gridStep) % gridStep
+      const gy0 = ((offY + v.y * fit) % gridStep + gridStep) % gridStep
+      ctx.fillStyle = pal.gridDot
+      for (let gx = gx0; gx < cw; gx += gridStep) {
+        for (let gy = gy0; gy < ch; gy += gridStep) {
+          ctx.fillRect(gx - 0.75, gy - 0.75, 1.5, 1.5)
+        }
+      }
+    }
     if (!sim.n) { ctx.restore(); return }
 
     ctx.translate(offX + v.x * fit, offY + v.y * fit)
@@ -5447,10 +5498,10 @@ function GraphView(props) {
 
     // 1. Batched edges by kind (0=hierarchy, 1=link, 2=tag, 3=similar) for minimal canvas state switches.
     const edgeStyles = [
-      { color: pal.border, width: 1.0, dash: null, alpha: 0.45 },
-      { color: pal.accent, width: 1.8, dash: null, alpha: 0.88 },
-      { color: pal.success, width: 1.1, dash: [5, 3], alpha: 0.52 },
-      { color: pal.warn, width: 1.1, dash: [2, 3], alpha: 0.48 },
+      { color: pal.hierarchyEdge || pal.border, width: 1.05, dash: null, alpha: pal.mode === 'dark' ? 0.62 : 0.48 },
+      { color: pal.accent, width: 1.85, dash: null, alpha: pal.mode === 'dark' ? 0.94 : 0.88 },
+      { color: pal.success, width: 1.15, dash: [5, 3], alpha: pal.mode === 'dark' ? 0.68 : 0.55 },
+      { color: pal.warn, width: 1.15, dash: [2, 3], alpha: pal.mode === 'dark' ? 0.64 : 0.52 },
     ]
     const ec = sim.ec
     const eSrc = sim.eSrc
@@ -5539,6 +5590,14 @@ function GraphView(props) {
         ctx.stroke()
         ctx.globalAlpha = isHot ? 1 : 0.18
       }
+      if (pal.mode === 'dark' && isHot && (isGroup || isSel || isHov || isTopic)) {
+        ctx.beginPath()
+        ctx.arc(x, y, r + 4.5, 0, Math.PI * 2)
+        ctx.fillStyle = col
+        ctx.globalAlpha = isSel || isHov ? 0.28 : 0.16
+        ctx.fill()
+        ctx.globalAlpha = 1
+      }
 
       ctx.beginPath()
       ctx.arc(x, y, r, 0, Math.PI * 2)
@@ -5602,7 +5661,7 @@ function GraphView(props) {
         ctx.font = '600 ' + fontSize.toFixed(1) + 'px system-ui, -apple-system, sans-serif'
         ctx.lineWidth = 3 * labelScale
         ctx.lineJoin = 'round'
-        ctx.strokeStyle = pal.surface
+        ctx.strokeStyle = pal.halo || pal.surface
         if (typeof ctx.strokeText === 'function') ctx.strokeText(text, xs[i], ty)
         ctx.fillStyle = isSel ? pal.text : pal.textSoft
         ctx.fillText(text, xs[i], ty)
@@ -5616,7 +5675,7 @@ function GraphView(props) {
         const col = n.scope === 'global' ? pal.accent : (n.scope === 'project' ? pal.success : pal.warn)
         ctx.globalAlpha = isHot ? 0.94 : 0.22
         drawRoundedRectPath(ctx, xs[i] - bw * 0.5, ty, bw, bh, 4 * labelScale)
-        ctx.fillStyle = pal.surface
+        ctx.fillStyle = pal.pillBg || pal.surface
         ctx.fill()
         ctx.lineWidth = (isSel ? 1.3 : 0.85) * labelScale
         ctx.strokeStyle = isSel || isSelNeighbor ? col : pal.border
@@ -5675,7 +5734,7 @@ function GraphView(props) {
         const hCol = hn.scope === 'global' ? pal.accent : (hn.scope === 'project' ? pal.success : pal.warn)
         ctx.globalAlpha = 0.97
         drawRoundedRectPath(ctx, bx, by, boxW, boxH, 6 * invZ)
-        ctx.fillStyle = pal.surface
+        ctx.fillStyle = pal.pillBg || pal.surface
         ctx.fill()
         ctx.lineWidth = 1.2 * invZ
         ctx.strokeStyle = hCol
@@ -5884,6 +5943,7 @@ function GraphView(props) {
   }, [graph, config.layout, startAnimation, syncCanvasSize])
 
   useEffect(function () { scheduleDraw() }, [selectedId, focusId, scheduleDraw])
+  useEffect(function () { readPalette(); scheduleDraw() }, [config.theme, readPalette, scheduleDraw])
 
   useEffect(function () {
     syncCanvasSize()
@@ -6002,6 +6062,12 @@ function GraphView(props) {
   const selectedNode = selectedId ? nodeMap[selectedId] : null
   const nodes = (graph && graph.nodes) || []
   const edges = (graph && graph.edges) || []
+  const activePal = resolveGraphPalette(config.theme || 'auto', detectHostDark(boxRef.current))
+  const changeGraphTheme = function (nextTheme) {
+    const nextCfg = normalizeGraphConfig(Object.assign({}, config, { theme: nextTheme }))
+    setConfig(nextCfg)
+    post('/wiki/graph/config', { config: nextCfg })
+  }
   const selectedRelations = useMemo(function () {
     if (!selectedNode) return []
     const out = []
@@ -6046,6 +6112,15 @@ function GraphView(props) {
           h('option', { value: 'project' }, '项目级'),
           h('option', { value: 'session' }, '会话级')),
         h('span', { style: S.spacer }),
+        h('select', {
+          style: Object.assign({}, S.select, { height: '26px' }),
+          value: config.theme || 'auto',
+          title: '切换知识图谱画布主题',
+          onChange: function (e) { changeGraphTheme(e.target.value) },
+        },
+          h('option', { value: 'auto' }, '画布：跟随系统'),
+          h('option', { value: 'light' }, '画布：浅色清爽'),
+          h('option', { value: 'dark' }, '画布：深色星空')),
         h(Button, { size: 'xs', icon: 'sliders', kind: showConfig ? 'primary' : 'ghost', onClick: function () { setShowConfig(!showConfig) } }, '图谱配置'),
         h(Button, { size: 'xs', kind: 'ghost', onClick: function () { viewRef.current = { x: 0, y: 0, zoom: 1 }; if (graph) startAnimation(graph.nodes || [], graph.edges || [], config.layout, true); else scheduleDraw() } }, '重置视图'),
         h(Button, { size: 'xs', kind: 'ghost', icon: 'refresh', disabled: loading, onClick: function () { fetchGraph(config, project, scopeFilter, focusId) } }, '刷新')),
@@ -6096,7 +6171,7 @@ function GraphView(props) {
         : null,
       error ? h(ErrorBox, null, error) : null,
       h('div', { style: { display: 'flex', gap: '10px', flex: 1, minHeight: 0 } },
-        h('div', { ref: boxRef, style: { flex: 1, minWidth: 0, position: 'relative', borderRadius: '11px', border: '1px solid ' + T.border, background: T.sunken, overflow: 'hidden' } },
+        h('div', { ref: boxRef, style: { flex: 1, minWidth: 0, position: 'relative', borderRadius: '11px', border: '1px solid ' + T.border, background: activePal.canvasBg, overflow: 'hidden' } },
           loading && !nodes.length ? h('div', { style: S.empty }, '图谱计算中…') : null,
           !loading && !nodes.length
             ? h(EmptyState, { icon: 'graph', title: '当前条件下没有可展示的节点', hint: '尝试切回「全部项目」或勾选「归属骨架 / 显示孤立节点」。' })
@@ -6112,7 +6187,7 @@ function GraphView(props) {
           h('div', {
             style: {
               position: 'absolute', left: '10px', bottom: '10px', padding: '5px 9px', borderRadius: '8px',
-              background: T.surface, border: '1px solid ' + T.border, fontSize: '10.5px', color: T.dim,
+              background: activePal.legendBg, border: '1px solid ' + activePal.legendBorder, fontSize: '10.5px', color: activePal.legendText,
               display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap',
             },
           },
@@ -7932,6 +8007,7 @@ Object.assign(exports, {
   SessionsView: SessionsView, AssistView: AssistView, DotPanel: DotPanel, DotConfigModal: DotConfigModal, isProjectWatchedByDot: isProjectWatchedByDot, Modal: Modal,
   embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse, GraphView: GraphView, WikiView: WikiView, MarkdownView: MarkdownView, summarizeMarkdown: summarizeMarkdown, renderInlineMd: renderInlineMd, stripMdInline: stripMdInline, DEFAULT_GRAPH_CONFIG: DEFAULT_GRAPH_CONFIG, normalizeGraphConfig: normalizeGraphConfig, layoutGraph: layoutGraph, zoomAroundPoint: zoomAroundPoint,
   shouldShowGraphNodeLabel: shouldShowGraphNodeLabel, resolveGraphNodeLabel: resolveGraphNodeLabel, resolveGraphHoverText: resolveGraphHoverText,
+  resolveGraphPalette: resolveGraphPalette,
 })
 
 exports.apply = function apply(ctx) {

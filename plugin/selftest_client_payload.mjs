@@ -148,7 +148,18 @@ if (typeof normGraph === 'function' && typeof layGraph === 'function') {
     defGraph.layout === 'force' && defGraph.limit === 120 && defGraph.edges.links && defGraph.edges.tags && defGraph.edges.hierarchy && !defGraph.edges.similar, defGraph)
   const custom = normGraph({ layout: 'cluster', limit: 9999, hops: 0, showOrphans: false, edges: { similar: true, tags: false } })
   check('normalizeGraphConfig clamps bounds and merges defaults',
-    custom.layout === 'cluster' && custom.limit === 500 && custom.hops === 1 && custom.showOrphans === false && custom.edges.links === true && custom.edges.tags === false && custom.edges.similar === true, custom)
+    custom.layout === 'cluster' && custom.limit === 500 && custom.hops === 1 && custom.showOrphans === false && custom.theme === 'auto' && custom.edges.links === true && custom.edges.tags === false && custom.edges.similar === true, custom)
+  const themed = normGraph({ theme: 'light' })
+  check('normalizeGraphConfig preserves valid graph canvas theme', themed.theme === 'light' && normGraph({ theme: 'bogus' }).theme === 'auto', themed)
+  if (typeof exported?.resolveGraphPalette === 'function') {
+    const lightPal = exported.resolveGraphPalette('light', true)
+    const darkPal = exported.resolveGraphPalette('dark', false)
+    const autoDark = exported.resolveGraphPalette('auto', true)
+    check('resolveGraphPalette honors explicit light/dark override and host auto-detection',
+      lightPal.mode === 'light' && lightPal.canvasBg === '#f8fafc'
+        && darkPal.mode === 'dark' && darkPal.canvasBg === '#131826' && darkPal.text === '#f1f5f9'
+        && autoDark.mode === 'dark')
+  }
   const pos = layGraph([
     { id: 'grp:global', kind: 'group', scope: 'global', project: '' },
     { id: 'm1', kind: 'memory', scope: 'global', project: '' },
