@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "LLM Wiki & mem0 Memory",
-    "description": "Three-tier long-term memory (session, project, global) and per-session assistant personas for DeepSeek Harness. Defaults to a local Markdown LLM Wiki (no embeddings or external vector DB required, with topic pages, wikilinks, reconciliation, and transcript provenance) and optionally switches to the mem0 vector backend (Qdrant). Finished turns are distilled automatically; the sidebar provides memory cards, a wiki editor, knowledge lint, and promotion tools. Restart DeepSeek Harness after install or upgrade.",
+    "title": "LLM Wiki, mem0 Memory & Dot Assistant",
+    "description": "Three-tier long-term memory (session, project, global), layered hot-reloaded personas/instructions, and the Dot Global Project Assistant (progress reports + SSE streaming cross-project Q&A) for DeepSeek Harness. Defaults to a local Markdown LLM Wiki with topic pages, reconciliation, transcript provenance, and a Canvas 2D knowledge graph with light/dark canvas themes; optionally switches to mem0 + Qdrant with isolated dependency setup, PyPI mirror fallback, and embedding preflight. Restart DeepSeek Harness after install or upgrade.",
     "detail": "docs/DETAIL.md"
   }
 }

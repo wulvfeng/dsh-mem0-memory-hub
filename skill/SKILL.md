@@ -1,10 +1,10 @@
 ---
 name: mem0-memory
-description: Three-tier long-term memory (session / project / global) backed by mem0. Use it to recall stored preferences, project decisions, and this conversation's context before answering, and to promote durable new facts. Trigger on "你还记得", "我之前说过", "记住", "记一下", "我的偏好", or when personal context would change the answer.
+description: Three-tier long-term memory (session / project / global) backed by local Markdown LLM Wiki (default) or optional mem0 vector store. Use it to recall stored preferences, project decisions, and this conversation's context before answering, and to promote durable new facts. Trigger on "你还记得", "我之前说过", "记住", "记一下", "我的偏好", or when personal context would change the answer.
 whenToUse: User asks about their preferences, history, or past decisions; or shares a durable fact worth remembering across sessions.
 ---
 
-# mem0 三层记忆
+# LLM Wiki / mem0 三层长期记忆
 
 | scope | 可见范围 | 内容 |
 |---|---|---|

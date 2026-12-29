@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "LLM Wiki + mem0 长期记忆",
-    "description": "为 DeepSeek Harness 提供三层长期记忆（会话 / 项目 / 全局）与按会话定制的助理人设。默认使用本地 Markdown LLM Wiki（无需 embedding 与外部向量库，支持主题百科、[[双链]] 图谱、冲突合并与原文溯源），也可在设置中一键切换 mem0 向量后端（Qdrant）。对话后台自动提炼并合并记忆；侧边栏提供记忆卡片、百科分屏编辑、知识体检与晋升管理。安装或升级后需重启 DeepSeek Harness 生效。",
+    "title": "LLM Wiki + mem0 长期记忆与 Dot 助理",
+    "description": "为 DeepSeek Harness 提供三层长期记忆（会话 / 项目 / 全局）、三层人设与指令热更新，以及 Dot 全局项目助理（实时项目进展汇报 + SSE 流式跨项目问答）。默认采用本地 Markdown LLM Wiki（无需 embedding 与 Docker，支持主题百科、关系优先 Canvas 知识图谱与深浅画布切换、冲突合并与原文溯源），可按需切至 mem0 向量后端（内置国内 PyPI 镜像自动回退、依赖与 Wiki 彻底隔离及向量化前置校验）。兼容 DSH 0.3.x / 0.4.0-rc.1，安装或升级后请重启 DSH 生效。",
     "detail": "docs/DETAIL.zh.md"
   }
 }
