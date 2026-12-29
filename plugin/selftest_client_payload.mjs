@@ -180,8 +180,14 @@ if (typeof normGraph === 'function' && typeof layGraph === 'function') {
         && showLabel(grpProj, { isHovered: false, zoom: 1 }) === true
         && showLabel(grpSess, { isHovered: false, zoom: 1 }) === true)
     check('zooming in never floods memory or topic labels without hover',
-      showLabel(memNode, { isHovered: false, zoom: 3.0 }) === false
-        && showLabel(topicNode, { isHovered: false, zoom: 3.0 }) === false)
+      showLabel(memNode, { isHovered: false, zoom: 3.0, hasRelationEdge: false }) === false
+        && showLabel(topicNode, { isHovered: false, zoom: 3.0, hasRelationEdge: false }) === false)
+    check('memories connected by relation edges show content by default',
+      showLabel(memNode, { isHovered: false, zoom: 1.0, hasSelection: false, hasRelationEdge: true }) === true)
+    check('clicking a node reveals content for itself and connected neighbors while hiding unrelated memories',
+      showLabel(memNode, { isHovered: false, hasSelection: true, isSelected: true, hasRelationEdge: false }) === true
+        && showLabel(memNode, { isHovered: false, hasSelection: true, isSelectedNeighbor: true, hasRelationEdge: false }) === true
+        && showLabel(topicNode, { isHovered: false, hasSelection: true, isSelected: false, isSelectedNeighbor: false, hasRelationEdge: true }) === false)
     check('hovering reveals memory and topic labels',
       showLabel(memNode, { isHovered: true, zoom: 1.0 }) === true
         && showLabel(topicNode, { isHovered: true, zoom: 1.0 }) === true)

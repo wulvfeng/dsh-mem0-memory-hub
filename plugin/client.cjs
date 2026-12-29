@@ -4328,8 +4328,12 @@ function zoomAroundPoint(view, sx, sy, factor) {
 
 function shouldShowGraphNodeLabel(node, state) {
   if (!node) return false
-  if (state && state.isHovered) return true
-  return node.kind === 'group'
+  const st = state || {}
+  if (st.isHovered) return true
+  if (node.kind === 'group') return true
+  if (st.isSelected || st.isSelectedNeighbor) return true
+  if (!st.hasSelection && st.hasRelationEdge) return true
+  return false
 }
 
 function resolveGraphNodeLabel(node, titles) {
@@ -4339,6 +4343,12 @@ function resolveGraphNodeLabel(node, titles) {
       || (titles && typeof titles[node.session] === 'string' && titles[node.session].trim())
       || ''
     if (mapped) return mapped.length > 18 ? mapped.slice(0, 17) + '…' : mapped
+  }
+  if (node.kind !== 'group') {
+    const raw = (node.isTopic && node.title && String(node.title).trim())
+      ? String(node.title).trim()
+      : String(node.memory || node.label || '').replace(/\s+/g, ' ').trim()
+    return raw.length > 22 ? raw.slice(0, 21) + '…' : raw
   }
   return String(node.label || '')
 }
@@ -4446,7 +4456,7 @@ function GraphView(props) {
     txs: new Float64Array(0), tys: new Float64Array(0),
     radii: new Float32Array(0),
     ec: 0, eSrc: new Int32Array(0), eDst: new Int32Array(0), eKind: new Uint8Array(0),
-    adj: [],
+    adj: [], relAdj: [], relCount: new Uint16Array(0),
     alpha: 0, raf: 0, drawRaf: 0, layout: 'force',
   })
 
@@ -4676,32 +4686,73 @@ function GraphView(props) {
       }
     }
 
-    // 3. Labels: only global / project / session group names stay visible by default;
-    // memory content is never flooded on zoom and appears only on node hover.
+    // 3. Labels: global/project/session names stay visible; nodes connected by
+    // relation edges (link/tag/similar) show compact content, and clicking any
+    // node reveals content for itself + all directly connected neighbors.
     ctx.textAlign = 'center'
     ctx.textBaseline = 'top'
     const titleMap = titlesRef.current || {}
     const labelScale = 1 / Math.max(0.85, Math.min(2.0, Math.sqrt(v.zoom)))
+    const hasSelection = selIdx >= 0
+    const selNeighbors = hasSelection ? (sim.adj[selIdx] || null) : null
+    const measureText = typeof ctx.measureText === 'function'
+      ? function (s, fs) { return (ctx.measureText(s) || {}).width || (s.length * fs * 0.65) }
+      : function (s, fs) { return s.length * fs * 0.65 }
+    let allowedRelSet = null
+    if (!hasSelection) {
+      const relCandidates = []
+      for (let i = 0; i < sim.n; i++) {
+        if (list[i].kind !== 'group' && sim.relCount && sim.relCount[i] > 0) relCandidates.push(i)
+      }
+      if (relCandidates.length > 28) {
+        relCandidates.sort(function (a, b) { return (sim.relCount[b] || 0) - (sim.relCount[a] || 0) })
+        allowedRelSet = new Set(relCandidates.slice(0, 28))
+      }
+    }
     for (let i = 0; i < sim.n; i++) {
       const n = list[i]
       const isGroup = n.kind === 'group'
       const isSel = i === selIdx
       const isHov = i === hovIdx
+      const isSelNeighbor = Boolean(selNeighbors && selNeighbors.has(i))
+      const hasRel = Boolean(sim.relCount && sim.relCount[i] > 0 && (!allowedRelSet || allowedRelSet.has(i)))
       const isHot = activeIdx < 0 || i === activeIdx || (activeNeighbors && activeNeighbors.has(i))
       if (isHov) continue // hovered node gets a dedicated top-layer pill below
-      if (!shouldShowGraphNodeLabel(n, { isHovered: false, zoom: v.zoom })) continue
+      if (!shouldShowGraphNodeLabel(n, {
+        isHovered: false, zoom: v.zoom, isSelected: isSel, isSelectedNeighbor: isSelNeighbor,
+        hasSelection: hasSelection, hasRelationEdge: hasRel,
+      })) continue
       const text = resolveGraphNodeLabel(n, titleMap)
       if (!text) continue
-      const fontSize = (n.scope === 'session' ? 10 : 10.8) * labelScale
-      ctx.globalAlpha = isHot ? 0.96 : 0.24
-      ctx.font = '600 ' + fontSize.toFixed(1) + 'px system-ui, -apple-system, sans-serif'
+      const fontSize = (isGroup ? (n.scope === 'session' ? 10 : 10.8) : (isSel ? 10.4 : 9.4)) * labelScale
       const ty = ys[i] + radii[i] + 4 * labelScale
-      ctx.lineWidth = 3 * labelScale
-      ctx.lineJoin = 'round'
-      ctx.strokeStyle = pal.surface
-      if (typeof ctx.strokeText === 'function') ctx.strokeText(text, xs[i], ty)
-      ctx.fillStyle = isSel ? pal.text : pal.textSoft
-      ctx.fillText(text, xs[i], ty)
+      if (isGroup) {
+        ctx.globalAlpha = isHot ? 0.96 : 0.24
+        ctx.font = '600 ' + fontSize.toFixed(1) + 'px system-ui, -apple-system, sans-serif'
+        ctx.lineWidth = 3 * labelScale
+        ctx.lineJoin = 'round'
+        ctx.strokeStyle = pal.surface
+        if (typeof ctx.strokeText === 'function') ctx.strokeText(text, xs[i], ty)
+        ctx.fillStyle = isSel ? pal.text : pal.textSoft
+        ctx.fillText(text, xs[i], ty)
+      } else {
+        ctx.font = (isSel ? '600 ' : '500 ') + fontSize.toFixed(1) + 'px system-ui, -apple-system, sans-serif'
+        const tw = measureText(text, fontSize)
+        const px = 5 * labelScale
+        const py = 2.5 * labelScale
+        const bw = tw + px * 2
+        const bh = fontSize * 1.32 + py * 2
+        const col = n.scope === 'global' ? pal.accent : (n.scope === 'project' ? pal.success : pal.warn)
+        ctx.globalAlpha = isHot ? 0.94 : 0.22
+        drawRoundedRectPath(ctx, xs[i] - bw * 0.5, ty, bw, bh, 4 * labelScale)
+        ctx.fillStyle = pal.surface
+        ctx.fill()
+        ctx.lineWidth = (isSel ? 1.3 : 0.85) * labelScale
+        ctx.strokeStyle = isSel || isSelNeighbor ? col : pal.border
+        ctx.stroke()
+        ctx.fillStyle = isSel || isSelNeighbor ? pal.text : pal.textSoft
+        ctx.fillText(text, xs[i], ty + py)
+      }
     }
 
     // 4. Hovered node tooltip pill drawn on top so memory text is only revealed on hover
@@ -4842,12 +4893,15 @@ function GraphView(props) {
     const tys = new Float64Array(n)
     const radii = new Float32Array(n)
     const adj = new Array(n)
+    const relAdj = new Array(n)
+    const relCount = new Uint16Array(n)
     const focId = focusIdRef.current
 
     for (let i = 0; i < n; i++) {
       const nd = list[i]
       idToIdx[nd.id] = i
       adj[i] = new Set()
+      relAdj[i] = new Set()
       const tc = targetCluster[nd.id] || { x: W / 2, y: H / 2 }
       txs[i] = tc.x; tys[i] = tc.y
       const prevIdx = !reseed && sim.idToIdx && sim.idToIdx[nd.id]
@@ -4874,6 +4928,10 @@ function GraphView(props) {
       eSrc[ec] = si; eDst[ec] = di
       eKind[ec] = e.kind === 'hierarchy' ? 0 : (e.kind === 'link' ? 1 : (e.kind === 'tag' ? 2 : 3))
       adj[si].add(di); adj[di].add(si)
+      if (eKind[ec] !== 0) {
+        relAdj[si].add(di); relAdj[di].add(si)
+        relCount[si] += 1; relCount[di] += 1
+      }
       ec++
     }
 
@@ -4888,6 +4946,7 @@ function GraphView(props) {
     sim.n = n; sim.nodes = list; sim.idToIdx = idToIdx
     sim.xs = xs; sim.ys = ys; sim.vxs = vxs; sim.vys = vys; sim.txs = txs; sim.tys = tys
     sim.radii = radii; sim.ec = ec; sim.eSrc = eSrc; sim.eDst = eDst; sim.eKind = eKind; sim.adj = adj
+    sim.relAdj = relAdj; sim.relCount = relCount
     sim.layout = layoutMode
     sim.alpha = layoutMode === 'cluster' ? 1.0 : 0.24
     hoverIdxRef.current = -1
@@ -5026,7 +5085,7 @@ function GraphView(props) {
       reheat(0.18)
       scheduleDraw()
     } else {
-      dragRef.current = { type: 'pan', startSx: pt.sx, startSy: pt.sy, origX: viewRef.current.x, origY: viewRef.current.y }
+      dragRef.current = { type: 'pan', startSx: pt.sx, startSy: pt.sy, origX: viewRef.current.x, origY: viewRef.current.y, moved: false }
       if (canvasRef.current) canvasRef.current.style.cursor = 'grabbing'
     }
   }
@@ -5044,6 +5103,7 @@ function GraphView(props) {
       return
     }
     if (d.type === 'pan') {
+      if (Math.abs(pt.sx - d.startSx) > 4 || Math.abs(pt.sy - d.startSy) > 4) d.moved = true
       viewRef.current = { x: d.origX + (pt.sx - d.startSx), y: d.origY + (pt.sy - d.startSy), zoom: viewRef.current.zoom }
       scheduleDraw()
     } else if (d.type === 'node') {
@@ -5059,15 +5119,39 @@ function GraphView(props) {
   }
 
   const stopDrag = function () {
-    const wasNode = dragRef.current && dragRef.current.type === 'node'
+    const d = dragRef.current
+    const wasNode = d && d.type === 'node'
+    const clickedBlank = d && d.type === 'pan' && !d.moved
     dragRef.current = null
     if (canvasRef.current) canvasRef.current.style.cursor = hoverIdxRef.current >= 0 ? 'pointer' : 'grab'
+    if (clickedBlank && selectedIdRef.current) setSelectedId('')
     if (wasNode) reheat(0.18)
     scheduleDraw()
   }
   const selectedNode = selectedId ? nodeMap[selectedId] : null
   const nodes = (graph && graph.nodes) || []
   const edges = (graph && graph.edges) || []
+  const selectedRelations = useMemo(function () {
+    if (!selectedNode) return []
+    const out = []
+    const seen = new Set()
+    for (const e of edges) {
+      let otherId = ''
+      if (e.source === selectedNode.id) otherId = e.target
+      else if (e.target === selectedNode.id) otherId = e.source
+      if (!otherId || seen.has(otherId)) continue
+      const other = nodeMap[otherId]
+      if (!other) continue
+      seen.add(otherId)
+      const kindLabel = e.kind === 'link' ? '双链' : (e.kind === 'tag' ? ('标签' + (e.label ? ' #' + e.label : '')) : (e.kind === 'similar' ? '相似' : '归属'))
+      out.push({ node: other, kind: e.kind, kindLabel: kindLabel })
+    }
+    out.sort(function (a, b) {
+      const rank = function (k) { return k === 'link' ? 0 : (k === 'tag' ? 1 : (k === 'similar' ? 2 : 3)) }
+      return rank(a.kind) - rank(b.kind)
+    })
+    return out
+  }, [selectedNode, edges, nodeMap])
 
   return h(Modal, {
     title: '知识图谱', icon: 'graph', label: '知识图谱',
@@ -5185,6 +5269,20 @@ function GraphView(props) {
                     h('div', { style: S.hint }, '结构骨架节点：用于把同一项目/会话下的记忆聚在一起。'),
                     selectedNode.project
                       ? h(Button, { size: 'sm', icon: 'folder', onClick: function () { setProject(selectedNode.project); setFocusId('') } }, '只看此项目')
+                      : null,
+                    selectedRelations.length > 0
+                      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '4px' } },
+                          h('div', { style: { fontSize: '11.5px', fontWeight: 620, color: T.textSoft } }, '关联内容（' + selectedRelations.length + '）'),
+                          selectedRelations.slice(0, 12).map(function (rel) {
+                            const txt = resolveGraphHoverText(rel.node, props.titles)
+                            return h('button', {
+                              key: rel.node.id, type: 'button', className: 'mem0-row',
+                              onClick: function () { setSelectedId(rel.node.id) },
+                              style: { textAlign: 'left', padding: '6px 8px', borderRadius: '7px', border: '1px solid ' + T.border, background: T.sunken, cursor: 'pointer', fontFamily: 'inherit', display: 'flex', flexDirection: 'column', gap: '2px' },
+                            },
+                              h('div', { style: { fontSize: '10.5px', color: T.accent, fontWeight: 600 } }, rel.kindLabel),
+                              h('div', { style: { fontSize: '11.5px', color: T.text, lineHeight: 1.45, wordBreak: 'break-word' } }, txt))
+                          }))
                       : null)
                 : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
                     h('div', { style: S.meta },
@@ -5197,6 +5295,20 @@ function GraphView(props) {
                           selectedNode.tags.map(function (t) { return h(Chip, { key: t, tone: 'neutral' }, '#' + t) }))
                       : null,
                     h('div', { style: S.hint }, '连线度 ' + (selectedNode.degree || 0) + ' · 强度 ' + (selectedNode.strength || 1) + (selectedNode.deadLinks ? ' · 断链 ' + selectedNode.deadLinks : '')),
+                    selectedRelations.length > 0
+                      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+                          h('div', { style: { fontSize: '11.5px', fontWeight: 620, color: T.textSoft } }, '关联内容（' + selectedRelations.length + '）'),
+                          selectedRelations.slice(0, 10).map(function (rel) {
+                            const txt = resolveGraphHoverText(rel.node, props.titles)
+                            return h('button', {
+                              key: rel.node.id, type: 'button', className: 'mem0-row',
+                              onClick: function () { setSelectedId(rel.node.id) },
+                              style: { textAlign: 'left', padding: '6px 8px', borderRadius: '7px', border: '1px solid ' + T.border, background: T.sunken, cursor: 'pointer', fontFamily: 'inherit', display: 'flex', flexDirection: 'column', gap: '2px' },
+                            },
+                              h('div', { style: { fontSize: '10.5px', color: rel.kind === 'link' ? T.accent : (rel.kind === 'tag' ? T.success : T.dim), fontWeight: 600 } }, rel.kindLabel),
+                              h('div', { style: { fontSize: '11.5px', color: T.text, lineHeight: 1.45, wordBreak: 'break-word' } }, txt))
+                          }))
+                      : null,
                     h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } },
                       h(Button, { size: 'sm', kind: 'primary', icon: 'graph', onClick: function () { setFocusId(selectedNode.id) } }, '以它为中心看局部图'),
                       props.onOpenPage ? h(Button, { size: 'sm', icon: 'file', onClick: function () { props.onOpenPage(selectedNode.id) } }, '查看 Markdown 页面') : null,
