@@ -420,6 +420,36 @@ globalThis.fetch = async (url, init = {}) => {
   if (path.startsWith('/assistant/reports/promote') && method === 'POST') return reply({ ok: true, id: 'mem-rep-1' })
   if (path === '/assistant/scan' && method === 'POST') return reply({ ok: true, scanned: 1, created: [], createdCount: 0 })
   if (path === '/assistant/chat/clear' && method === 'POST') return reply({ ok: true, messages: [] })
+  if (path === '/assistant/chat/stream' && method === 'POST') {
+    const q = (body && body.question) || ''
+    const enc = new TextEncoder()
+    const frames = [
+      'data: ' + JSON.stringify({ type: 'delta', text: '【demo】已完成发布，' }) + '\n\n',
+      'data: ' + JSON.stringify({ type: 'delta', text: '所有自测通过。' }) + '\n\n',
+      'data: ' + JSON.stringify({
+        type: 'done', ok: true, usedLlm: true,
+        reply: { id: 'msg-a1', role: 'assistant', text: '【demo】已完成发布，所有自测通过。', createdAt: 1700000005 },
+        messages: [
+          { id: 'msg-u1', role: 'user', text: q, createdAt: 1700000001 },
+          { id: 'msg-a1', role: 'assistant', text: '【demo】已完成发布，所有自测通过。', createdAt: 1700000005 },
+        ],
+      }) + '\n\n',
+    ]
+    let idx = 0
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : '') },
+      body: {
+        getReader() {
+          return {
+            read: async () => (idx < frames.length ? { done: false, value: enc.encode(frames[idx++]) } : { done: true, value: undefined }),
+          }
+        },
+      },
+      text: async () => frames.join(''),
+    }
+  }
   if (path.startsWith('/assistant/chat')) {
     if (method === 'POST') {
       const q = (body && body.question) || ''
@@ -439,13 +469,21 @@ globalThis.fetch = async (url, init = {}) => {
     return reply({
       ok: true,
       unreadCount: 1,
-      total: 1,
+      total: 5,
       config: { enabled: true, mode: 'realtime', toastNotify: true },
-      projectSummary: [{ project: 'demo', status: 'completed', headline: 'demo 已完成发布', updatedAt: 1700000000, unread: 1, count: 1 }],
+      projectSummary: [{ project: 'demo', status: 'completed', headline: 'demo 已完成发布', updatedAt: 1700000000, unread: 1, count: 5 }],
       reports: [{
         id: 'rep-smoke-1', sessionId: 'sess-ui-1', sessionTitle: 'Smoke Session', project: 'demo',
         status: 'completed', headline: 'demo 已完成发布', summary: '所有自测 0 failures 通过。',
         highlights: ['补齐全局助理配置'], nextSteps: [], turnsCovered: 3, createdAt: 1700000000, read: false, savedToMemory: false,
+      }, {
+        id: 'rep-smoke-2', sessionId: 'sess-ui-1', sessionTitle: 'Smoke 2', project: 'demo', status: 'in_progress', headline: '汇报二：索引优化', summary: '进行中', highlights: [], nextSteps: [], turnsCovered: 2, createdAt: 1699999900, read: true, savedToMemory: false,
+      }, {
+        id: 'rep-smoke-3', sessionId: 'sess-ui-1', sessionTitle: 'Smoke 3', project: 'demo', status: 'completed', headline: '汇报三：图谱升级', summary: '完成', highlights: [], nextSteps: [], turnsCovered: 2, createdAt: 1699999800, read: true, savedToMemory: false,
+      }, {
+        id: 'rep-smoke-4', sessionId: 'sess-ui-1', sessionTitle: 'Smoke 4', project: 'demo', status: 'completed', headline: '汇报四：隐藏在折叠区', summary: '完成', highlights: [], nextSteps: [], turnsCovered: 2, createdAt: 1699999700, read: true, savedToMemory: false,
+      }, {
+        id: 'rep-smoke-5', sessionId: 'sess-ui-1', sessionTitle: 'Smoke 5', project: 'demo', status: 'completed', headline: '汇报五：历史记录', summary: '完成', highlights: [], nextSteps: [], turnsCovered: 2, createdAt: 1699999600, read: true, savedToMemory: false,
       }],
     })
   }
@@ -874,6 +912,19 @@ try {
     const txt = textOf(harness.tree())
     check('Dot 助理 renders minimalist status header, collapsed report, and quick prompts',
       txt.includes('Dot · 项目助理') && txt.includes('demo 已完成发布') && txt.includes('今日各项目汇总'))
+    check('Latest reports default to top 3 with expand button for overflow reports',
+      findAll(harness.tree(), (n) => n.type === 'div' && n.props.className === 'mem0-dot-report').length === 3
+        && !txt.includes('汇报四：隐藏在折叠区')
+        && txt.includes('展开更多汇报（还有 2 条）'))
+    const expandMoreBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('展开更多汇报'))[0]
+    if (expandMoreBtn) {
+      expandMoreBtn.props.onClick()
+      await flush(15)
+    }
+    check('Clicking 展开更多汇报 reveals overflow reports and switches to 收起至最新 3 条',
+      findAll(harness.tree(), (n) => n.type === 'div' && n.props.className === 'mem0-dot-report').length === 5
+        && textOf(harness.tree()).includes('汇报四：隐藏在折叠区')
+        && textOf(harness.tree()).includes('收起至最新 3 条'))
     // Expand the report card to reveal actions, then click 标为已读
     const repHeader = findAll(harness.tree(), (n) => n.type === 'div' && typeof n.props.onClick === 'function' && textOf(n).includes('demo 已完成发布'))[0]
     if (repHeader) {
@@ -894,7 +945,7 @@ try {
       await flush(25)
     }
     check('Clicking quick prompt posts to /assistant/chat and renders Dot reply',
-      requests.some((r) => r.method === 'POST' && r.path === '/assistant/chat')
+      requests.some((r) => r.method === 'POST' && r.path === '/assistant/chat/stream')
         && textOf(harness.tree()).includes('【demo】已完成发布，所有自测通过'))
     // Open DotConfigModal via 配置 button and verify plain-language project switches
     const cfgBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n) === '配置')[0]

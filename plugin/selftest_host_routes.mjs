@@ -105,6 +105,7 @@ try {
     ['POST', '/assistant/persona'], ['POST', '/assistant/config'], ['POST', '/assistant/scan'],
     ['POST', '/assistant/reports/read'], ['POST', '/assistant/reports/delete'], ['POST', '/assistant/reports/promote'],
     ['POST', '/assistant/chat'], ['POST', '/assistant/chat/clear'],
+    ['POST', '/assistant/chat/stream'],
     ['POST', '/deps/install'],
   ]
   const crossOrigin = await call('POST', '/delete', {
@@ -308,6 +309,11 @@ try {
     body: JSON.stringify({ question: '   ' }),
   })
   check('POST /assistant/chat rejects empty question with 400', emptyChat.status === 400, emptyChat)
+  const emptyStreamChat = await call('POST', '/assistant/chat/stream', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ question: '   ' }),
+  })
+  check('POST /assistant/chat/stream rejects empty question with 400', emptyStreamChat.status === 400, emptyStreamChat)
 
   // --- pip mirror settings & isolated /deps endpoints ---------------------
   const depsStatus = await call('GET', '/deps/status')

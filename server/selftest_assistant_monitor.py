@@ -134,6 +134,24 @@ try:
           fallback_chat)
     listed_chat = am.list_chat()
     check("list_chat returns persisted conversation history", listed_chat["ok"] and listed_chat["total"] == 4, listed_chat)
+    # Streaming Dot chat with LLM generator & offline chunked fallback
+    def fake_stream_llm(messages, cfg):
+        yield "【alpha】"
+        yield "流式"
+        yield "汇总完成。"
+
+    stream_events = list(am.ask_assistant_stream("流式测试问题", llm_stream_fn=fake_stream_llm))
+    deltas = [e["text"] for e in stream_events if e.get("type") == "delta"]
+    done_ev = [e for e in stream_events if e.get("type") == "done"]
+    check("ask_assistant_stream yields start, delta chunks, and persisted done event",
+          stream_events[0].get("type") == "start" and deltas == ["【alpha】", "流式", "汇总完成。"]
+          and len(done_ev) == 1 and done_ev[0]["usedLlm"] is True and done_ev[0]["reply"]["text"] == "【alpha】流式汇总完成。",
+          stream_events)
+    offline_events = list(am.ask_assistant_stream("离线流式兜底", llm_stream_fn=lambda m, c: iter(())))
+    offline_deltas = "".join(e["text"] for e in offline_events if e.get("type") == "delta")
+    check("ask_assistant_stream falls back to chunked local summary when LLM is unavailable",
+          len([e for e in offline_events if e.get("type") == "delta"]) >= 2 and "alpha" in offline_deltas,
+          offline_deltas)
     cleared = am.clear_chat()
     check("clear_chat empties history", cleared["ok"] and cleared["messages"] == [] and am.list_chat()["total"] == 0)
     r_del = am.delete_reports(report_id=rep["id"])

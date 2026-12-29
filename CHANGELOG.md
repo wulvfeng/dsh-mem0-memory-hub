@@ -13,6 +13,9 @@
   - 新增 `GET /mem0/api/deps/status`、`POST /mem0/api/deps/install` 及 `settings.json` 的 `pipMirror` / `pipIndexUrl` 持久化。
 - **切换 `mem0` 时的引导安装与失败回守体验**（`plugin/client.cjs`）：
   - 设置页「存储与依赖」新增「Python 镜像源（PyPI）」配置卡；切到 `mem0` 向量库前若缺少依赖则停留在 LLM Wiki 并弹出引导卡片（可选国内源、实时显示安装进度与当前镜像）；若因网络失败则保持在 LLM Wiki 并支持一键换源重试，仅在依赖安装成功且通过向量化前置检查后才会最终切换。
+- **Dot 助理汇报折叠与端到端 SSE 流式问答**（`server/assistant_monitor.py`、`server/mem0_mcp_server.py`、`plugin/index.js`、`plugin/client.cjs`）：
+  - 「最新汇报」默认仅展示最新 3 条紧凑卡片，支持一键「仅看未读」与「展开更多汇报 / 收起」（展开后置于定高可滚动容器，避免挤压下方对话框）。
+  - 新增 `POST /mem0/api/assistant/chat/stream`（Python `stream: true` → 宿主原生 HTTP 透传 → 前端 `ReadableStream` 逐段渲染 Markdown + 闪烁光标 + 自动滚底 + 离线/旧宿主自动降级）。
 
 ## [0.6.4] - 2026-12-29
 

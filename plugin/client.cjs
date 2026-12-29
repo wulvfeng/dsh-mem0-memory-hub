@@ -454,6 +454,8 @@ const STYLE_CSS = [
     '.mem0-dot-orb-idle { background: var(--mem0-faint); }',
     '.mem0-dot-report { transition: border-color .15s ease, background .15s ease; }',
     '.mem0-dot-report:hover { border-color: var(--mem0-border-strong) !important; background: var(--mem0-surface-hover) !important; }',
+    '@keyframes mem0CursorBlink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }',
+    '.mem0-stream-cursor { display: inline-block; width: 6px; height: 13px; border-radius: 2px; background: var(--mem0-accent); margin-left: 3px; vertical-align: -2px; animation: mem0CursorBlink .9s steps(2, start) infinite; }',
     '@media (prefers-reduced-motion: reduce) {',
     '  * { animation-duration: .01ms !important; transition-duration: .01ms !important; }',
     '}',
@@ -854,6 +856,84 @@ function get(path) {
 function post(path, body) {
   return fetch('/mem0/api' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
     .then(decodeResponse).catch(function (e) { return { ok: false, error: String((e && e.message) || e) } })
+}
+
+function streamDotChat(question, project, handlers) {
+  const onDelta = handlers && handlers.onDelta ? handlers.onDelta : function () {}
+  const onDone = handlers && handlers.onDone ? handlers.onDone : function () {}
+  const onError = handlers && handlers.onError ? handlers.onError : function () {}
+  const payload = { question: question, project: project || '' }
+  const fallbackNonStream = function () {
+    return post('/assistant/chat', payload).then(function (doc) {
+      if (!doc || !doc.ok) { onError(errorText(doc, '请稍后重试')); return }
+      onDone(doc)
+    })
+  }
+  return fetch('/mem0/api/assistant/chat/stream', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+    body: JSON.stringify(payload),
+  }).then(function (res) {
+    if (!res) return fallbackNonStream()
+    if (res.status === 404) return fallbackNonStream()
+    if (!res.ok) {
+      return decodeResponse(res).then(function (doc) {
+        onError(errorText(doc, 'HTTP ' + res.status))
+      })
+    }
+    const ctype = (res.headers && typeof res.headers.get === 'function') ? String(res.headers.get('content-type') || '').toLowerCase() : ''
+    const canStream = Boolean(res.body && typeof res.body.getReader === 'function' && (!ctype || ctype.includes('text/event-stream')))
+    if (!canStream) {
+      return decodeResponse(res).then(function (doc) {
+        if (!doc || !doc.ok) { onError(errorText(doc, '请稍后重试')); return }
+        onDone(doc)
+      })
+    }
+    const reader = res.body.getReader()
+    const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null
+    let buffer = ''
+    let finished = false
+    const handleBlock = function (block) {
+      const lines = block.split(/\r?\n/)
+      for (const rawLine of lines) {
+        const line = rawLine.trim()
+        if (!line.startsWith('data:')) continue
+        const jsonStr = line.slice(5).trim()
+        if (!jsonStr || jsonStr === '[DONE]') continue
+        let ev = null
+        try { ev = JSON.parse(jsonStr) } catch (err) { continue }
+        if (!ev || typeof ev !== 'object') continue
+        if (ev.type === 'delta' && typeof ev.text === 'string' && ev.text) {
+          onDelta(ev.text)
+        } else if (ev.type === 'done') {
+          finished = true
+          onDone(ev)
+        } else if (ev.type === 'error') {
+          finished = true
+          onError(ev.error || '流式回答失败')
+        }
+      }
+    }
+    const pump = function () {
+      return reader.read().then(function (step) {
+        if (step.value) {
+          buffer += decoder ? decoder.decode(step.value, { stream: !step.done }) : String(step.value)
+          const parts = buffer.split(/\r?\n\r?\n/)
+          buffer = parts.pop() || ''
+          for (const part of parts) handleBlock(part)
+        }
+        if (step.done) {
+          if (buffer.trim()) handleBlock(buffer)
+          if (!finished) onDone({ ok: true })
+          return
+        }
+        return pump()
+      })
+    }
+    return pump()
+  }).catch(function (err) {
+    onError(String((err && err.message) || err || '网络异常'))
+  })
 }
 
 /** Readable reason for a failed response, never just "undefined". */
@@ -2001,8 +2081,12 @@ function AssistView(props) {
   } = props
   const [projFilter, setProjFilter] = useState(project || '')
   const [expandedMap, setExpandedMap] = useState({})
+  const [showAllReports, setShowAllReports] = useState(false)
+  const [unreadOnly, setUnreadOnly] = useState(false)
   const [draft, setDraft] = useState('')
+  const chatListRef = useRef(null)
   useEffect(function () { setProjFilter(project || '') }, [project])
+  useEffect(function () { setShowAllReports(false) }, [projFilter, unreadOnly])
 
   const monitorCfg = (reportsData && reportsData.config) || (overview && overview.monitor) || { enabled: true, mode: 'realtime', scopeMode: 'all', projects: [] }
   const allReports = (reportsData && Array.isArray(reportsData.reports)) ? reportsData.reports : []
@@ -2046,9 +2130,24 @@ function AssistView(props) {
   const visibleReports = useMemo(function () {
     return allReports.filter(function (r) {
       if (projFilter && (r.project || '') !== projFilter) return false
+      if (unreadOnly && r.read) return false
       return true
     })
-  }, [allReports, projFilter])
+  }, [allReports, projFilter, unreadOnly])
+
+  const DEFAULT_REPORT_LIMIT = 3
+  const displayedReports = useMemo(function () {
+    return showAllReports ? visibleReports.slice(0, 30) : visibleReports.slice(0, DEFAULT_REPORT_LIMIT)
+  }, [visibleReports, showAllReports])
+  const hiddenReportCount = Math.max(0, visibleReports.length - DEFAULT_REPORT_LIMIT)
+
+  const lastMsgText = messages.length ? String((messages[messages.length - 1] || {}).text || '') : ''
+  useEffect(function () {
+    const el = chatListRef.current
+    if (el && typeof el.scrollHeight === 'number') {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [messages.length, lastMsgText, chatBusy])
 
   const isPaused = monitorCfg.enabled === false || monitorCfg.mode === 'off'
   const latestReport = visibleReports[0] || allReports[0] || null
@@ -2158,9 +2257,13 @@ function AssistView(props) {
 
     // --- 3. Clean Collapsible Reports Stream -------------------------------
     h('div', { style: { display: 'flex', flexDirection: 'column', gap: '7px' } },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '0 2px' } },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '0 2px', flexWrap: 'wrap' } },
         h('span', { style: { fontSize: '12px', fontWeight: 640, color: T.textSoft } }, projFilter ? ('「' + projFilter + '」最新汇报') : '最新汇报'),
+        visibleReports.length > 0 ? h('span', { style: { fontSize: '11px', color: T.faint } }, '共 ' + visibleReports.length + ' 条') : null,
         h('span', { style: S.spacer }),
+        unreadCount > 0
+          ? h(Button, { kind: unreadOnly ? 'primary' : 'ghost', size: 'xs', onClick: function () { setUnreadOnly(!unreadOnly) } }, unreadOnly ? '看全部' : ('仅看未读 (' + unreadCount + ')'))
+          : null,
         unreadCount > 0 ? h(Button, { kind: 'ghost', size: 'xs', icon: 'check', onClick: onMarkAllReportsRead }, '全部已读') : null),
       visibleReports.length === 0
         ? h('div', {
@@ -2170,60 +2273,78 @@ function AssistView(props) {
             },
           },
             h('span', { style: { fontSize: '12px', color: T.dim } },
-              projFilter ? ('项目「' + projFilter + '」暂时没有新汇报，点刷新可立即整理，或直接在下面问我。') : '暂时还没有项目汇报，点右上角「刷新」立即整理近期对话，或直接在下面问我。'),
-            h(Button, { size: 'xs', icon: 'refresh', disabled: scanning, onClick: function () { if (onScanReports) onScanReports(projFilter) } }, scanning ? '整理中…' : '立即整理'))
+              unreadOnly ? '当前没有未读汇报，点「看全部」可查看历史记录。' : (projFilter ? ('项目「' + projFilter + '」暂时没有新汇报，点刷新可立即整理，或直接在下面问我。') : '暂时还没有项目汇报，点右上角「刷新」立即整理近期对话，或直接在下面问我。')),
+            unreadOnly
+              ? h(Button, { size: 'xs', onClick: function () { setUnreadOnly(false) } }, '查看全部汇报')
+              : h(Button, { size: 'xs', icon: 'refresh', disabled: scanning, onClick: function () { if (onScanReports) onScanReports(projFilter) } }, scanning ? '整理中…' : '立即整理'))
         : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-            visibleReports.slice(0, 10).map(function (rep) {
-              const unread = !rep.read
-              const expanded = Boolean(expandedMap[rep.id])
-              const dotCol = statusColor(rep.status)
-              return h('div', {
-                key: rep.id,
-                className: 'mem0-dot-report',
-                style: {
-                  borderRadius: '10px', background: T.surface,
-                  border: '1px solid ' + (unread ? T.accentLine : T.border),
-                  overflow: 'hidden',
-                },
-              },
-                // Always-visible clean single-glance header
-                h('div', {
-                  onClick: function () { toggleExpand(rep.id) },
+            h('div', {
+              className: showAllReports ? 'mem0-scroll' : undefined,
+              style: Object.assign({ display: 'flex', flexDirection: 'column', gap: '5px' }, showAllReports ? { maxHeight: '260px', overflowY: 'auto', paddingRight: '3px' } : {}),
+            },
+              displayedReports.map(function (rep) {
+                const unread = !rep.read
+                const expanded = Boolean(expandedMap[rep.id])
+                const dotCol = statusColor(rep.status)
+                return h('div', {
+                  key: rep.id,
+                  className: 'mem0-dot-report',
                   style: {
-                    display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 12px', cursor: 'pointer',
+                    borderRadius: '10px', background: T.surface,
+                    border: '1px solid ' + (unread ? T.accentLine : T.border),
+                    overflow: 'hidden', flex: 'none',
                   },
                 },
-                  h('span', { style: Object.assign({}, S.dot, { background: dotCol }), title: statusText(rep.status) }),
-                  rep.project
-                    ? h('span', { style: { fontSize: '11px', fontWeight: 620, color: T.dim, padding: '1px 7px', borderRadius: '6px', background: T.sunken, flex: 'none' } }, rep.project)
-                    : null,
-                  h('span', { style: { fontSize: '12.5px', fontWeight: unread ? 650 : 540, color: T.text, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: expanded ? 'normal' : 'nowrap' } }, rep.headline),
-                  unread ? h('span', { title: '未读', style: { width: '6px', height: '6px', borderRadius: '50%', background: T.accent, flex: 'none' } }) : null,
-                  h('span', { style: { fontSize: '10.5px', color: T.faint, flex: 'none' } }, fmtTime(rep.createdAt)),
-                  h(Icon, { name: 'chevron', size: 11, style: { color: T.faint, flex: 'none', transform: expanded ? 'rotate(90deg)' : 'none', transition: 'transform .14s ease' } })),
-                // Expandable detail drawer
-                expanded
-                  ? h('div', { style: { padding: '0 12px 11px 28px', display: 'flex', flexDirection: 'column', gap: '7px', borderTop: '1px solid ' + T.border, paddingTop: '9px' } },
-                      rep.summary ? h('div', { style: { fontSize: '12px', color: T.textSoft, lineHeight: 1.65 } }, rep.summary) : null,
-                      Array.isArray(rep.highlights) && rep.highlights.length > 0
-                        ? h('ul', { style: { margin: 0, paddingLeft: '16px', fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55 } },
-                            rep.highlights.map(function (hl, idx) { return h('li', { key: idx }, hl) }))
-                        : null,
-                      Array.isArray(rep.nextSteps) && rep.nextSteps.length > 0
-                        ? h('div', { style: { fontSize: '11px', color: T.dim, padding: '5px 8px', borderRadius: '7px', background: T.sunken } },
-                            '后续待办：' + rep.nextSteps.join(' · '))
-                        : null,
-                      rep.sessionTitle ? h('div', { style: { fontSize: '11px', color: T.faint } }, '来源对话：' + rep.sessionTitle) : null,
-                      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', paddingTop: '2px' } },
-                        unread ? h(Button, { kind: 'ghost', size: 'xs', icon: 'check', onClick: function () { if (onMarkReportRead) onMarkReportRead(rep.id) } }, '标为已读') : null,
-                        rep.savedToMemory
-                          ? h(Chip, { tone: 'success', icon: 'check' }, '已存为记忆')
-                          : h(Button, { kind: 'ghost', size: 'xs', icon: 'arrowUp', onClick: function () { if (onPromoteReport) onPromoteReport(rep.id) } }, '存为记忆'),
-                        onOpenTranscript ? h(Button, { kind: 'ghost', size: 'xs', icon: 'history', onClick: function () { onOpenTranscript(rep.sessionId, rep.sessionTitle) } }, '回看原对话') : null,
-                        h('span', { style: S.spacer }),
-                        h(Button, { kind: 'ghost', size: 'xs', icon: 'trash', onClick: function () { if (onDeleteReport) onDeleteReport(rep.id) } }, '删除')))
-                  : null)
-            }))),
+                  h('div', {
+                    onClick: function () { toggleExpand(rep.id) },
+                    style: {
+                      display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 11px', cursor: 'pointer',
+                    },
+                  },
+                    h('span', { style: Object.assign({}, S.dot, { background: dotCol }), title: statusText(rep.status) }),
+                    rep.project
+                      ? h('span', { style: { fontSize: '11px', fontWeight: 620, color: T.dim, padding: '1px 7px', borderRadius: '6px', background: T.sunken, flex: 'none' } }, rep.project)
+                      : null,
+                    h('span', { style: { fontSize: '12px', fontWeight: unread ? 650 : 540, color: T.text, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: expanded ? 'normal' : 'nowrap' } }, rep.headline),
+                    unread ? h('span', { title: '未读', style: { width: '6px', height: '6px', borderRadius: '50%', background: T.accent, flex: 'none' } }) : null,
+                    h('span', { style: { fontSize: '10.5px', color: T.faint, flex: 'none' } }, fmtTime(rep.createdAt)),
+                    h(Icon, { name: 'chevron', size: 11, style: { color: T.faint, flex: 'none', transform: expanded ? 'rotate(90deg)' : 'none', transition: 'transform .14s ease' } })),
+                  expanded
+                    ? h('div', { style: { padding: '0 12px 11px 28px', display: 'flex', flexDirection: 'column', gap: '7px', borderTop: '1px solid ' + T.border, paddingTop: '9px' } },
+                        rep.summary ? h('div', { style: { fontSize: '12px', color: T.textSoft, lineHeight: 1.65 } }, rep.summary) : null,
+                        Array.isArray(rep.highlights) && rep.highlights.length > 0
+                          ? h('ul', { style: { margin: 0, paddingLeft: '16px', fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55 } },
+                              rep.highlights.map(function (hl, idx) { return h('li', { key: idx }, hl) }))
+                          : null,
+                        Array.isArray(rep.nextSteps) && rep.nextSteps.length > 0
+                          ? h('div', { style: { fontSize: '11px', color: T.dim, padding: '5px 8px', borderRadius: '7px', background: T.sunken } },
+                              '后续待办：' + rep.nextSteps.join(' · '))
+                          : null,
+                        rep.sessionTitle ? h('div', { style: { fontSize: '11px', color: T.faint } }, '来源对话：' + rep.sessionTitle) : null,
+                        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', paddingTop: '2px' } },
+                          unread ? h(Button, { kind: 'ghost', size: 'xs', icon: 'check', onClick: function () { if (onMarkReportRead) onMarkReportRead(rep.id) } }, '标为已读') : null,
+                          rep.savedToMemory
+                            ? h(Chip, { tone: 'success', icon: 'check' }, '已存为记忆')
+                            : h(Button, { kind: 'ghost', size: 'xs', icon: 'arrowUp', onClick: function () { if (onPromoteReport) onPromoteReport(rep.id) } }, '存为记忆'),
+                          onOpenTranscript ? h(Button, { kind: 'ghost', size: 'xs', icon: 'history', onClick: function () { onOpenTranscript(rep.sessionId, rep.sessionTitle) } }, '回看原对话') : null,
+                          h('span', { style: S.spacer }),
+                          h(Button, { kind: 'ghost', size: 'xs', icon: 'trash', onClick: function () { if (onDeleteReport) onDeleteReport(rep.id) } }, '删除')))
+                    : null)
+              })),
+            hiddenReportCount > 0
+              ? h('button', {
+                  type: 'button',
+                  onClick: function () { setShowAllReports(!showAllReports) },
+                  style: {
+                    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', width: '100%',
+                    height: '28px', borderRadius: '8px', border: '1px dashed ' + T.borderStrong,
+                    background: 'transparent', color: T.dim, fontSize: '11.5px', fontWeight: 560,
+                    cursor: 'pointer', fontFamily: 'inherit',
+                  },
+                },
+                  h(Icon, { name: 'chevron', size: 11, style: { transform: showAllReports ? 'rotate(-90deg)' : 'rotate(90deg)', transition: 'transform .14s ease' } }),
+                  showAllReports ? ('收起至最新 ' + DEFAULT_REPORT_LIMIT + ' 条') : ('展开更多汇报（还有 ' + hiddenReportCount + ' 条）'))
+              : null)),
 
     // --- 4. Direct Conversation with Dot -----------------------------------
     h('div', {
@@ -2239,9 +2360,10 @@ function AssistView(props) {
         h('span', { style: S.spacer }),
         messages.length > 0 && onClearChat ? h(Button, { kind: 'ghost', size: 'xs', onClick: onClearChat }, '清空对话') : null),
       messages.length > 0
-        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '320px', overflowY: 'auto', paddingRight: '2px' } },
+        ? h('div', { ref: chatListRef, className: 'mem0-scroll', style: { display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '340px', overflowY: 'auto', paddingRight: '3px' } },
             messages.slice(-16).map(function (msg) {
               const isUser = msg.role === 'user'
+              const isStreaming = Boolean(msg.streaming)
               return h('div', {
                 key: msg.id || (msg.role + '-' + msg.createdAt),
                 style: { display: 'flex', justifyContent: isUser ? 'flex-end' : 'flex-start' },
@@ -2254,9 +2376,16 @@ function AssistView(props) {
                     border: '1px solid ' + (isUser ? T.accentLine : T.border),
                     color: T.text,
                   },
-                }, isUser ? msg.text : h(MarkdownView, { text: msg.text || '' })))
+                }, isUser
+                  ? msg.text
+                  : (isStreaming && !msg.text
+                      ? h('span', { style: { fontSize: '11.5px', color: T.dim, display: 'inline-flex', alignItems: 'center', gap: '7px' } },
+                          h('span', { className: 'mem0-spinner' }), 'Dot 正在汇总你的项目进展…')
+                      : h('div', null,
+                          h(MarkdownView, { text: msg.text || '' }),
+                          isStreaming ? h('span', { className: 'mem0-stream-cursor', 'aria-hidden': 'true' }) : null))))
             }),
-            chatBusy
+            chatBusy && !messages.some(function (m) { return Boolean(m && m.streaming) })
               ? h('div', { style: { display: 'flex', justifyContent: 'flex-start' } },
                   h('div', { style: { padding: '8px 11px', borderRadius: '10px', background: T.sunken, border: '1px solid ' + T.border, fontSize: '11.5px', color: T.dim, display: 'inline-flex', alignItems: 'center', gap: '7px' } },
                     h('span', { className: 'mem0-spinner' }), 'Dot 正在汇总你的项目进展…'))
@@ -6601,15 +6730,40 @@ function MemoryPanel() {
     if (!q) return
     setAssistantChatBusy(true)
     setAssistantChatError('')
-    const tempUser = { id: 'tmp-' + Date.now(), role: 'user', text: q, project: projName || '', createdAt: Math.floor(Date.now() / 1000) }
-    setAssistantChat(function (prev) { return (Array.isArray(prev) ? prev : []).concat([tempUser]) })
-    post('/assistant/chat', { question: q, project: projName || '' }).then(function (res) {
-      setAssistantChatBusy(false)
-      if (!res || !res.ok) {
-        setAssistantChatError('向 Dot 提问失败：' + errorText(res, '请稍后重试'))
-        return
-      }
-      if (Array.isArray(res.messages)) setAssistantChat(res.messages)
+    const nowTs = Math.floor(Date.now() / 1000)
+    const streamId = 'stream-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)
+    const tempUser = { id: 'tmp-' + Date.now(), role: 'user', text: q, project: projName || '', createdAt: nowTs }
+    const tempAsst = { id: streamId, role: 'assistant', text: '', streaming: true, project: projName || '', createdAt: nowTs }
+    setAssistantChat(function (prev) { return (Array.isArray(prev) ? prev : []).concat([tempUser, tempAsst]) })
+    streamDotChat(q, projName || '', {
+      onDelta: function (chunk) {
+        setAssistantChat(function (prev) {
+          return (Array.isArray(prev) ? prev : []).map(function (m) {
+            return m.id === streamId ? Object.assign({}, m, { text: String(m.text || '') + chunk }) : m
+          })
+        })
+      },
+      onDone: function (ev) {
+        setAssistantChatBusy(false)
+        if (ev && Array.isArray(ev.messages)) {
+          setAssistantChat(ev.messages)
+        } else {
+          setAssistantChat(function (prev) {
+            return (Array.isArray(prev) ? prev : []).map(function (m) {
+              return m.id === streamId ? Object.assign({}, m, { streaming: false }) : m
+            })
+          })
+        }
+      },
+      onError: function (msg) {
+        setAssistantChatBusy(false)
+        setAssistantChatError('向 Dot 提问失败：' + String(msg || '请稍后重试'))
+        setAssistantChat(function (prev) {
+          return (Array.isArray(prev) ? prev : []).filter(function (m) { return !(m.id === streamId && !m.text) }).map(function (m) {
+            return m.id === streamId ? Object.assign({}, m, { streaming: false }) : m
+          })
+        })
+      },
     })
   }, [])
 
@@ -7664,12 +7818,40 @@ function DotPanel() {
     if (!q) return
     setChatBusy(true)
     setChatError('')
-    const tempUser = { id: 'tmp-' + Date.now(), role: 'user', text: q, project: projName || '', createdAt: Math.floor(Date.now() / 1000) }
-    setChatMessages(function (prev) { return (Array.isArray(prev) ? prev : []).concat([tempUser]) })
-    post('/assistant/chat', { question: q, project: projName || '' }).then(function (res) {
-      setChatBusy(false)
-      if (!res || !res.ok) { setChatError('向 Dot 提问失败：' + errorText(res, '请稍后重试')); return }
-      if (Array.isArray(res.messages)) setChatMessages(res.messages)
+    const nowTs = Math.floor(Date.now() / 1000)
+    const streamId = 'stream-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)
+    const tempUser = { id: 'tmp-' + Date.now(), role: 'user', text: q, project: projName || '', createdAt: nowTs }
+    const tempAsst = { id: streamId, role: 'assistant', text: '', streaming: true, project: projName || '', createdAt: nowTs }
+    setChatMessages(function (prev) { return (Array.isArray(prev) ? prev : []).concat([tempUser, tempAsst]) })
+    streamDotChat(q, projName || '', {
+      onDelta: function (chunk) {
+        setChatMessages(function (prev) {
+          return (Array.isArray(prev) ? prev : []).map(function (m) {
+            return m.id === streamId ? Object.assign({}, m, { text: String(m.text || '') + chunk }) : m
+          })
+        })
+      },
+      onDone: function (ev) {
+        setChatBusy(false)
+        if (ev && Array.isArray(ev.messages)) {
+          setChatMessages(ev.messages)
+        } else {
+          setChatMessages(function (prev) {
+            return (Array.isArray(prev) ? prev : []).map(function (m) {
+              return m.id === streamId ? Object.assign({}, m, { streaming: false }) : m
+            })
+          })
+        }
+      },
+      onError: function (msg) {
+        setChatBusy(false)
+        setChatError('向 Dot 提问失败：' + String(msg || '请稍后重试'))
+        setChatMessages(function (prev) {
+          return (Array.isArray(prev) ? prev : []).filter(function (m) { return !(m.id === streamId && !m.text) }).map(function (m) {
+            return m.id === streamId ? Object.assign({}, m, { streaming: false }) : m
+          })
+        })
+      },
     })
   }, [])
 

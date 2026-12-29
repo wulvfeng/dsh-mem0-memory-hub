@@ -12,6 +12,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, promises as fsPromises, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -2729,6 +2730,66 @@ export function apply(ctx, config = {}) {
             if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
             const data = await httpJsonPostAll('/assistant/chat/clear', body, 15000)
             return send(res, data ? 200 : 502, data || { ok: false, error: 'clear chat failed' })
+          }
+          if (path === '/assistant/chat/stream' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            if (!body.question || !String(body.question).trim()) return send(res, 400, { ok: false, error: 'question required' })
+            const port = await ensureReady()
+            if (!port) return send(res, 502, { ok: false, error: serviceUnavailableReason() || 'assistant stream unavailable' })
+            const payloadBuf = Buffer.from(JSON.stringify(body), 'utf8')
+            return await new Promise(function (resolveStream) {
+              let settled = false
+              const done = function () { if (!settled) { settled = true; resolveStream() } }
+              const upstream = http.request({
+                hostname: '127.0.0.1',
+                port: port,
+                path: '/assistant/chat/stream',
+                method: 'POST',
+                timeout: 120000,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Content-Length': payloadBuf.length,
+                  'X-Mem0-Token': currentServiceToken(),
+                },
+              }, function (upRes) {
+                const status = upRes.statusCode || 200
+                const ctype = String((upRes.headers && upRes.headers['content-type']) || 'text/event-stream; charset=utf-8')
+                if (!res.headersSent) {
+                  res.writeHead(status, {
+                    'Content-Type': ctype,
+                    'Cache-Control': 'no-cache',
+                    'X-Accel-Buffering': 'no',
+                  })
+                }
+                upRes.on('data', function (chunk) {
+                  if (!res.writableEnded) res.write(chunk)
+                })
+                upRes.on('end', function () {
+                  if (!res.writableEnded) res.end()
+                  done()
+                })
+                upRes.on('error', function () {
+                  if (!res.writableEnded) res.end()
+                  done()
+                })
+              })
+              upstream.on('timeout', function () { upstream.destroy(new Error('stream timeout')) })
+              upstream.on('error', function (err) {
+                if (!res.headersSent) {
+                  send(res, 502, { ok: false, error: 'assistant stream failed: ' + String(err && err.message ? err.message : err) })
+                } else if (!res.writableEnded) {
+                  try { res.write('data: ' + JSON.stringify({ type: 'error', error: '流式连接中断' }) + '\n\n') } catch (e) { void e }
+                  res.end()
+                }
+                done()
+              })
+              req.on('close', function () {
+                if (!res.writableEnded) upstream.destroy()
+                done()
+              })
+              upstream.end(payloadBuf)
+            })
           }
 
           return send(res, 404, { ok: false, error: 'unknown endpoint' })

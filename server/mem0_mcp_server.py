@@ -3198,6 +3198,36 @@ def _start_http_api() -> int:
                 if parsed.path == "/assistant/chat/clear":
                     import assistant_monitor as am
                     return self._send(200, am.clear_chat())
+                if parsed.path == "/assistant/chat/stream":
+                    import assistant_monitor as am
+                    question = str(payload.get("question") or "").strip()
+                    if not question:
+                        return self._send(400, {"ok": False, "error": "question is required"})
+                    mem_rows = []
+                    try:
+                        panel_doc = cli.panel_payload(user)
+                        if isinstance(panel_doc, dict) and isinstance(panel_doc.get("rows"), list):
+                            mem_rows = panel_doc["rows"]
+                    except Exception:
+                        mem_rows = []
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        for ev in am.ask_assistant_stream(
+                            question=question,
+                            project=str(payload.get("project") or ""),
+                            memories=mem_rows,
+                        ):
+                            chunk = ("data: " + _json.dumps(ev, ensure_ascii=False) + "\n\n").encode("utf-8")
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
                 if parsed.path == "/batch":
                     ids = payload.get("ids") or []
                     if isinstance(ids, str):

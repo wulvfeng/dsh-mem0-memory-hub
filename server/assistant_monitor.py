@@ -926,3 +926,153 @@ def ask_assistant(
         _save_chat_unlocked(history)
         snapshot = history[-40:]
     return {"ok": True, "reply": asst_msg, "messages": snapshot, "usedLlm": used_llm}
+
+
+def _call_llm_chat_stream(messages: list[dict], cfg: dict):
+    """Yield text deltas from an OpenAI-compatible streaming chat endpoint."""
+    base_url, api_key, model = _resolve_chat_endpoint(cfg)
+    if not base_url or not api_key or not model:
+        return
+    body = json.dumps({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.35,
+        "max_tokens": 1800,
+        "stream": True,
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/chat/completions",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Authorization": "Bearer " + api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "application/json" in ctype:
+                doc = json.loads(resp.read().decode("utf-8", "replace"))
+                choices = doc.get("choices") or []
+                if choices:
+                    text = ((choices[0].get("message") or {}).get("content") or "")
+                    if text:
+                        yield text
+                return
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line or line.startswith(":"):
+                    continue
+                if line.startswith("data:"):
+                    payload_str = line[5:].strip()
+                    if not payload_str or payload_str == "[DONE]":
+                        if payload_str == "[DONE]":
+                            break
+                        continue
+                    try:
+                        ev = json.loads(payload_str)
+                    except ValueError:
+                        continue
+                    choices = ev.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    chunk = delta.get("content")
+                    if isinstance(chunk, str) and chunk:
+                        yield chunk
+                    elif not chunk:
+                        msg_text = ((choices[0].get("message") or {}).get("content") or "")
+                        if isinstance(msg_text, str) and msg_text:
+                            yield msg_text
+    except Exception:
+        return
+
+
+def ask_assistant_stream(
+    question: str,
+    project: str = "",
+    memories: list[dict] | None = None,
+    llm_stream_fn=None,
+):
+    """Generator yielding structured SSE dicts: start -> delta* -> done."""
+    q = str(question or "").strip()
+    if not q:
+        yield {"type": "error", "error": "question is required"}
+        return
+    cfg = get_config()
+    now = int(time.time())
+    user_msg = {
+        "id": "msg-" + uuid.uuid4().hex[:10],
+        "role": "user",
+        "text": q[:2000],
+        "project": project or "",
+        "createdAt": now,
+    }
+    with _FILE_LOCK:
+        history = _load_chat_unlocked()
+        recent_history = history[-6:]
+        history.append(user_msg)
+        _save_chat_unlocked(history)
+    yield {"type": "start", "userMessage": user_msg}
+
+    context_text, bundle = _gather_dot_context(q, project=project, memories=memories)
+    persona, instructions = _read_global_style()
+    sys_parts = [
+        "你是用户的专属全局项目助理 Dot，随时掌握用户的全部项目进展、活跃会话与长期记忆。",
+        "请像一位聪明、直奔主题的个人幕僚一样用简体中文直接回答或汇报：",
+        "1) 先给结论，再按【项目名】分条说明关键成果、卡点或待办；",
+        "2) 严格基于下方提供的本地记录作答，不要编造未发生的代码改动或结论；",
+        "3) 语言自然精炼，适当使用加粗与短列表，方便一眼扫读。",
+    ]
+    if persona:
+        sys_parts.append("\n[用户为你设定的人设风格]\n" + persona)
+    if instructions:
+        sys_parts.append("\n[用户要求遵守的全局规则]\n" + instructions)
+    sys_parts.append("\n--- 以下是你掌握的实时项目上下文 ---\n" + context_text)
+    messages: list[dict] = [{"role": "system", "content": "\n".join(sys_parts)}]
+    for prev in recent_history:
+        role = "assistant" if prev.get("role") == "assistant" else "user"
+        txt = str(prev.get("text") or "").strip()
+        if txt:
+            messages.append({"role": role, "content": txt[:1200]})
+    messages.append({"role": "user", "content": q[:2000]})
+
+    streamer = llm_stream_fn if callable(llm_stream_fn) else _call_llm_chat_stream
+    pieces: list[str] = []
+    try:
+        for chunk in streamer(messages, cfg):
+            if isinstance(chunk, str) and chunk:
+                pieces.append(chunk)
+                yield {"type": "delta", "text": chunk}
+    except Exception:
+        pass
+
+    used_llm = bool("".join(pieces).strip())
+    if not used_llm:
+        fallback = _fallback_chat_reply(q, project, bundle)
+        step = 24
+        for i in range(0, len(fallback), step):
+            seg = fallback[i:i + step]
+            pieces.append(seg)
+            yield {"type": "delta", "text": seg}
+
+    final_text = "".join(pieces).strip()
+    asst_msg = {
+        "id": "msg-" + uuid.uuid4().hex[:10],
+        "role": "assistant",
+        "text": final_text,
+        "project": project or "",
+        "usedLlm": used_llm,
+        "createdAt": int(time.time()),
+    }
+    with _FILE_LOCK:
+        history = _load_chat_unlocked()
+        history.append(asst_msg)
+        _save_chat_unlocked(history)
+        snapshot = history[-40:]
+    yield {"type": "done", "ok": True, "reply": asst_msg, "messages": snapshot, "usedLlm": used_llm}
