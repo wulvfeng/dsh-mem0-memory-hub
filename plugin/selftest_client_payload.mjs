@@ -166,6 +166,29 @@ if (typeof normGraph === 'function' && typeof layGraph === 'function') {
       Math.abs(gxBefore - gxAfter) < 1e-3 && Math.abs(gyBefore - gyAfter) < 1e-3 && after.zoom > before.zoom,
       { gxBefore, gxAfter, gyBefore, gyAfter, after })
   }
+  const showLabel = exported && exported.shouldShowGraphNodeLabel
+  const resolveLabel = exported && exported.resolveGraphNodeLabel
+  check('graph label helpers are exported', typeof showLabel === 'function' && typeof resolveLabel === 'function')
+  if (typeof showLabel === 'function' && typeof resolveLabel === 'function') {
+    const grpGlobal = { id: 'grp:global', kind: 'group', scope: 'global', label: '全局' }
+    const grpProj = { id: 'grp:proj:demo', kind: 'group', scope: 'project', project: 'demo', label: 'demo' }
+    const grpSess = { id: 'grp:sess:demo:s1', kind: 'group', scope: 'session', project: 'demo', session: 's1', label: '会话 s1' }
+    const memNode = { id: 'm1', kind: 'memory', scope: 'project', label: '记忆摘要', memory: '完整记忆内容' }
+    const topicNode = { id: 't1', kind: 'memory', isTopic: true, scope: 'global', title: '主题页', label: '主题页' }
+    check('default graph labels show global, project, and session groups only',
+      showLabel(grpGlobal, { isHovered: false, zoom: 1 }) === true
+        && showLabel(grpProj, { isHovered: false, zoom: 1 }) === true
+        && showLabel(grpSess, { isHovered: false, zoom: 1 }) === true)
+    check('zooming in never floods memory or topic labels without hover',
+      showLabel(memNode, { isHovered: false, zoom: 3.0 }) === false
+        && showLabel(topicNode, { isHovered: false, zoom: 3.0 }) === false)
+    check('hovering reveals memory and topic labels',
+      showLabel(memNode, { isHovered: true, zoom: 1.0 }) === true
+        && showLabel(topicNode, { isHovered: true, zoom: 1.0 }) === true)
+    check('resolveGraphNodeLabel prefers sidebar session title over raw id label',
+      resolveLabel(grpSess, { s1: '左侧会话真实标题' }) === '左侧会话真实标题',
+      resolveLabel(grpSess, { s1: '左侧会话真实标题' }))
+  }
 }
 
 // --- settings & panel component exports ---------------------------------

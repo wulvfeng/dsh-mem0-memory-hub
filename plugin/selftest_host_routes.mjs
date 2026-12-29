@@ -102,6 +102,8 @@ try {
     ['POST', '/embed/config'], ['POST', '/storage'], ['POST', '/migrate'],
     ['POST', '/queries'], ['POST', '/ingest'], ['POST', '/wiki/graph/config'],
     ['POST', '/wiki/enrich'], ['POST', '/wiki/compact'],
+    ['POST', '/assistant/persona'], ['POST', '/assistant/config'], ['POST', '/assistant/scan'],
+    ['POST', '/assistant/reports/read'], ['POST', '/assistant/reports/delete'], ['POST', '/assistant/reports/promote'],
   ]
   const crossOrigin = await call('POST', '/delete', {
     headers: { origin: 'https://evil.example.com', 'content-type': 'application/json' },
@@ -268,6 +270,36 @@ try {
     storageMissing.status === 502 && storageMissing.doc && storageMissing.doc.ok === false
       && /Python/i.test(String(storageMissing.doc.error || '')),
     storageMissing)
+
+  // --- three-tier assistant hub & security checks -------------------------
+  const badAssistProj = await call('POST', '/assistant/persona', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scope: 'project', cwd: 'C:\\Windows\\System32', persona: 'x', instructions: 'y' }),
+  })
+  check('POST /assistant/persona rejects unknown project cwd', badAssistProj.status === 400, badAssistProj)
+
+  const emptyAssistPayload = await call('POST', '/assistant/persona', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scope: 'global' }),
+  })
+  check('POST /assistant/persona rejects empty payload with 400', emptyAssistPayload.status === 400, emptyAssistPayload)
+
+  const saveGlobalAssist = await call('POST', '/assistant/persona', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scope: 'global', persona: '全局搭子', instructions: '先给结论' }),
+  })
+  check('POST /assistant/persona saves global persona and instructions',
+    saveGlobalAssist.status === 200 && saveGlobalAssist.doc && saveGlobalAssist.doc.ok === true
+      && existsSync(join(home, 'mem0', 'persona.global.md'))
+      && existsSync(join(home, 'mem0', 'instructions.global.md')),
+    saveGlobalAssist)
+
+  const assistOverview = await call('GET', '/assistant/overview')
+  check('GET /assistant/overview returns saved global persona and instructions',
+    assistOverview.status === 200 && assistOverview.doc && assistOverview.doc.ok === true
+      && assistOverview.doc.global && assistOverview.doc.global.persona === '全局搭子'
+      && assistOverview.doc.global.instructions === '先给结论',
+    assistOverview)
 } finally {
   for (const dispose of cleanups.reverse()) {
     try { dispose() } catch (error) { void error }

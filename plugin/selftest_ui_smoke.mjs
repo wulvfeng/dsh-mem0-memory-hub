@@ -367,6 +367,38 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (path === '/backfill/status') return reply({ ok: true, state: 'idle' })
   if (path.startsWith('/wiki/page')) return reply({ ok: true, path: 'global/m1.md', markdown: '# m1', page: { id: 'm1', memory: 'hello', metadata: { scope: 'global' } } })
+  if (path === '/assistant/overview') {
+    return reply({
+      ok: true,
+      global: { persona: '全局搭子', instructions: '中文回答', configured: true },
+      projects: [{ project: 'demo', cwd: 'C:\\work\\demo', sessionCount: 2, persona: '项目约定', instructions: '', configured: true }],
+      monitor: { enabled: true, mode: 'realtime', scopeMode: 'all', projects: [], minTurns: 2, idleSeconds: 90, detailLevel: 'standard', toastNotify: true, provider: '', model: '' },
+      models: { activeProvider: 'lenovo', activeModel: 'Qwen3.8-27B', providers: [{ id: 'lenovo', displayName: 'Lenovo', models: [{ id: 'Qwen3.8-27B', name: 'Qwen3.8-27B' }] }] },
+    })
+  }
+  if (path === '/assistant/persona' && method === 'POST') return reply({ ok: true, scope: body.scope || 'global' })
+  if (path === '/assistant/config') {
+    const cfg = method === 'POST' ? Object.assign({ enabled: true, mode: 'realtime' }, body || {}) : { enabled: true, mode: 'realtime', scopeMode: 'all', projects: [], minTurns: 2, idleSeconds: 90, detailLevel: 'standard', toastNotify: true, provider: '', model: '' }
+    return reply({ ok: true, config: cfg, models: { activeProvider: 'lenovo', activeModel: 'Qwen3.8-27B', providers: [] } })
+  }
+  if (path.startsWith('/assistant/reports/read') && method === 'POST') return reply({ ok: true, updated: 1, unreadCount: 0 })
+  if (path.startsWith('/assistant/reports/delete') && method === 'POST') return reply({ ok: true, deleted: 1, unreadCount: 0 })
+  if (path.startsWith('/assistant/reports/promote') && method === 'POST') return reply({ ok: true, id: 'mem-rep-1' })
+  if (path === '/assistant/scan' && method === 'POST') return reply({ ok: true, scanned: 1, created: [], createdCount: 0 })
+  if (path.startsWith('/assistant/reports')) {
+    return reply({
+      ok: true,
+      unreadCount: 1,
+      total: 1,
+      config: { enabled: true, mode: 'realtime', toastNotify: true },
+      projectSummary: [{ project: 'demo', status: 'completed', headline: 'demo 已完成发布', updatedAt: 1700000000, unread: 1, count: 1 }],
+      reports: [{
+        id: 'rep-smoke-1', sessionId: 'sess-ui-1', sessionTitle: 'Smoke Session', project: 'demo',
+        status: 'completed', headline: 'demo 已完成发布', summary: '所有自测 0 failures 通过。',
+        highlights: ['补齐全局助理配置'], nextSteps: [], turnsCovered: 3, createdAt: 1700000000, read: false, savedToMemory: false,
+      }],
+    })
+  }
   if (path.startsWith('/wiki/graph')) return reply({ ok: true, links: ['m2'], deadLinks: [], backlinks: [] })
   if (path === '/wiki/health') return reply({ ok: true, total: 2, edges: 1, deadLinks: [], orphans: [] })
   if (path.startsWith('/queries')) return reply({ ok: true, results: [] })
@@ -695,6 +727,16 @@ try {
   await flush(25)
   check('Switching to 全局人设 tab lazily fetches /persona?scope=global',
     requests.some((r) => r.path.startsWith('/persona?scope=global')))
+  check('Global assistant pane renders instructions and realtime monitor settings',
+    textOf(harness.tree()).includes('全局指令（instructions.global.md）')
+      && textOf(harness.tree()).includes('实时项目监测与完成汇报'))
+  const saveMonBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('保存监测配置'))[0]
+  if (saveMonBtn) {
+    saveMonBtn.props.onClick()
+    await flush(20)
+  }
+  check('Saving global monitor config posts to /assistant/config',
+    requests.some((r) => r.method === 'POST' && r.path === '/assistant/config'))
   harness.unmount()
 
   // Home search matches topic title & tags in addition to body
@@ -725,6 +767,24 @@ try {
   check('Second click on 再次点击确认删除 posts /delete and closes the menu',
     requests.some((r) => r.method === 'POST' && r.path === '/delete')
       && findAll(harness.tree(), (n) => n.props && n.props.role === 'menu').length === 0)
+  // Switch to 助理中心 tab and verify realtime progress report + three-tier assistant cards
+  requests.length = 0
+  const assistTabBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('助理中心'))[0]
+  check('Home renders 助理中心 tab', Boolean(assistTabBtn))
+  if (assistTabBtn) {
+    assistTabBtn.props.onClick()
+    await flush(30)
+    const txt = textOf(harness.tree())
+    check('助理中心 renders realtime progress report, global assistant card, and project assistant card',
+      txt.includes('demo 已完成发布') && txt.includes('全局默认助理') && txt.includes('项目助理'))
+    const readBtn = findAll(harness.tree(), (n) => n.type === 'button' && textOf(n).includes('标为已读'))[0]
+    if (readBtn) {
+      readBtn.props.onClick()
+      await flush(20)
+    }
+    check('Clicking 标为已读 posts to /assistant/reports/read',
+      requests.some((r) => r.method === 'POST' && r.path === '/assistant/reports/read'))
+  }
   harness.unmount()
 } catch (error) {
   check('Markdown & compact home interactive smoke throws no errors', false, String(error && error.stack ? error.stack : error))

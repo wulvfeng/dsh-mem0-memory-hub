@@ -55,6 +55,7 @@ const T = {
 
 const S = {
   root: {
+    position: 'relative',
     display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0,
     color: T.text, background: T.bg,
     fontFamily: 'var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif)',
@@ -1523,53 +1524,266 @@ function MemoryRow(props) {
 const MemoMemoryRow = memo(MemoryRow)
 
 function AssistView(props) {
-  const { cards, titles, project, currentSession, onConfigure } = props
-  return h('div', null,
-    h('div', { style: { display: 'flex', gap: '7px', alignItems: 'center', margin: '2px 0 10px' } },
-      h(Icon, { name: 'sparkles', size: 12, style: { color: T.dim } }),
-      h('span', { style: S.hint }, cards.length + ' 个定制助理 · 点击卡片即可编辑人设与专属记忆')),
-    h('div', { style: S.grid },
-      cards.map(function (item) {
-        const title = sessionLabel(item, titles)
-        const total = item.userCount + item.agentCount
-        const isCurrent = item.id === currentSession
-        return h('div', {
-          key: item.id,
-          className: 'mem0-card-hover',
-          style: Object.assign({}, S.assistCard, { cursor: 'pointer', userSelect: 'none', transition: 'border-color .15s ease, box-shadow .15s ease, transform .15s ease' }, isCurrent ? {
-            borderColor: T.accentLine,
-            background: T.accentSoft,
-          } : {}),
-          onClick: function () { onConfigure(item.id) },
-        },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
-            h(Icon, { name: 'bot', size: 13, style: { color: isCurrent ? T.success : T.dim } }),
-            h('span', { style: { fontSize: '12.5px', fontWeight: 640, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', letterSpacing: '-0.01em' } }, title),
-            isCurrent ? h(Chip, { tone: 'success' }, '当前') : null,
-            h(Chip, { tone: 'neutral' }, total + ' 条')),
-          h('div', { style: S.meta },
-            h(Chip, { tone: 'neutral', icon: 'folder' }, item.project || '未标注'),
-            h('span', null, '关于我 ' + item.userCount),
-            h('span', { style: { opacity: 0.45 } }, '·'),
-            h('span', null, '笔记 ' + item.agentCount)),
-          h('div', {
-            style: {
-              fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55, minHeight: '24px',
-              padding: '5px 9px', borderRadius: '7px', background: T.sunken,
-              borderLeft: '2.5px solid ' + T.accent,
-              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-            },
-            title: item.personaHint,
-          }, item.personaHint || '（未填写人设摘要）'),
-          h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
-            h(Button, {
-              kind: 'ghost', size: 'xs', icon: 'edit',
-              onClick: function (e) {
-                e.stopPropagation()
-                onConfigure(item.id)
+  const {
+    cards, titles, project, currentSession, overview, reportsData, scanning,
+    onConfigure, onConfigureGlobal, onConfigureProject, onOpenMonitorConfig,
+    onScanReports, onMarkReportRead, onMarkAllReportsRead, onPromoteReport, onDeleteReport, onOpenTranscript,
+  } = props
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [projFilter, setProjFilter] = useState(project || '')
+  useEffect(function () { setProjFilter(project || '') }, [project])
+
+  const globalInfo = (overview && overview.global) || { persona: '', instructions: '', configured: false }
+  const projectItems = (overview && Array.isArray(overview.projects)) ? overview.projects : []
+  const monitorCfg = (reportsData && reportsData.config) || (overview && overview.monitor) || { enabled: true, mode: 'realtime', model: '', provider: '' }
+  const allReports = (reportsData && Array.isArray(reportsData.reports)) ? reportsData.reports : []
+  const unreadCount = (reportsData && typeof reportsData.unreadCount === 'number') ? reportsData.unreadCount : 0
+  const projectSummary = (reportsData && Array.isArray(reportsData.projectSummary)) ? reportsData.projectSummary : []
+
+  const visibleReports = useMemo(function () {
+    return allReports.filter(function (r) {
+      if (statusFilter !== 'all' && r.status !== statusFilter) return false
+      if (projFilter && (r.project || '') !== projFilter) return false
+      return true
+    })
+  }, [allReports, statusFilter, projFilter])
+
+  const statusMeta = function (st) {
+    if (st === 'completed') return { label: '已完成', tone: 'success', color: T.success, icon: 'check' }
+    if (st === 'blocked') return { label: '有阻塞', tone: 'warn', color: T.warn, icon: 'alert' }
+    return { label: '进行中', tone: 'accent', color: T.accent, icon: 'sparkles' }
+  }
+  const modeLabel = monitorCfg.mode === 'off' || !monitorCfg.enabled
+    ? { text: '监测已关闭', tone: 'neutral' }
+    : (monitorCfg.mode === 'manual' ? { text: '仅手动扫描', tone: 'neutral' } : { text: '实时阶段监测', tone: 'success' })
+  const fmtTime = function (ts) {
+    if (!ts) return ''
+    try { return new Date(ts * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) } catch (e) { return '' }
+  }
+
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px' } },
+    // --- A. Realtime Project Progress & Completion Feed --------------------
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '9px' } },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' } },
+        h(Icon, { name: 'sparkles', size: 13, style: { color: T.accent } }),
+        h('span', { style: { fontSize: '12.5px', fontWeight: 660, color: T.text } }, '全局助理 · 项目进展与完成汇报'),
+        h(Chip, { tone: modeLabel.tone }, modeLabel.text),
+        unreadCount > 0 ? h(Chip, { tone: 'warn' }, unreadCount + ' 条未读') : null,
+        h('span', { style: S.spacer }),
+        h(Segmented, {
+          value: statusFilter, onChange: setStatusFilter,
+          options: [
+            { value: 'all', label: '全部' },
+            { value: 'completed', label: '已完成' },
+            { value: 'in_progress', label: '进行中' },
+            { value: 'blocked', label: '有阻塞' },
+          ],
+        }),
+        h(Button, { size: 'xs', icon: 'refresh', disabled: scanning, onClick: function () { if (onScanReports) onScanReports(projFilter) } }, scanning ? '扫描中…' : '立即扫描'),
+        unreadCount > 0 ? h(Button, { kind: 'ghost', size: 'xs', icon: 'check', onClick: onMarkAllReportsRead }, '全部已读') : null,
+        h(Button, { kind: 'ghost', size: 'xs', icon: 'sliders', onClick: onOpenMonitorConfig }, '监测配置')),
+      projectSummary.length > 0
+        ? h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
+            h('button', {
+              type: 'button',
+              onClick: function () { setProjFilter('') },
+              style: {
+                display: 'inline-flex', alignItems: 'center', gap: '5px', height: '24px', padding: '0 9px',
+                borderRadius: '999px', fontSize: '11px', fontFamily: 'inherit', cursor: 'pointer',
+                border: '1px solid ' + (!projFilter ? T.accentLine : T.border),
+                background: !projFilter ? T.accentSoft : T.surface,
+                color: !projFilter ? T.accent : T.textSoft, fontWeight: !projFilter ? 620 : 500,
               },
-            }, '编辑人设')))
-      })))
+            }, '全部项目 (' + allReports.length + ')'),
+            projectSummary.map(function (ps) {
+              const sm = statusMeta(ps.status)
+              const active = projFilter === ps.project
+              return h('button', {
+                key: ps.project, type: 'button',
+                title: ps.headline,
+                onClick: function () { setProjFilter(active ? '' : ps.project) },
+                style: {
+                  display: 'inline-flex', alignItems: 'center', gap: '5px', height: '24px', padding: '0 9px',
+                  borderRadius: '999px', fontSize: '11px', fontFamily: 'inherit', cursor: 'pointer',
+                  border: '1px solid ' + (active ? T.accentLine : T.border),
+                  background: active ? T.accentSoft : T.surface,
+                  color: active ? T.text : T.textSoft, fontWeight: active ? 620 : 500,
+                },
+              },
+                h('span', { style: Object.assign({}, S.dot, { background: sm.color }) }),
+                h('span', null, ps.project),
+                ps.unread > 0 ? h('span', { style: { fontSize: '10px', color: T.warn, fontWeight: 700 } }, '+' + ps.unread) : null)
+            }))
+        : null,
+      visibleReports.length === 0
+        ? h('div', {
+            style: {
+              padding: '14px 16px', borderRadius: '10px', border: '1px dashed ' + T.borderStrong,
+              background: T.sunken, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap',
+            },
+          },
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+              h('div', { style: { fontSize: '12px', fontWeight: 600, color: T.text } },
+                allReports.length === 0 ? '暂无项目进展汇报' : '当前筛选条件下暂无汇报'),
+              h('div', { style: S.hint },
+                '开启实时监测后，全局助理会自动读取近期对话，在任务阶段完成或遇阻时汇总成果与过程；也可点「立即扫描」马上生成。')),
+            h(Button, { kind: 'primary', size: 'sm', icon: 'sparkles', disabled: scanning, onClick: function () { if (onScanReports) onScanReports(projFilter) } }, scanning ? '扫描中…' : '立即扫描对话'))
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+            visibleReports.slice(0, 12).map(function (rep) {
+              const sm = statusMeta(rep.status)
+              const unread = !rep.read
+              return h('div', {
+                key: rep.id,
+                className: 'mem0-card-hover',
+                style: {
+                  padding: '11px 13px', borderRadius: '11px', background: T.surface,
+                  border: '1px solid ' + (unread ? T.accentLine : T.border),
+                  borderLeft: '3px solid ' + sm.color,
+                  display: 'flex', flexDirection: 'column', gap: '6px',
+                },
+              },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                  h(Chip, { tone: sm.tone, icon: sm.icon }, sm.label),
+                  rep.project ? h(Chip, { tone: 'neutral', icon: 'folder' }, rep.project) : null,
+                  h('span', { style: { fontSize: '12.5px', fontWeight: 650, color: T.text, flex: 1, minWidth: '120px' } }, rep.headline),
+                  unread ? h(Chip, { tone: 'warn' }, '新') : null,
+                  h('span', { style: { fontSize: '10.5px', color: T.faint } }, fmtTime(rep.createdAt))),
+                rep.sessionTitle
+                  ? h('div', { style: { fontSize: '11px', color: T.dim, display: 'flex', alignItems: 'center', gap: '5px' } },
+                      h(Icon, { name: 'message', size: 10 }),
+                      h('span', null, '来源会话：' + rep.sessionTitle + (rep.turnsCovered ? '（' + rep.turnsCovered + ' 轮对话）' : '')))
+                  : null,
+                rep.summary ? h('div', { style: { fontSize: '12px', color: T.textSoft, lineHeight: 1.6 } }, rep.summary) : null,
+                Array.isArray(rep.highlights) && rep.highlights.length > 0
+                  ? h('ul', { style: { margin: '0', paddingLeft: '17px', fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55 } },
+                      rep.highlights.map(function (hl, idx) { return h('li', { key: idx }, hl) }))
+                  : null,
+                Array.isArray(rep.nextSteps) && rep.nextSteps.length > 0
+                  ? h('div', { style: { fontSize: '11px', color: T.dim, padding: '5px 8px', borderRadius: '7px', background: T.sunken } },
+                      '后续待办：' + rep.nextSteps.join(' · '))
+                  : null,
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '2px' } },
+                  unread ? h(Button, { kind: 'ghost', size: 'xs', icon: 'check', onClick: function () { if (onMarkReportRead) onMarkReportRead(rep.id) } }, '标为已读') : null,
+                  rep.savedToMemory
+                    ? h(Chip, { tone: 'success', icon: 'check' }, '已存为记忆')
+                    : h(Button, { kind: 'ghost', size: 'xs', icon: 'arrowUp', onClick: function () { if (onPromoteReport) onPromoteReport(rep.id) } }, '存为项目记忆'),
+                  onOpenTranscript ? h(Button, { kind: 'ghost', size: 'xs', icon: 'history', onClick: function () { onOpenTranscript(rep.sessionId, rep.sessionTitle) } }, '回看原文') : null,
+                  h('span', { style: S.spacer }),
+                  h(Button, { kind: 'ghost', size: 'xs', icon: 'trash', onClick: function () { if (onDeleteReport) onDeleteReport(rep.id) } }, '删除')))
+            }))),
+
+    // --- B. Global Assistant Master Card -----------------------------------
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
+        h(Icon, { name: 'globe', size: 13, style: { color: T.accent } }),
+        h('span', { style: { fontSize: '12.5px', fontWeight: 660, color: T.text } }, '全局助理（作用于所有项目）')),
+      h('div', {
+        className: 'mem0-card-hover',
+        onClick: onConfigureGlobal,
+        style: Object.assign({}, S.assistCard, {
+          cursor: 'pointer', borderColor: globalInfo.configured ? T.accentLine : T.border,
+          background: globalInfo.configured ? T.accentSoft : T.surface,
+        }),
+      },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' } },
+          h(Icon, { name: 'globe', size: 14, style: { color: T.accent } }),
+          h('span', { style: { fontSize: '13px', fontWeight: 660, flex: 1 } }, '全局默认助理'),
+          h(Chip, { tone: globalInfo.configured ? 'success' : 'neutral' }, globalInfo.configured ? '已配置' : '未配置'),
+          h(Chip, { tone: modeLabel.tone }, modeLabel.text),
+          monitorCfg.model ? h(Chip, { tone: 'neutral', icon: 'cpu' }, monitorCfg.model) : null,
+          h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', onClick: function (e) { e.stopPropagation(); if (onConfigureGlobal) onConfigureGlobal() } }, '配置全局助理')),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' } },
+          h('div', { style: { fontSize: '11.5px', color: T.textSoft, padding: '6px 9px', borderRadius: '7px', background: T.surface, border: '1px solid ' + T.border } },
+            h('div', { style: { fontSize: '10.5px', fontWeight: 600, color: T.dim, marginBottom: '2px' } }, '全局人设'),
+            h('div', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, (globalInfo.persona || '').trim() || '（未设置，点此填写跨项目默认人设）')),
+          h('div', { style: { fontSize: '11.5px', color: T.textSoft, padding: '6px 9px', borderRadius: '7px', background: T.surface, border: '1px solid ' + T.border } },
+            h('div', { style: { fontSize: '10.5px', fontWeight: 600, color: T.dim, marginBottom: '2px' } }, '全局指令'),
+            h('div', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, (globalInfo.instructions || '').trim() || '（未设置，可添加全局硬性行为规范）'))))),
+
+    // --- C. Project Assistants Grid ----------------------------------------
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
+        h(Icon, { name: 'folder', size: 13, style: { color: T.success } }),
+        h('span', { style: { fontSize: '12.5px', fontWeight: 660, color: T.text } }, '项目助理（按项目叠加在全局之上）'),
+        h(Chip, { tone: 'neutral' }, projectItems.filter(function (p) { return p.configured }).length + ' / ' + projectItems.length + ' 已配置')),
+      projectItems.length === 0
+        ? h('div', { style: S.hint }, '尚未检测到已知项目工作区。')
+        : h('div', { style: S.grid },
+            projectItems.map(function (item) {
+              return h('div', {
+                key: item.project,
+                className: 'mem0-card-hover',
+                onClick: function () { if (onConfigureProject) onConfigureProject(item.project, item.cwd) },
+                style: Object.assign({}, S.assistCard, { cursor: 'pointer', borderColor: item.configured ? T.success : T.border }),
+              },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                  h(Icon, { name: 'folder', size: 13, style: { color: item.configured ? T.success : T.dim } }),
+                  h('span', { style: { fontSize: '12.5px', fontWeight: 640, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.project),
+                  h(Chip, { tone: item.configured ? 'success' : 'neutral' }, item.configured ? '已配置' : '默认'),
+                  h(Chip, { tone: 'neutral' }, (item.sessionCount || 0) + ' 会话')),
+                h('div', {
+                  style: {
+                    fontSize: '11.5px', color: T.textSoft, lineHeight: 1.5, minHeight: '22px',
+                    padding: '5px 9px', borderRadius: '7px', background: T.sunken,
+                    borderLeft: '2.5px solid ' + (item.configured ? T.success : T.borderStrong),
+                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                  },
+                  title: item.persona || item.instructions || '',
+                }, (item.persona || '').trim() || (item.instructions || '').trim() || '（继承全局助理，点击为此项目定制）'),
+                h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+                  h(Button, { kind: 'ghost', size: 'xs', icon: 'edit', onClick: function (e) { e.stopPropagation(); if (onConfigureProject) onConfigureProject(item.project, item.cwd) } }, '配置项目助理')))
+            }))),
+
+    // --- D. Session Assistants Grid ----------------------------------------
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+      h('div', { style: { display: 'flex', gap: '7px', alignItems: 'center' } },
+        h(Icon, { name: 'message', size: 12, style: { color: T.warn } }),
+        h('span', { style: { fontSize: '12.5px', fontWeight: 660, color: T.text } }, '会话助理（仅列已定制单会话）'),
+        h(Chip, { tone: 'neutral' }, cards.length + ' 个')),
+      cards.length === 0
+        ? h('div', { style: S.hint }, '暂无单独定制人设的会话；点右上角 ⚙ 可为任意会话单独定制。')
+        : h('div', { style: S.grid },
+            cards.map(function (item) {
+              const title = sessionLabel(item, titles)
+              const total = item.userCount + item.agentCount
+              const isCurrent = item.id === currentSession
+              return h('div', {
+                key: item.id,
+                className: 'mem0-card-hover',
+                style: Object.assign({}, S.assistCard, { cursor: 'pointer', userSelect: 'none', transition: 'border-color .15s ease, box-shadow .15s ease, transform .15s ease' }, isCurrent ? {
+                  borderColor: T.accentLine,
+                  background: T.accentSoft,
+                } : {}),
+                onClick: function () { onConfigure(item.id) },
+              },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                  h(Icon, { name: 'bot', size: 13, style: { color: isCurrent ? T.success : T.dim } }),
+                  h('span', { style: { fontSize: '12.5px', fontWeight: 640, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', letterSpacing: '-0.01em' } }, title),
+                  isCurrent ? h(Chip, { tone: 'success' }, '当前') : null,
+                  h(Chip, { tone: 'neutral' }, total + ' 条')),
+                h('div', { style: S.meta },
+                  h(Chip, { tone: 'neutral', icon: 'folder' }, item.project || '未标注'),
+                  h('span', null, '关于我 ' + item.userCount),
+                  h('span', { style: { opacity: 0.45 } }, '·'),
+                  h('span', null, '笔记 ' + item.agentCount)),
+                h('div', {
+                  style: {
+                    fontSize: '11.5px', color: T.textSoft, lineHeight: 1.55, minHeight: '24px',
+                    padding: '5px 9px', borderRadius: '7px', background: T.sunken,
+                    borderLeft: '2.5px solid ' + T.accent,
+                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                  },
+                  title: item.personaHint,
+                }, item.personaHint || '（未填写人设摘要）'),
+                h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+                  h(Button, {
+                    kind: 'ghost', size: 'xs', icon: 'edit',
+                    onClick: function (e) {
+                      e.stopPropagation()
+                      onConfigure(item.id)
+                    },
+                  }, '编辑人设')))
+            }))))
 }
 
 function SessionsView(props) {
@@ -2120,7 +2334,8 @@ function Settings(props) {
 
   // 'overview' was a leftover pane name: no nav item matched it, so opening
   // Settings from the gear showed the assistant pane with nothing selected.
-  const [tab, setTab] = useState('assistant')
+  const [tab, setTab] = useState(props.initialTab || 'assistant')
+  const [assistTier, setAssistTier] = useState(props.initialTier || 'session')
   const [project, setProject] = useState((initialPreset && (initialPreset.project || '未命名项目')) || ((props.sessions[0] || {}).project || '未命名项目'))
   const [session, setSession] = useState(props.initialSession || (props.sessions[0] || {}).id || '')
   const [currentSession, setCurrentSession] = useState('')
@@ -2129,6 +2344,20 @@ function Settings(props) {
   const [autoCapture, setAutoCapture] = useState(true)
   const [notice, setNotice] = useState('')
   const [globalPersona, setGlobalPersona] = useState('')
+  const [globalInstructions, setGlobalInstructions] = useState('')
+  const [projectAssistList, setProjectAssistList] = useState([])
+  const [pickedProjName, setPickedProjName] = useState(props.initialProjectName || '')
+  const [projPersona, setProjPersona] = useState('')
+  const [projInstructions, setProjInstructions] = useState('')
+  const [projNotice, setProjNotice] = useState('')
+  const [monitorCfg, setMonitorCfg] = useState({
+    enabled: true, mode: 'realtime', scopeMode: 'all', projects: [],
+    minTurns: 2, idleSeconds: 90, detailLevel: 'standard', toastNotify: true, provider: '', model: '',
+  })
+  const [dshModels, setDshModels] = useState({ activeProvider: '', activeModel: '', providers: [] })
+  const [monitorSaving, setMonitorSaving] = useState(false)
+  const [monitorNotice, setMonitorNotice] = useState('')
+  const [scanBusy, setScanBusy] = useState(false)
   const [showScope, setShowScope] = useState(false)
   const [gcNotice, setGcNotice] = useState('')
   const [memories, setMemories] = useState([])
@@ -2609,6 +2838,25 @@ function Settings(props) {
 
   // Lazy per-tab data loading: opening Settings only fires the few lightweight
   // requests needed for the active tab instead of a 10-request waterfall.
+  const loadAssistantOverview = useCallback(function () {
+    get('/assistant/overview').then(function (res) {
+      if (!res || !res.ok) return
+      if (res.global) {
+        setGlobalPersona(res.global.persona || '')
+        setGlobalInstructions(res.global.instructions || '')
+      }
+      const plist = Array.isArray(res.projects) ? res.projects : []
+      setProjectAssistList(plist)
+      if (res.monitor) setMonitorCfg(function (prev) { return Object.assign({}, prev, res.monitor) })
+      if (res.models) setDshModels(res.models)
+      setPickedProjName(function (prev) {
+        if (prev && plist.some(function (p) { return p.project === prev })) return prev
+        if (props.initialProjectName && plist.some(function (p) { return p.project === props.initialProjectName })) return props.initialProjectName
+        return plist[0] ? plist[0].project : ''
+      })
+    })
+  }, [props.initialProjectName])
+
   useEffect(function () {
     if (tab === 'automation' && !loadedTabs.current.automation) {
       loadedTabs.current.automation = true
@@ -2633,8 +2881,24 @@ function Settings(props) {
         if (res && res.ok) setGlobalPersona(res.text || '')
         else setActionError('读取全局人设失败：' + errorText(res, '请稍后重试'))
       })
+      loadedTabs.current.assistantOverview = true
+      loadAssistantOverview()
     }
-  }, [tab, loadEmbed, loadEnrichStatus, loadVecStatus])
+  }, [tab, loadEmbed, loadEnrichStatus, loadVecStatus, loadAssistantOverview])
+
+  useEffect(function () {
+    if (tab === 'assistant' && (assistTier === 'project' || assistTier === 'global') && !loadedTabs.current.assistantOverview) {
+      loadedTabs.current.assistantOverview = true
+      loadAssistantOverview()
+    }
+  }, [tab, assistTier, loadAssistantOverview])
+
+  useEffect(function () {
+    const hit = projectAssistList.filter(function (p) { return p.project === pickedProjName })[0]
+    if (!hit) return
+    setProjPersona(hit.persona || '')
+    setProjInstructions(hit.instructions || '')
+  }, [pickedProjName, projectAssistList])
 
   const startLint = useCallback(function () {
     if (lintBusy || (lintJob && lintJob.running)) return
@@ -2772,12 +3036,60 @@ function Settings(props) {
   const saveGlobal = useCallback(function () {
     setActionError('')
     setGlobalNotice('')
-    post('/persona', { scope: 'global', kind: 'persona', text: globalPersona }).then(function (res) {
+    Promise.all([
+      post('/persona', { scope: 'global', kind: 'persona', text: globalPersona }),
+      post('/assistant/persona', { scope: 'global', persona: globalPersona, instructions: globalInstructions }),
+    ]).then(function (results) {
+      const res = results[1] && results[1].ok ? results[1] : results[0]
       if (!res || !res.ok) { setActionError('保存全局人设失败：' + errorText(res, '请稍后重试')); return }
-      setGlobalNotice('全局人设已保存')
+      setGlobalNotice('全局助理人设与指令已保存（约 10 秒内对所有会话生效）')
       if (cbRef.current.onSaved) cbRef.current.onSaved()
     })
-  }, [globalPersona])
+  }, [globalPersona, globalInstructions])
+
+  const saveProjectAssistant = useCallback(function () {
+    const hit = projectAssistList.filter(function (p) { return p.project === pickedProjName })[0]
+    if (!hit || !hit.cwd) { setActionError('未找到该项目的有效工作区路径'); return }
+    setActionError('')
+    setProjNotice('')
+    post('/assistant/persona', {
+      scope: 'project', cwd: hit.cwd, persona: projPersona, instructions: projInstructions,
+    }).then(function (res) {
+      if (!res || !res.ok) { setActionError('保存项目助理失败：' + errorText(res, '请稍后重试')); return }
+      setProjNotice('项目助理已保存（写入 ' + hit.project + '/.dsh/）')
+      loadAssistantOverview()
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
+    })
+  }, [projectAssistList, pickedProjName, projPersona, projInstructions, loadAssistantOverview])
+
+  const saveMonitorConfig = useCallback(function () {
+    if (monitorSaving) return
+    setMonitorSaving(true)
+    setMonitorNotice('')
+    setActionError('')
+    post('/assistant/config', monitorCfg).then(function (res) {
+      setMonitorSaving(false)
+      if (!res || !res.ok) { setActionError('保存监测配置失败：' + errorText(res, '请稍后重试')); return }
+      if (res.config) setMonitorCfg(res.config)
+      if (res.models) setDshModels(res.models)
+      setMonitorNotice('实时监测配置已保存')
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
+    })
+  }, [monitorSaving, monitorCfg])
+
+  const runManualScan = useCallback(function () {
+    if (scanBusy) return
+    setScanBusy(true)
+    setMonitorNotice('')
+    setActionError('')
+    post('/assistant/scan', { force: true, maxReports: 4 }).then(function (res) {
+      setScanBusy(false)
+      if (!res || !res.ok) { setActionError('扫描对话进展失败：' + errorText(res, '请稍后重试')); return }
+      const cnt = typeof res.createdCount === 'number' ? res.createdCount : ((res.created || []).length)
+      setMonitorNotice(cnt > 0 ? ('扫描完成，生成 ' + cnt + ' 条新项目汇报') : '扫描完成，暂无新的未汇报阶段进展')
+      if (cbRef.current.onSaved) cbRef.current.onSaved()
+    })
+  }, [scanBusy])
 
   const addMemory = useCallback(function (about) {
     const text = (about === 'agent' ? draftAgent : draftUser).trim()
@@ -2900,9 +3212,60 @@ function Settings(props) {
     : h('div', { style: S.hint }, '先选项目，再选会话')
 
   // --- panes (lazy: only build the currently visible tab's VDOM) ----------
+  const renderPaneProjectAssistant = function () {
+    const hit = projectAssistList.filter(function (p) { return p.project === pickedProjName })[0] || null
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+      h(Card, { title: '选择项目', hint: '项目助理作用于该项目下所有会话，叠加在全局助理之上。' },
+        projectAssistList.length === 0
+          ? h('div', { style: S.hint }, '尚未检测到已知项目工作区。')
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '7px' } },
+              h('select', {
+                style: S.selectWide, value: pickedProjName,
+                onChange: function (e) { setProjNotice(''); setPickedProjName(e.target.value) },
+              }, projectAssistList.map(function (item) {
+                return h('option', { key: item.project, value: item.project }, item.project + (item.configured ? '（已配置）' : '') + ' · ' + (item.sessionCount || 0) + ' 个会话')
+              })),
+              hit && hit.cwd ? h('div', { style: Object.assign({}, S.mono, { color: T.dim, wordBreak: 'break-all' }) }, hit.cwd) : null)),
+      h(Card, {
+        title: '项目人设',
+        hint: '保存在 <项目>/.dsh/persona.md，决定这个项目里助手的角色、技术栈约定与风格。',
+        actions: h(Chip, { tone: projPersona.trim() ? 'success' : 'neutral' }, projPersona.trim() ? '已设置' : '未设置'),
+      },
+        h(Textarea, {
+          value: projPersona, style: { minHeight: '96px' },
+          placeholder: '例如：本项目是 Go + Vue 后端服务，改代码前先读现有 handler，统一中文回复。',
+          onChange: function (e) { setProjPersona(e.target.value) },
+        })),
+      h(Card, {
+        title: '项目指令',
+        hint: '保存在 <项目>/.dsh/instructions.md，随项目人设自动注入该项目所有会话。',
+      },
+        h(Textarea, {
+          value: projInstructions, style: { minHeight: '84px' },
+          placeholder: '例如：每次改完必须运行 pytest；禁止修改生产配置。',
+          onChange: function (e) { setProjInstructions(e.target.value) },
+        }),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
+          projNotice ? h('span', { style: S.notice }, h(Icon, { name: 'check', size: 11 }), projNotice) : h('span', null),
+          h('span', { style: S.spacer }),
+          h(Button, { kind: 'primary', icon: 'check', disabled: !hit, onClick: saveProjectAssistant }, '保存项目助理'))))
+  }
+
   const renderPaneAssistant = function () { return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
-    h(Card, { title: '选择会话', hint: '人设与指令按会话生效，也可以只改这一个会话的记忆。' },
-      sessionPicker, sessionFact),
+    h(Segmented, {
+      sliding: true, value: assistTier, onChange: setAssistTier,
+      style: { width: '100%' },
+      options: [
+        { value: 'global', label: '全局助理', icon: 'globe' },
+        { value: 'project', label: '项目助理', icon: 'folder' },
+        { value: 'session', label: '会话助理', icon: 'message' },
+      ],
+    }),
+    assistTier === 'global' ? renderPaneGlobal() : null,
+    assistTier === 'project' ? renderPaneProjectAssistant() : null,
+    assistTier === 'session' ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
+      h(Card, { title: '选择会话', hint: '人设与指令按会话生效，也可以只改这一个会话的记忆。' },
+        sessionPicker, sessionFact),
     h(Card, {
       title: '人设',
       hint: '这个会话里助手是谁、用什么语气、边界在哪。留空则沿用项目与全局人设。',
@@ -2924,7 +3287,7 @@ function Settings(props) {
       h('span', { style: S.spacer }),
       (hasSession && !sessionConfigLoaded) ? h(Button, { kind: 'ghost', size: 'xs', icon: 'refresh', onClick: function () { loadSession(session) } }, '重新读取') : null,
       notice ? h('span', { style: Object.assign({}, S.notice, { marginRight: '4px' }) }, h(Icon, { name: 'check', size: 11 }), notice) : null,
-      h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession || !sessionConfigLoaded, onClick: save }, '保存人设与指令'))) }
+      h(Button, { kind: 'primary', icon: 'check', disabled: !hasSession || !sessionConfigLoaded, onClick: save }, '保存人设与指令'))) : null) }
 
   const renderPaneMemories = function () { return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, { title: '会话记忆', hint: '这个会话专属的记忆，不会出现在别的会话里。' },
@@ -3294,25 +3657,145 @@ function Settings(props) {
 
   const renderPaneGlobal = function () { return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '11px' } },
     h(Card, {
-      title: '全局默认人设',
-      hint: '所有新会话都会带上；项目级（<项目>/.dsh/persona.md）与会话级人设叠加在它之上。',
-      actions: h(Chip, { tone: globalPersona.trim() ? 'accent' : 'neutral' }, globalPersona.trim() ? '已设置' : '未设置'),
+      title: '全局助理人设与指令',
+      hint: '作用于所有项目与会话，项目级与会话级人设/指令叠加在它之上（改动约 10 秒内生效）。',
+      actions: h(Chip, { tone: (globalPersona.trim() || globalInstructions.trim()) ? 'accent' : 'neutral' }, (globalPersona.trim() || globalInstructions.trim()) ? '已设置' : '未设置'),
     },
+      h('div', { style: { fontSize: '11.5px', fontWeight: 600, color: T.textSoft } }, '全局人设（persona.global.md）'),
       h(Textarea, {
-        value: globalPersona, style: { minHeight: '120px' },
+        value: globalPersona, style: { minHeight: '92px' },
         placeholder: '跨项目通用的人设与说话方式…',
         onChange: function (e) { setGlobalPersona(e.target.value) },
+      }),
+      h('div', { style: { fontSize: '11.5px', fontWeight: 600, color: T.textSoft, marginTop: '4px' } }, '全局指令（instructions.global.md）'),
+      h(Textarea, {
+        value: globalInstructions, style: { minHeight: '78px' },
+        placeholder: '跨项目必须遵守的全局硬性规则，例如：默认中文回复、命令用 PowerShell、改代码前先看现有实现…',
+        onChange: function (e) { setGlobalInstructions(e.target.value) },
       }),
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px' } },
         globalNotice ? h('span', { style: S.notice }, h(Icon, { name: 'check', size: 11 }), globalNotice) : h('span', null),
         h('span', { style: S.spacer }),
-        h(Button, { kind: 'primary', icon: 'check', onClick: saveGlobal }, '保存全局人设'))),
-    h(Card, { title: '人设的层级', hint: '三层按顺序叠加，越靠后越具体。' },
+        h(Button, { kind: 'primary', icon: 'check', onClick: saveGlobal }, '保存全局助理'))),
+    h(Card, {
+      title: '实时项目监测与完成汇报（全局助理能力）',
+      hint: '自动读取你各项目的近期对话，当某个任务阶段完成或遇阻时生成结构化进展卡片并通知你，所有项均可自由开关。',
+      actions: h(Chip, { tone: monitorCfg.mode === 'realtime' && monitorCfg.enabled ? 'success' : 'neutral' },
+        monitorCfg.mode === 'off' || !monitorCfg.enabled ? '已关闭' : (monitorCfg.mode === 'manual' ? '仅手动' : '实时监测中')),
+    },
+      h(SettingRow, { title: '监测模式', hint: '实时监测会在后台随 sweeper 静默扫描已结束轮次的对话；也可设为仅手动或关闭。' },
+        h(Segmented, {
+          value: (!monitorCfg.enabled || monitorCfg.mode === 'off') ? 'off' : monitorCfg.mode,
+          onChange: function (v) {
+            setMonitorCfg(function (p) { return Object.assign({}, p, { mode: v, enabled: v !== 'off' }) })
+          },
+          options: [
+            { value: 'off', label: '关闭' },
+            { value: 'manual', label: '仅手动' },
+            { value: 'realtime', label: '实时汇报' },
+          ],
+        })),
+      h(SettingRow, { title: '监控项目范围', hint: '支持监控全部项目、只监控指定项目（白名单），或排除闲聊/敏感项目（黑名单）。' },
+        h(Segmented, {
+          value: monitorCfg.scopeMode || 'all',
+          onChange: function (v) { setMonitorCfg(function (p) { return Object.assign({}, p, { scopeMode: v }) }) },
+          options: [
+            { value: 'all', label: '全部项目' },
+            { value: 'include', label: '仅选中' },
+            { value: 'exclude', label: '排除选中' },
+          ],
+        })),
+      monitorCfg.scopeMode && monitorCfg.scopeMode !== 'all'
+        ? h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', padding: '7px 9px', borderRadius: '8px', background: T.sunken, border: '1px solid ' + T.border } },
+            projectAssistList.length === 0
+              ? h('span', { style: S.hint }, '暂无可选项目')
+              : projectAssistList.map(function (item) {
+                  const list = Array.isArray(monitorCfg.projects) ? monitorCfg.projects : []
+                  const checked = list.includes(item.project)
+                  return h('button', {
+                    key: item.project, type: 'button',
+                    onClick: function () {
+                      setMonitorCfg(function (p) {
+                        const cur = Array.isArray(p.projects) ? p.projects : []
+                        const next = cur.includes(item.project) ? cur.filter(function (x) { return x !== item.project }) : cur.concat([item.project])
+                        return Object.assign({}, p, { projects: next })
+                      })
+                    },
+                    style: {
+                      display: 'inline-flex', alignItems: 'center', gap: '4px', height: '24px', padding: '0 9px',
+                      borderRadius: '999px', fontSize: '11px', fontFamily: 'inherit', cursor: 'pointer',
+                      border: '1px solid ' + (checked ? T.accentLine : T.border),
+                      background: checked ? T.accentSoft : T.surface, color: checked ? T.accent : T.textSoft, fontWeight: checked ? 620 : 500,
+                    },
+                  }, checked ? h(Icon, { name: 'check', size: 10 }) : null, item.project)
+                }))
+        : null,
+      h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '8px' } },
+        h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: T.textSoft } },
+          '最少触发轮次（防刷屏）',
+          h('select', {
+            style: S.selectWide, value: String(monitorCfg.minTurns || 2),
+            onChange: function (e) { setMonitorCfg(function (p) { return Object.assign({}, p, { minTurns: Number(e.target.value) }) }) },
+          }, [1, 2, 3, 5, 8].map(function (n) { return h('option', { key: n, value: String(n) }, n + ' 轮及以上') }))),
+        h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: T.textSoft } },
+          '空闲判定时长',
+          h('select', {
+            style: S.selectWide, value: String(monitorCfg.idleSeconds || 90),
+            onChange: function (e) { setMonitorCfg(function (p) { return Object.assign({}, p, { idleSeconds: Number(e.target.value) }) }) },
+          }, [
+            { v: 30, l: '30 秒' }, { v: 60, l: '1 分钟' }, { v: 90, l: '1.5 分钟（默认）' }, { v: 180, l: '3 分钟' }, { v: 300, l: '5 分钟' },
+          ].map(function (o) { return h('option', { key: o.v, value: String(o.v) }, o.l) })))),
+      h(SettingRow, { title: '汇报详细度', hint: '简洁模式只出 1 句成果总结；标准模式包含关键过程与后续待办。' },
+        h(Segmented, {
+          value: monitorCfg.detailLevel || 'standard',
+          onChange: function (v) { setMonitorCfg(function (p) { return Object.assign({}, p, { detailLevel: v }) }) },
+          options: [{ value: 'brief', label: '简洁' }, { value: 'standard', label: '标准' }],
+        })),
+      h(SettingRow, { title: '新进展面板内 Toast 提醒', hint: '检测到项目完成或新进展时，在记忆面板底部轻提示，点击可直达汇报流。' },
+        h(Toggle, {
+          checked: monitorCfg.toastNotify !== false,
+          onChange: function (v) { setMonitorCfg(function (p) { return Object.assign({}, p, { toastNotify: v }) }) },
+        })),
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+        h('div', { style: { fontSize: '11.5px', fontWeight: 600, color: T.textSoft } }, '专用总结模型（可选，推荐选轻量快速模型以节省开销）'),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '8px' } },
+          h('select', {
+            style: S.selectWide, value: monitorCfg.provider || '',
+            onChange: function (e) {
+              const nextProv = e.target.value
+              const hitP = (dshModels.providers || []).filter(function (x) { return x.id === nextProv })[0]
+              const firstModel = hitP && hitP.models && hitP.models[0] ? hitP.models[0].id : ''
+              setMonitorCfg(function (p) { return Object.assign({}, p, { provider: nextProv, model: nextProv ? firstModel : '' }) })
+            },
+          },
+            h('option', { value: '' }, '跟随 DSH 当前默认模型' + (dshModels.activeModel ? '（' + dshModels.activeModel + '）' : '')),
+            (dshModels.providers || []).map(function (prov) {
+              return h('option', { key: prov.id, value: prov.id }, prov.displayName || prov.id)
+            })),
+          h('select', {
+            style: S.selectWide, value: monitorCfg.model || '', disabled: !monitorCfg.provider,
+            onChange: function (e) { setMonitorCfg(function (p) { return Object.assign({}, p, { model: e.target.value }) }) },
+          },
+            h('option', { value: '' }, monitorCfg.provider ? '选择模型…' : '默认'),
+            ((function () {
+              const hitP = (dshModels.providers || []).filter(function (x) { return x.id === monitorCfg.provider })[0]
+              return (hitP && hitP.models) ? hitP.models : []
+            })()).map(function (m) {
+              return h('option', { key: m.id, value: m.id }, m.name || m.id)
+            })))),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' } },
+        monitorNotice ? h('span', { style: S.notice }, h(Icon, { name: 'check', size: 11 }), monitorNotice) : h('span', null),
+        h('span', { style: S.spacer }),
+        h(Button, { size: 'sm', icon: 'refresh', disabled: scanBusy, onClick: runManualScan }, scanBusy ? '扫描中…' : '立即扫描最新进展'),
+        h(Button, { kind: 'primary', size: 'sm', icon: 'check', disabled: monitorSaving, onClick: saveMonitorConfig }, monitorSaving ? '保存中…' : '保存监测配置'))),
+    h(Card, { title: '人设与指令的层级', hint: '三层按顺序叠加，越靠后越具体。' },
       h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
         [
-          { icon: 'globe', name: '全局', path: '%DSH_HOME%\\mem0\\persona.global.md' },
-          { icon: 'folder', name: '项目', path: '<项目>\\.dsh\\persona.md' },
-          { icon: 'message', name: '会话', path: '%DSH_HOME%\\mem0\\persona\\<session-id>.md' },
+          { icon: 'globe', name: '全局人设', path: '%DSH_HOME%\\mem0\\persona.global.md' },
+          { icon: 'globe', name: '全局指令', path: '%DSH_HOME%\\mem0\\instructions.global.md' },
+          { icon: 'folder', name: '项目人设', path: '<项目>\\.dsh\\persona.md' },
+          { icon: 'folder', name: '项目指令', path: '<项目>\\.dsh\\instructions.md' },
+          { icon: 'message', name: '会话人设', path: '%DSH_HOME%\\mem0\\persona\\<session-id>.md' },
           { icon: 'sliders', name: '会话指令', path: '%DSH_HOME%\\mem0\\instructions\\<session-id>.md' },
         ].map(function (item) {
           return h('div', { key: item.name, style: { display: 'flex', alignItems: 'center', gap: '7px', padding: '4px 0' } },
@@ -3462,12 +3945,13 @@ function TranscriptView(props) {
       })
       return
     }
-    get('/transcript?limit=40' + (q ? '&q=' + encodeURIComponent(q) : '')).then(function (res) {
+    const sessionParam = props.sessionId ? '&session=' + encodeURIComponent(props.sessionId) : ''
+    get('/transcript?limit=40' + sessionParam + (q ? '&q=' + encodeURIComponent(q) : '')).then(function (res) {
       setLoading(false)
       if (!res || !res.ok) { setError((res && res.error) || '读取失败'); return }
       setTurns(res.results || [])
     })
-  }, [props.memoryId])
+  }, [props.memoryId, props.sessionId])
 
   useEffect(function () { load('') }, [load])
 
@@ -3497,7 +3981,7 @@ function TranscriptView(props) {
   }
 
   return h(Modal, {
-    title: props.memoryId ? '这条记忆的原始对话' : '原始对话',
+    title: props.memoryId ? '这条记忆的原始对话' : (props.sessionTitle ? ('原始对话 · ' + props.sessionTitle) : '原始对话'),
     icon: 'history', label: '原始对话', onClose: props.onClose,
   },
         memory
@@ -3842,6 +4326,55 @@ function zoomAroundPoint(view, sx, sy, factor) {
   return { x: sx - gx * nextZoom, y: sy - gy * nextZoom, zoom: nextZoom }
 }
 
+function shouldShowGraphNodeLabel(node, state) {
+  if (!node) return false
+  if (state && state.isHovered) return true
+  return node.kind === 'group'
+}
+
+function resolveGraphNodeLabel(node, titles) {
+  if (!node) return ''
+  if (node.kind === 'group' && node.scope === 'session' && node.session) {
+    const mapped = (node.title && String(node.title).trim())
+      || (titles && typeof titles[node.session] === 'string' && titles[node.session].trim())
+      || ''
+    if (mapped) return mapped.length > 18 ? mapped.slice(0, 17) + '…' : mapped
+  }
+  return String(node.label || '')
+}
+
+function resolveGraphHoverText(node, titles) {
+  if (!node) return ''
+  if (node.kind === 'group') {
+    if (node.scope === 'session' && node.session) {
+      const full = (node.title && String(node.title).trim())
+        || (titles && typeof titles[node.session] === 'string' && titles[node.session].trim())
+        || String(node.label || node.session)
+      return full.length > 42 ? full.slice(0, 41) + '…' : full
+    }
+    return String(node.label || '')
+  }
+  const raw = (node.isTopic && node.title && String(node.title).trim())
+    ? String(node.title).trim()
+    : String(node.memory || node.label || '').replace(/\s+/g, ' ').trim()
+  return raw.length > 64 ? raw.slice(0, 63) + '…' : raw
+}
+
+function drawRoundedRectPath(ctx, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2)
+  ctx.beginPath()
+  ctx.moveTo(x + rr, y)
+  ctx.lineTo(x + w - rr, y)
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rr)
+  ctx.lineTo(x + w, y + h - rr)
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h)
+  ctx.lineTo(x + rr, y + h)
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rr)
+  ctx.lineTo(x, y + rr)
+  ctx.quadraticCurveTo(x, y, x + rr, y)
+  ctx.closePath()
+}
+
 function layoutGraph(nodes, edges, layoutMode, width, height) {
   const list = Array.isArray(nodes) ? nodes : []
   const pos = initialGraphPositions(list, width, height, 1)
@@ -3902,6 +4435,8 @@ function GraphView(props) {
   selectedIdRef.current = selectedId
   const focusIdRef = useRef(focusId)
   focusIdRef.current = focusId
+  const titlesRef = useRef(props.titles || {})
+  titlesRef.current = props.titles || {}
   const hoverIdxRef = useRef(-1)
   const paletteRef = useRef(null)
   const simRef = useRef({
@@ -4141,26 +4676,95 @@ function GraphView(props) {
       }
     }
 
-    // 3. Labels (LOD by zoom & interaction so dense graphs stay crisp and 60fps)
+    // 3. Labels: only global / project / session group names stay visible by default;
+    // memory content is never flooded on zoom and appears only on node hover.
     ctx.textAlign = 'center'
     ctx.textBaseline = 'top'
-    const showAllLabels = !isDragging && ((sim.n <= 45 && v.zoom >= 0.75) || v.zoom >= 1.55)
+    const titleMap = titlesRef.current || {}
+    const labelScale = 1 / Math.max(0.85, Math.min(2.0, Math.sqrt(v.zoom)))
     for (let i = 0; i < sim.n; i++) {
       const n = list[i]
       const isGroup = n.kind === 'group'
-      const isTopic = Boolean(n.isTopic)
       const isSel = i === selIdx
       const isHov = i === hovIdx
-      const isFoc = Boolean(focId && n.id === focId)
       const isHot = activeIdx < 0 || i === activeIdx || (activeNeighbors && activeNeighbors.has(i))
-      const shouldDraw = isSel || isHov || isFoc || isTopic
-        || (isGroup && v.zoom >= 0.5)
-        || (showAllLabels && isHot)
-      if (!shouldDraw) continue
-      ctx.globalAlpha = isHot ? 0.96 : 0.22
-      ctx.font = (isGroup || isTopic || isSel ? '600 ' : '400 ') + (isGroup || isTopic ? '10.5px' : '9.6px') + ' system-ui, -apple-system, sans-serif'
-      ctx.fillStyle = isSel || isHov ? pal.text : pal.textSoft
-      ctx.fillText(String(n.label || ''), xs[i], ys[i] + radii[i] + 4)
+      if (isHov) continue // hovered node gets a dedicated top-layer pill below
+      if (!shouldShowGraphNodeLabel(n, { isHovered: false, zoom: v.zoom })) continue
+      const text = resolveGraphNodeLabel(n, titleMap)
+      if (!text) continue
+      const fontSize = (n.scope === 'session' ? 10 : 10.8) * labelScale
+      ctx.globalAlpha = isHot ? 0.96 : 0.24
+      ctx.font = '600 ' + fontSize.toFixed(1) + 'px system-ui, -apple-system, sans-serif'
+      const ty = ys[i] + radii[i] + 4 * labelScale
+      ctx.lineWidth = 3 * labelScale
+      ctx.lineJoin = 'round'
+      ctx.strokeStyle = pal.surface
+      if (typeof ctx.strokeText === 'function') ctx.strokeText(text, xs[i], ty)
+      ctx.fillStyle = isSel ? pal.text : pal.textSoft
+      ctx.fillText(text, xs[i], ty)
+    }
+
+    // 4. Hovered node tooltip pill drawn on top so memory text is only revealed on hover
+    if (hovIdx >= 0 && hovIdx < sim.n) {
+      const hn = list[hovIdx]
+      const hText = resolveGraphHoverText(hn, titleMap)
+      if (hText) {
+        const invZ = 1 / Math.max(0.75, Math.min(2.6, v.zoom))
+        const fontSize = 11.2 * invZ
+        ctx.font = '560 ' + fontSize.toFixed(1) + 'px system-ui, -apple-system, sans-serif'
+        const maxW = 230 * invZ
+        const padX = 8 * invZ
+        const padY = 5 * invZ
+        const lineH = 14.5 * invZ
+        const measure = typeof ctx.measureText === 'function'
+          ? function (s) { return (ctx.measureText(s) || {}).width || (s.length * fontSize * 0.65) }
+          : function (s) { return s.length * fontSize * 0.65 }
+        // Wrap into at most 2 lines so hover preview stays crisp and readable
+        const lines = []
+        let cur = ''
+        for (let ci = 0; ci < hText.length; ci++) {
+          const next = cur + hText[ci]
+          if (cur && measure(next) > maxW) {
+            lines.push(cur)
+            cur = hText[ci]
+            if (lines.length === 1) {
+              // Remaining text goes on line 2, ellipsized if needed
+              let rest = hText.slice(ci)
+              while (rest.length > 1 && measure(rest + '…') > maxW) rest = rest.slice(0, -1)
+              lines.push(rest.length < hText.slice(ci).length ? rest + '…' : rest)
+              cur = ''
+              break
+            }
+          } else {
+            cur = next
+          }
+        }
+        if (cur) lines.push(cur)
+        let textW = 0
+        for (let li = 0; li < lines.length; li++) textW = Math.max(textW, measure(lines[li]))
+        const boxW = Math.min(maxW, textW) + padX * 2
+        const boxH = lines.length * lineH + padY * 2
+        const hx = xs[hovIdx]
+        const hy = ys[hovIdx]
+        const hr = radii[hovIdx] + 2
+        const bx = hx - boxW * 0.5
+        const aboveY = hy - hr - 8 * invZ - boxH
+        const by = aboveY < 8 ? (hy + hr + 8 * invZ) : aboveY
+        const hCol = hn.scope === 'global' ? pal.accent : (hn.scope === 'project' ? pal.success : pal.warn)
+        ctx.globalAlpha = 0.97
+        drawRoundedRectPath(ctx, bx, by, boxW, boxH, 6 * invZ)
+        ctx.fillStyle = pal.surface
+        ctx.fill()
+        ctx.lineWidth = 1.2 * invZ
+        ctx.strokeStyle = hCol
+        ctx.stroke()
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'top'
+        ctx.fillStyle = pal.text
+        for (let li = 0; li < lines.length; li++) {
+          ctx.fillText(lines[li], hx, by + padY + li * lineH)
+        }
+      }
     }
 
     ctx.restore()
@@ -4571,7 +5175,13 @@ function GraphView(props) {
             ? (selectedNode.kind === 'group'
                 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
                     h(Chip, { tone: 'neutral' }, selectedNode.scope === 'global' ? '全局分组' : (selectedNode.scope === 'session' ? '会话分组' : '项目分组')),
-                    h('div', { style: { fontSize: '13.5px', fontWeight: 650 } }, selectedNode.label),
+                    h('div', { style: { fontSize: '13.5px', fontWeight: 650, wordBreak: 'break-word' } },
+                      (selectedNode.scope === 'session' && selectedNode.session)
+                        ? ((selectedNode.title && String(selectedNode.title).trim()) || (props.titles && props.titles[selectedNode.session]) || selectedNode.label)
+                        : selectedNode.label),
+                    (selectedNode.scope === 'session' && selectedNode.session)
+                      ? h('div', { style: Object.assign({}, S.mono, { fontSize: '10.5px', color: T.faint }) }, selectedNode.session)
+                      : null,
                     h('div', { style: S.hint }, '结构骨架节点：用于把同一项目/会话下的记忆聚在一起。'),
                     selectedNode.project
                       ? h(Button, { size: 'sm', icon: 'folder', onClick: function () { setProject(selectedNode.project); setFocusId('') } }, '只看此项目')
@@ -4906,6 +5516,12 @@ function MemoryPanel() {
   const [backfill, setBackfill] = useState({ state: 'idle' })
   const [showSettings, setShowSettings] = useState(false)
   const [settingsFor, setSettingsFor] = useState('')
+  const [settingsOpts, setSettingsOpts] = useState({ tab: 'assistant', tier: 'session', projectName: '' })
+  const [assistantOverview, setAssistantOverview] = useState(null)
+  const [assistantReports, setAssistantReports] = useState(null)
+  const [assistantScanning, setAssistantScanning] = useState(false)
+  const [reportToast, setReportToast] = useState(null)
+  const seenReportIds = useRef(null)
   const [selected, setSelected] = useState({})
   const [currentSession, setCurrentSession] = useState('')
   const [showAdd, setShowAdd] = useState(false)
@@ -5110,16 +5726,61 @@ function MemoryPanel() {
 
   useEffect(function () { load() }, [load])
 
+  const loadAssistantOverview = useCallback(function () {
+    get('/assistant/overview').then(function (res) {
+      if (res && res.ok) setAssistantOverview(res)
+    })
+  }, [])
+
+  const loadAssistantReports = useCallback(function (allowToast) {
+    get('/assistant/reports?limit=50').then(function (res) {
+      if (!res || !res.ok) return
+      setAssistantReports(res)
+      const list = Array.isArray(res.reports) ? res.reports : []
+      if (seenReportIds.current === null) {
+        seenReportIds.current = new Set(list.map(function (r) { return r.id }))
+        return
+      }
+      const notify = !res.config || res.config.toastNotify !== false
+      let fresh = null
+      for (const item of list) {
+        if (!seenReportIds.current.has(item.id)) {
+          seenReportIds.current.add(item.id)
+          if (!item.read && !fresh) fresh = item
+        }
+      }
+      if (allowToast && notify && fresh) {
+        setReportToast({ report: fresh, ts: Date.now() })
+      }
+    })
+  }, [])
+
+  useEffect(function () { loadAssistantReports(false) }, [loadAssistantReports])
+
+  useEffect(function () {
+    if (scope === 'assist') {
+      loadAssistantOverview()
+      loadAssistantReports(false)
+    }
+  }, [scope, loadAssistantOverview, loadAssistantReports])
+
+  useEffect(function () {
+    if (!reportToast) return undefined
+    const timer = setTimeout(function () { setReportToast(null) }, 6500)
+    return function () { clearTimeout(timer) }
+  }, [reportToast])
+
   useEffect(function () {
     const tick = function () {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
       // Pause background polling while any modal is open so Settings/Wiki/Graph never flicker or stall.
       if (modalOpenRef.current) return
       load(true)
+      loadAssistantReports(true)
     }
     const timer = setInterval(tick, 15000)
     return function () { clearInterval(timer) }
-  }, [load])
+  }, [load, loadAssistantReports])
 
   useEffect(function () {
     get('/current').then(function (res) { if (res && res.ok && res.session) setCurrentSession(res.session) })
@@ -5559,6 +6220,53 @@ function MemoryPanel() {
   const openPageById = useCallback(function (id) { setPageFor(id) }, [])
   const openTranscriptById = useCallback(function (id) { setTranscriptFor(id) }, [])
   const closeSettings = useCallback(function () { setShowSettings(false) }, [])
+  const openSettingsModal = useCallback(function (opts) {
+    const o = opts || {}
+    setSettingsFor(o.session || '')
+    setSettingsOpts({
+      tab: o.tab || 'assistant',
+      tier: o.tier || 'session',
+      projectName: o.projectName || '',
+    })
+    setShowSettings(true)
+  }, [])
+
+  const runAssistantScan = useCallback(function (projName) {
+    if (assistantScanning) return
+    setAssistantScanning(true)
+    setActionError('')
+    post('/assistant/scan', { force: true, project: projName || '', maxReports: 4 }).then(function (res) {
+      setAssistantScanning(false)
+      if (!res || !res.ok) { setActionError('扫描对话进展失败：' + errorText(res, '请稍后重试')); return }
+      loadAssistantReports(true)
+    })
+  }, [assistantScanning, loadAssistantReports])
+
+  const markAssistantReportRead = useCallback(function (id) {
+    post('/assistant/reports/read', { id: id }).then(function (res) {
+      if (res && res.ok) loadAssistantReports(false)
+    })
+  }, [loadAssistantReports])
+
+  const markAllAssistantReportsRead = useCallback(function () {
+    post('/assistant/reports/read', { all: true }).then(function (res) {
+      if (res && res.ok) loadAssistantReports(false)
+    })
+  }, [loadAssistantReports])
+
+  const promoteAssistantReport = useCallback(function (id) {
+    post('/assistant/reports/promote', { id: id, scope: 'project' }).then(function (res) {
+      if (!res || !res.ok) { setActionError('沉淀汇报为项目记忆失败：' + errorText(res, '请稍后重试')); return }
+      loadAssistantReports(false)
+      load()
+    })
+  }, [loadAssistantReports, load])
+
+  const deleteAssistantReport = useCallback(function (id) {
+    post('/assistant/reports/delete', { id: id }).then(function (res) {
+      if (res && res.ok) loadAssistantReports(false)
+    })
+  }, [loadAssistantReports])
 
   const CARD_PAGE_SIZE = 36
   const showMoreInGroup = useCallback(function (groupKey, step) {
@@ -5665,12 +6373,10 @@ function MemoryPanel() {
         h('span', { style: S.muted }, p.sessionList.length + ' 个会话 · ' + p.level.length + ' 条项目级'),
         h('span', { style: S.spacer }),
         h(Button, {
-          kind: 'ghost', size: 'xs', icon: 'gear', title: '配置此项目下属会话的人设与记忆',
+          kind: 'ghost', size: 'xs', icon: 'gear', title: '配置此项目的人设与指令',
           onClick: function (e) {
             e.stopPropagation()
-            const targetId = (p.sessionList[0] || {}).id || ''
-            setSettingsFor(targetId)
-            setShowSettings(true)
+            openSettingsModal({ tab: 'assistant', tier: 'project', projectName: p.name })
           },
         }, '配置')),
       projectOpen ? h('div', { style: S.card },
@@ -5704,8 +6410,7 @@ function MemoryPanel() {
                 kind: 'ghost', size: 'xs', icon: 'gear', title: '配置此会话的人设、指令与记忆',
                 onClick: function (e) {
                   e.stopPropagation()
-                  setSettingsFor(session.id)
-                  setShowSettings(true)
+                  openSettingsModal({ tab: 'assistant', tier: 'session', session: session.id })
                 },
               }, '配置')),
             sessionOpen ? renderCardGrid(sk, session.items, S.gridBox) : null)
@@ -5739,7 +6444,7 @@ function MemoryPanel() {
         h(Button, { kind: 'ghost', size: 'sm', icon: 'refresh', title: '刷新', disabled: loading, onClick: function () { setActionError(''); loadStorage(); load() } }),
         h(Button, {
           kind: 'ghost', size: 'sm', icon: 'gear', title: '设置',
-          onClick: function () { setSettingsFor(''); setShowSettings(true) },
+          onClick: function () { openSettingsModal({ tab: 'assistant', tier: 'session', session: '' }) },
         })),
       h('div', { style: S.statRow },
         h(StatCard, { value: counts.all, label: '全部', icon: 'layers', color: T.text, active: level === 'all',
@@ -5776,9 +6481,9 @@ function MemoryPanel() {
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
         h('div', { style: S.tabs },
           tab('all', 'layers', '全部记忆', counts.all),
-          tab('assist', 'sparkles', '会话助理', totalConfiguredAssists)),
+          tab('assist', 'sparkles', '助理中心', (assistantReports && assistantReports.unreadCount > 0) ? (assistantReports.unreadCount + ' 新') : totalConfiguredAssists)),
         h('span', { style: Object.assign({}, S.hint, { flex: 1, minWidth: 0 }) },
-          scope === 'all' ? assistsLabel : '只列已定制人设的会话'),
+          scope === 'all' ? assistsLabel : '全局 / 项目 / 会话三层助理与实时项目进展汇报'),
         scope === 'all'
           ? h(Button, { kind: 'ghost', size: 'xs', onClick: function () { expandAll(allKeys) } }, '全部展开')
           : null,
@@ -5854,19 +6559,20 @@ function MemoryPanel() {
               : h(Button, { kind: 'primary', size: 'sm', icon: 'plus', onClick: function () { setShowAdd(true) } }, '新建记忆'),
           })
         : null,
-      (!loading && scope === 'assist' && assistCards.length === 0)
-        ? h(EmptyState, {
-            icon: 'sparkles', title: '暂无定制助理',
-            hint: totalConfiguredAssists === 0
-              ? '只有设置了「人设」的会话才会作为助理出现在这里；可以在 ⚙ 设置里为会话配置人设。'
-              : '没有匹配的助理',
-            action: h(Button, { size: 'sm', icon: 'gear', onClick: function () { setSettingsFor(''); setShowSettings(true) } }, '去设置人设'),
-          })
-        : null,
       scope === 'assist'
         ? h(AssistView, {
             cards: assistCards, titles: titles, project: project, currentSession: currentSession,
-            onConfigure: function (id) { setSettingsFor(id); setShowSettings(true) },
+            overview: assistantOverview, reportsData: assistantReports, scanning: assistantScanning,
+            onConfigure: function (id) { openSettingsModal({ tab: 'assistant', tier: 'session', session: id }) },
+            onConfigureGlobal: function () { openSettingsModal({ tab: 'global', tier: 'global' }) },
+            onConfigureProject: function (projName) { openSettingsModal({ tab: 'assistant', tier: 'project', projectName: projName }) },
+            onOpenMonitorConfig: function () { openSettingsModal({ tab: 'global', tier: 'global' }) },
+            onScanReports: runAssistantScan,
+            onMarkReportRead: markAssistantReportRead,
+            onMarkAllReportsRead: markAllAssistantReportsRead,
+            onPromoteReport: promoteAssistantReport,
+            onDeleteReport: deleteAssistantReport,
+            onOpenTranscript: function (sid, stitle) { setTranscriptFor({ memoryId: '', sessionId: sid || '', sessionTitle: stitle || '' }) },
           })
         : null,
       scope === 'all' ? globalSection : null,
@@ -5878,10 +6584,33 @@ function MemoryPanel() {
     }) : null,
     showSettings ? h(Settings, {
       sessions: sessions, titles: titles, backfill: backfill, initialSession: settingsFor,
-      onStart: startBackfill, onStop: stopBackfill, onSaved: load,
+      initialTab: settingsOpts.tab, initialTier: settingsOpts.tier, initialProjectName: settingsOpts.projectName,
+      onStart: startBackfill, onStop: stopBackfill, onSaved: function () { load(); loadAssistantOverview(); loadAssistantReports(false) },
       onBackendChanged: handleBackendChanged,
       onClose: closeSettings,
     }) : null,
+    reportToast && reportToast.report
+      ? h('div', {
+          key: reportToast.ts,
+          className: 'mem0-switch-toast',
+          role: 'status',
+          style: {
+            display: 'inline-flex', alignItems: 'center', gap: '8px', maxWidth: 'min(520px, 92vw)',
+            padding: '9px 13px', borderRadius: '10px', background: T.surface, color: T.text,
+            fontSize: '12px', fontWeight: 580, boxShadow: T.shadowLg,
+            border: '1px solid ' + (reportToast.report.status === 'completed' ? T.success : T.accentLine),
+          },
+        },
+          h(Chip, { tone: reportToast.report.status === 'completed' ? 'success' : (reportToast.report.status === 'blocked' ? 'warn' : 'accent') },
+            reportToast.report.status === 'completed' ? '已完成' : (reportToast.report.status === 'blocked' ? '有阻塞' : '新进展')),
+          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 } },
+            (reportToast.report.project ? '[' + reportToast.report.project + '] ' : '') + reportToast.report.headline),
+          h(Button, { kind: 'ghost', size: 'xs', onClick: function () { setScope('assist'); setReportToast(null) } }, '查看'),
+          h('button', {
+            type: 'button', title: '关闭提示', onClick: function () { setReportToast(null) },
+            style: { border: 'none', background: 'transparent', color: T.dim, cursor: 'pointer', display: 'inline-flex', padding: '2px' },
+          }, h(Icon, { name: 'x', size: 11 })))
+      : null,
     (wikiTarget && wikiActive)
       ? h(WikiView, {
           key: [wikiTarget.scope || '', wikiTarget.project || '', wikiTarget.topicId || ''].join(':'),
@@ -5899,14 +6628,19 @@ function MemoryPanel() {
     pageFor ? h(PageView, { id: pageFor, onClose: function () { setPageFor('') }, onOpenGraph: function (id) { setPageFor(''); setGraphFor(id) }, onWikiLink: handleWikiLink }) : null,
     (graphFor !== null && wikiActive)
       ? h(GraphView, {
-          projects: projectNames, initialProject: project, initialFocusId: graphFor || '',
+          projects: projectNames, titles: titles, initialProject: project, initialFocusId: graphFor || '',
           onClose: function () { setGraphFor(null) },
           onOpenPage: function (id) { setGraphFor(null); setPageFor(id) },
           onOpenDrawer: function (node) { setGraphFor(null); setDrawerRow(node) },
         })
       : null,
     transcriptFor !== null
-      ? h(TranscriptView, { memoryId: transcriptFor || '', onClose: function () { setTranscriptFor(null) } })
+      ? h(TranscriptView, {
+          memoryId: typeof transcriptFor === 'string' ? transcriptFor : (transcriptFor.memoryId || ''),
+          sessionId: typeof transcriptFor === 'object' && transcriptFor ? (transcriptFor.sessionId || '') : '',
+          sessionTitle: typeof transcriptFor === 'object' && transcriptFor ? (transcriptFor.sessionTitle || '') : '',
+          onClose: function () { setTranscriptFor(null) },
+        })
       : null,
     drawerRow
       ? h(MemoryDrawer, { row: drawerRow, onClose: function () { setDrawerRow(null) }, onChanged: load, onWikiLink: wikiActive ? function (t, r) { setDrawerRow(null); handleWikiLink(t, r) } : null })
@@ -5928,6 +6662,7 @@ Object.assign(exports, {
   MemoryRow: MemoryRow, MemoryDrawer: MemoryDrawer, Button: Button, Segmented: Segmented,
   SessionsView: SessionsView, AssistView: AssistView, Modal: Modal,
   embedInfo: embedInfo, errorText: errorText, decodeResponse: decodeResponse, GraphView: GraphView, WikiView: WikiView, MarkdownView: MarkdownView, summarizeMarkdown: summarizeMarkdown, renderInlineMd: renderInlineMd, stripMdInline: stripMdInline, DEFAULT_GRAPH_CONFIG: DEFAULT_GRAPH_CONFIG, normalizeGraphConfig: normalizeGraphConfig, layoutGraph: layoutGraph, zoomAroundPoint: zoomAroundPoint,
+  shouldShowGraphNodeLabel: shouldShowGraphNodeLabel, resolveGraphNodeLabel: resolveGraphNodeLabel, resolveGraphHoverText: resolveGraphHoverText,
 })
 
 exports.apply = function apply(ctx) {

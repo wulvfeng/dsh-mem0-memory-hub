@@ -2749,6 +2749,17 @@ def _start_http_api() -> int:
                     return self._send(200, dict(ok=True, **_wiki().cache_stats()))
                 if parsed.path == "/embed/status":
                     return self._send(200, embed_status())
+                if parsed.path == "/assistant/config":
+                    import assistant_monitor as am
+                    return self._send(200, {"ok": True, "config": am.get_config(), "models": am.available_models()})
+                if parsed.path == "/assistant/reports":
+                    import assistant_monitor as am
+                    return self._send(200, am.list_reports(
+                        project=(params.get("project") or [""])[0],
+                        status=(params.get("status") or [""])[0],
+                        unread_only=(params.get("unread") or ["0"])[0] in ("1", "true"),
+                        limit=_int_param(params, "limit", 50),
+                    ))
                 if parsed.path == "/panel":
                     return self._send(200, cli.panel_payload(user))
                 if parsed.path == "/list":
@@ -3095,6 +3106,59 @@ def _start_http_api() -> int:
                     if res_doc.get("ok") and mid:
                         cli._purge_panel_cache([mid])
                     return self._send(200, res_doc)
+                if parsed.path == "/assistant/config":
+                    import assistant_monitor as am
+                    cfg = am.save_config(payload if isinstance(payload, dict) else {})
+                    return self._send(200, {"ok": True, "config": cfg, "models": am.available_models()})
+                if parsed.path == "/assistant/scan":
+                    import assistant_monitor as am
+                    res_doc = am.scan_once(
+                        force=bool(payload.get("force", True)),
+                        project=str(payload.get("project") or ""),
+                        session_id=str(payload.get("session") or payload.get("sessionId") or ""),
+                        max_reports=int(payload.get("maxReports") or 3),
+                    )
+                    return self._send(200, res_doc)
+                if parsed.path == "/assistant/reports/read":
+                    import assistant_monitor as am
+                    return self._send(200, am.mark_read(
+                        report_id=str(payload.get("id") or ""),
+                        all_read=bool(payload.get("all")),
+                    ))
+                if parsed.path == "/assistant/reports/delete":
+                    import assistant_monitor as am
+                    return self._send(200, am.delete_reports(
+                        report_id=str(payload.get("id") or ""),
+                        clear_read=bool(payload.get("clearRead")),
+                    ))
+                if parsed.path == "/assistant/reports/promote":
+                    import assistant_monitor as am
+                    rid = str(payload.get("id") or "")
+                    rep = am.get_report(rid) if rid else None
+                    if not rep:
+                        return self._send(404, {"ok": False, "error": "report not found"})
+                    target_scope = str(payload.get("scope") or "project").strip().lower()
+                    if target_scope not in ("project", "global"):
+                        target_scope = "project"
+                    proj = str(rep.get("project") or "")
+                    if target_scope == "project" and not proj:
+                        target_scope = "global"
+                    pieces = [str(rep.get("headline") or "").strip(), str(rep.get("summary") or "").strip()]
+                    hl = [str(x).strip() for x in (rep.get("highlights") or []) if str(x).strip()]
+                    if hl:
+                        pieces.append("关键要点：" + "；".join(hl))
+                    mem_text = "\n".join([p for p in pieces if p])
+                    add_res = _json.loads(add(
+                        mem_text,
+                        scope=target_scope,
+                        project=proj if target_scope == "project" else "",
+                        session=str(rep.get("sessionId") or ""),
+                        about="agent",
+                        metadata={"source": "assistant-report", "tags": ["progress", rep.get("status") or "completed"]},
+                    ))
+                    if add_res.get("ok"):
+                        am.mark_saved_to_memory(rid)
+                    return self._send(200 if add_res.get("ok") else 500, add_res)
                 if parsed.path == "/batch":
                     ids = payload.get("ids") or []
                     if isinstance(ids, str):
@@ -3179,6 +3243,11 @@ def _sweeper_loop() -> None:
                 done = mem0_autosave.sweep_once(max_turns=3)
                 mem0_autosave._log("sweep cycle done turns=" + str(done))
                 mem0_autosave.maybe_collect_garbage()
+                try:
+                    import assistant_monitor as am
+                    am.scan_once(force=False, max_reports=2)
+                except Exception as exc_am:
+                    mem0_autosave._log("assistant monitor failed: " + type(exc_am).__name__ + ": " + str(exc_am))
             except Exception as exc:
                 try:
                     import mem0_autosave

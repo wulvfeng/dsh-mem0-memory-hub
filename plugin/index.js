@@ -78,6 +78,19 @@ export function resolveDataDir(config, home, root) {
   return join(home, 'mem0', 'data')
 }
 
+export function applySessionTitlesToGraph(data, titles) {
+  if (!data || !Array.isArray(data.nodes) || !titles) return data
+  const nodes = data.nodes.map(function (node) {
+    if (!node || node.kind !== 'group' || node.scope !== 'session' || !node.session) return node
+    const rawTitle = titles[String(node.session)]
+    const title = typeof rawTitle === 'string' ? rawTitle.trim() : ''
+    if (!title) return node
+    const shortLabel = title.length > 18 ? title.slice(0, 17) + '…' : title
+    return Object.assign({}, node, { label: shortLabel, title: title })
+  })
+  return Object.assign({}, data, { nodes: nodes })
+}
+
 function canPythonWriteDir(pythonPath, dir) {
   if (/[\\/]/.test(String(pythonPath || '')) && !existsSync(pythonPath)) return true
   try {
@@ -189,8 +202,16 @@ export function writeLiveState(home, header) {
 export function personaPaths(cwd, sessionId, home) {
   return [
     { scope: 'global', path: join(home, 'mem0', 'persona.global.md') },
-    { scope: 'project', path: join(cwd, '.dsh', 'persona.md') },
+    ...(cwd ? [{ scope: 'project', path: join(cwd, '.dsh', 'persona.md') }] : []),
     { scope: 'session', path: join(home, 'mem0', 'persona', String(sessionId) + '.md') },
+  ]
+}
+
+export function instructionPaths(cwd, sessionId, home) {
+  return [
+    { scope: 'global', path: join(home, 'mem0', 'instructions.global.md') },
+    ...(cwd ? [{ scope: 'project', path: join(cwd, '.dsh', 'instructions.md') }] : []),
+    { scope: 'session', path: join(home, 'mem0', 'instructions', String(sessionId) + '.md') },
   ]
 }
 
@@ -200,6 +221,16 @@ export function composePersona(cwd, sessionId, home) {
     const text = readText(item.path)
     if (!text) continue
     parts.push('[' + item.scope + ' persona]\n' + text)
+  }
+  return parts.length === 0 ? '' : parts.join('\n\n').slice(0, MAX_PERSONA)
+}
+
+export function composeInstructions(cwd, sessionId, home) {
+  const parts = []
+  for (const item of instructionPaths(cwd, sessionId, home)) {
+    const text = readText(item.path)
+    if (!text) continue
+    parts.push('[' + item.scope + ' instructions]\n' + text)
   }
   return parts.length === 0 ? '' : parts.join('\n\n').slice(0, MAX_PERSONA)
 }
@@ -773,7 +804,7 @@ export function apply(ctx, config = {}) {
 
   function buildContext(header) {
     const layered = composePersona(header.cwd, header.id, home)
-    const local = sessionContext(header.id)
+    const local = composeInstructions(header.cwd, header.id, home)
     return [layered, MEMORY_NOTE, local].filter(Boolean).join('\n\n')
   }
 
@@ -1305,6 +1336,15 @@ export function apply(ctx, config = {}) {
         if (typeof value === 'string' && value.trim()) out[id] = value.trim()
       }
       return out
+    } catch (error) {
+      return {}
+    }
+  }
+
+  function readDiskTitles() {
+    try {
+      const doc = JSON.parse(readFileSync(join(dataDir, 'titles.json'), 'utf8'))
+      return doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : {}
     } catch (error) {
       return {}
     }
@@ -2098,8 +2138,17 @@ export function apply(ctx, config = {}) {
               const v = url.searchParams.get(key)
               if (v !== null && v !== '') qs.set(key, v)
             }
+            if (titlesCache.at === 0) await refreshProjectionTitles()
             const data = await httpJsonAll('/wiki/graph/all' + (qs.toString() ? '?' + qs.toString() : ''), 30000)
-            return send(res, data ? 200 : 502, data || { ok: false, error: 'graph unavailable' })
+            if (!data) return send(res, 502, { ok: false, error: 'graph unavailable' })
+            const mergedTitles = Object.assign(
+              {},
+              readDiskTitles(),
+              (panelCache.data && panelCache.data.titles) || {},
+              readSessionTitles(),
+              readProjectionTitles(),
+            )
+            return send(res, 200, applySessionTitlesToGraph(data, mergedTitles))
           }
           if (path === '/wiki/graph/config') {
             if (req.method === 'POST') {
@@ -2307,7 +2356,13 @@ export function apply(ctx, config = {}) {
               if (session && session !== lastActiveSession) {
                 await warmDiskKnown()
                 const info = diskKnown.sessions.get(session)
-                if (!info || (ownProject && info.project && info.project !== ownProject)) session = ''
+                if (!info) {
+                  session = ''
+                } else if (requestedSession && info.project) {
+                  passthrough.set('project', info.project)
+                } else if (ownProject && info.project && info.project !== ownProject) {
+                  session = ''
+                }
               }
               if (session) passthrough.set('session', session)
             }
@@ -2329,6 +2384,143 @@ export function apply(ctx, config = {}) {
             }
             const data = await httpJsonAll('/queries?limit=' + encodeURIComponent(url.searchParams.get('limit') || '50'), 15000)
             return send(res, data ? 200 : 502, data || { ok: false, error: 'queries unavailable' })
+          }
+          // --- three-tier assistant hub & realtime progress monitor -------
+          if (path === '/assistant/overview') {
+            await warmDiskKnown()
+            const globalPersonaText = readTextFile(personaFile('global', '', '', 'persona'))
+            const globalInstText = readTextFile(personaFile('global', '', '', 'instructions'))
+            const byProject = new Map()
+            const seenSess = new Set()
+            const addProjEntry = function (sid, projName, cwdPath) {
+              if (sid) {
+                if (seenSess.has(sid)) return
+                seenSess.add(sid)
+              }
+              const cleanCwd = String(cwdPath || '').replace(/[\\/]+$/, '')
+              const name = String(projName || (cleanCwd ? cleanCwd.split(/[\\/]/).pop() : '') || '').trim()
+              if (!name) return
+              const cur = byProject.get(name) || { project: name, cwd: cleanCwd, sessionCount: 0 }
+              if (!cur.cwd && cleanCwd) cur.cwd = cleanCwd
+              cur.sessionCount += 1
+              byProject.set(name, cur)
+            }
+            for (const [sid, info] of diskKnown.sessions.entries()) {
+              if (info) addProjEntry(sid, info.project, info.cwd)
+            }
+            try {
+              for (const agent of (ctx.agents && ctx.agents.list()) || []) {
+                const h = agent && agent.session && agent.session.header
+                if (h && h.cwd) addProjEntry(String(h.id || ''), '', h.cwd)
+              }
+            } catch (error) { void error }
+            const projectAssistants = [...byProject.values()].map(function (entry) {
+              const pText = entry.cwd ? readTextFile(personaFile('project', entry.cwd, '', 'persona')) : ''
+              const iText = entry.cwd ? readTextFile(personaFile('project', entry.cwd, '', 'instructions')) : ''
+              return {
+                project: entry.project,
+                cwd: entry.cwd,
+                sessionCount: entry.sessionCount,
+                persona: pText,
+                instructions: iText,
+                configured: Boolean(pText.trim() || iText.trim()),
+              }
+            }).sort(function (a, b) {
+              if (a.configured !== b.configured) return a.configured ? -1 : 1
+              return b.sessionCount - a.sessionCount
+            })
+            const monDoc = await httpJsonAll('/assistant/config', 8000)
+            return send(res, 200, {
+              ok: true,
+              global: {
+                persona: globalPersonaText,
+                instructions: globalInstText,
+                configured: Boolean(globalPersonaText.trim() || globalInstText.trim()),
+              },
+              projects: projectAssistants,
+              monitor: (monDoc && monDoc.ok && monDoc.config) ? monDoc.config : null,
+              models: (monDoc && monDoc.ok && monDoc.models) ? monDoc.models : null,
+            })
+          }
+          if (path === '/assistant/persona' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const scope = String(body.scope || '').trim()
+            if (!['global', 'project', 'session'].includes(scope)) {
+              return send(res, 400, { ok: false, error: 'bad scope' })
+            }
+            await warmDiskKnown()
+            if (scope === 'project' && !validCwd(body.cwd)) {
+              return send(res, 400, { ok: false, error: 'cwd is not a known workspace' })
+            }
+            if (scope === 'session' && !validSessionId(body.session)) {
+              return send(res, 400, { ok: false, error: 'unknown session' })
+            }
+            const targets = []
+            if (body.persona !== undefined) targets.push([personaFile(scope, body.cwd, body.session, 'persona'), String(body.persona || '')])
+            if (body.instructions !== undefined) targets.push([personaFile(scope, body.cwd, body.session, 'instructions'), String(body.instructions || '')])
+            if (!targets.length && !(scope === 'session' && body.autoCapture !== undefined)) {
+              return send(res, 400, { ok: false, error: 'persona or instructions required' })
+            }
+            let ok = true
+            for (const [file, value] of targets) {
+              if (!file) { ok = false; continue }
+              try {
+                mkdirSync(dirname(file), { recursive: true })
+                writeFileSync(file, value, 'utf8')
+              } catch (error) { ok = false }
+            }
+            if (scope === 'session' && body.autoCapture !== undefined) {
+              const all = readSessionSettings()
+              all[body.session] = Object.assign({}, all[body.session] || {}, { autoCapture: body.autoCapture !== false })
+              writeJson(settingsPath, all)
+            }
+            invalidatePanel()
+            return send(res, ok ? 200 : 500, { ok: ok, scope: scope })
+          }
+          if (path === '/assistant/config') {
+            if (req.method === 'POST') {
+              const body = await readBody(req)
+              if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+              const data = await httpJsonPostAll('/assistant/config', body, 15000)
+              return send(res, data ? 200 : 502, data || { ok: false, error: 'save assistant config failed' })
+            }
+            const data = await httpJsonAll('/assistant/config', 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'assistant config unavailable' })
+          }
+          if (path === '/assistant/reports') {
+            const qs = new URLSearchParams()
+            for (const key of ['project', 'status', 'unread', 'limit']) {
+              const v = url.searchParams.get(key)
+              if (v !== null && v !== '') qs.set(key, v)
+            }
+            const data = await httpJsonAll('/assistant/reports' + (qs.toString() ? '?' + qs.toString() : ''), 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'assistant reports unavailable' })
+          }
+          if (path === '/assistant/scan' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const data = await httpJsonPostAll('/assistant/scan', body, 90000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'assistant scan failed' })
+          }
+          if (path === '/assistant/reports/read' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const data = await httpJsonPostAll('/assistant/reports/read', body, 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'mark read failed' })
+          }
+          if (path === '/assistant/reports/delete' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const data = await httpJsonPostAll('/assistant/reports/delete', body, 15000)
+            return send(res, data ? 200 : 502, data || { ok: false, error: 'delete report failed' })
+          }
+          if (path === '/assistant/reports/promote' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.error) return send(res, body.status || 400, { ok: false, error: body.error })
+            const data = await httpJsonPostAll('/assistant/reports/promote', body, 30000)
+            if (data && data.ok) invalidatePanel()
+            return send(res, data ? (data.ok ? 200 : 500) : 502, data || { ok: false, error: 'promote report failed' })
           }
 
           return send(res, 404, { ok: false, error: 'unknown endpoint' })
@@ -2359,7 +2551,7 @@ export function apply(ctx, config = {}) {
         if (!header) continue
         const statSig = [
           ...personaPaths(header.cwd, header.id, home).map(function (item) { return item.path }),
-          personaFile('session', '', header.id, 'instructions'),
+          ...instructionPaths(header.cwd, header.id, home).map(function (item) { return item.path }),
         ].map(function (file) {
           try { const st = statSync(file); return st.mtimeMs + ':' + st.size } catch (e) { return '0' }
         }).join('|')

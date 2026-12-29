@@ -14,7 +14,7 @@ import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { apply, resolveDataDir, resolvePython, migrateRootDataIfNeeded } from './index.js'
+import { apply, resolveDataDir, resolvePython, applySessionTitlesToGraph, composeInstructions, migrateRootDataIfNeeded } from './index.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
@@ -388,6 +388,40 @@ try {
     // Explicit config.pythonPath always wins.
     check('resolvePython preserves explicit pythonPath over DSH runtime',
       resolvePython('/custom/python', fakeRoot, { home: fakeHome, skipProbe: true }) === '/custom/python')
+
+    // Graph session group nodes should replace raw session IDs with sidebar session titles.
+    const titledGraph = applySessionTitlesToGraph({
+      ok: true,
+      nodes: [
+        { id: 'grp:global', kind: 'group', scope: 'global', label: '全局' },
+        { id: 'grp:proj:demo', kind: 'group', scope: 'project', project: 'demo', label: 'demo' },
+        { id: 'grp:sess:demo:sess-abc12345', kind: 'group', scope: 'session', project: 'demo', session: 'sess-abc12345', label: '会话 sess-abc' },
+        { id: 'grp:sess:demo:sess-unknown', kind: 'group', scope: 'session', project: 'demo', session: 'sess-unknown', label: '会话 sess-unk' },
+      ],
+    }, { 'sess-abc12345': '适配 DeepSeek Harness 最新版本并优化图谱展示' })
+    const titledSess = titledGraph.nodes.find((n) => n.session === 'sess-abc12345')
+    const untitledSess = titledGraph.nodes.find((n) => n.session === 'sess-unknown')
+    check('applySessionTitlesToGraph replaces session group label with sidebar title',
+      titledSess && titledSess.title === '适配 DeepSeek Harness 最新版本并优化图谱展示' && titledSess.label.startsWith('适配 DeepSeek Harne'),
+      titledSess)
+    check('applySessionTitlesToGraph preserves fallback label when title is unknown',
+      untitledSess && untitledSess.label === '会话 sess-unk', untitledSess)
+
+    // Three-tier instructions layer cleanly: global -> project -> session.
+    const instHome = join(pyWork, 'inst-home')
+    const instProj = join(pyWork, 'inst-proj')
+    mkdirSync(join(instHome, 'mem0', 'instructions'), { recursive: true })
+    mkdirSync(join(instProj, '.dsh'), { recursive: true })
+    writeFileSync(join(instHome, 'mem0', 'instructions.global.md'), 'GLOBAL_RULE', 'utf8')
+    writeFileSync(join(instProj, '.dsh', 'instructions.md'), 'PROJECT_RULE', 'utf8')
+    writeFileSync(join(instHome, 'mem0', 'instructions', 'sess-1.md'), 'SESSION_RULE', 'utf8')
+    const layeredInst = composeInstructions(instProj, 'sess-1', instHome)
+    check('composeInstructions layers global, project, and session instructions in order',
+      layeredInst.indexOf('[global instructions]') >= 0
+        && layeredInst.indexOf('[project instructions]') > layeredInst.indexOf('[global instructions]')
+        && layeredInst.indexOf('[session instructions]') > layeredInst.indexOf('[project instructions]')
+        && layeredInst.includes('GLOBAL_RULE') && layeredInst.includes('PROJECT_RULE') && layeredInst.includes('SESSION_RULE'),
+      layeredInst)
   } finally {
     rmSync(pyWork, { recursive: true, force: true })
   }

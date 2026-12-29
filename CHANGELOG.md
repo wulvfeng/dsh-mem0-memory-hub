@@ -1,5 +1,21 @@
 # 更新日志
 
+## [0.6.3] - 2026-12-29
+
+### 新增与优化
+
+- **知识图谱会话标题与悬停标签优化**：
+  - 宿主 `GET /mem0/api/wiki/graph/all` 自动合并四路标题来源（含 DSH `session_projcache/sessions/*.json` 左侧会话标题），将图谱会话分组节点由编号替换为真实左侧会话标题，并在右侧详情栏展示完整标题与会话 ID。
+  - 重构 Canvas 2D 标签显示策略（`shouldShowGraphNodeLabel`）：默认与任意缩放级别下仅常驻显示「全局 / 项目 / 会话」分组名称，放大不再铺开全部记忆正文；鼠标悬停至对应节点时在最顶层弹出自适应缩放的圆角悬浮卡片展示摘要。
+- **三层统一助理中心（全局 / 项目 / 会话）**：
+  - 宿主新增 `instructionPaths()` / `composeInstructions()`，补齐全局指令（`%DSH_HOME%/mem0/instructions.global.md`）与项目指令（`<项目>/.dsh/instructions.md`），与会话指令按层级叠加并纳入 10 秒热更新轮询。
+  - 新增 `GET /mem0/api/assistant/overview` 与 `POST /mem0/api/assistant/persona` 统一配置接口（保持已知工作区/会话安全校验）；设置页新增「全局助理 / 项目助理 / 会话助理」三层平滑切换器。
+- **全局助理实时项目进展监测与完成汇报（全部可配置）**：
+  - 新增 `server/assistant_monitor.py` 并接入 `mem0_mcp_server.py` 回环服务与后台 sweeper：增量扫描近期 DSH 会话日志与 `session_projcache` 状态，在任务阶段完成或遇阻时生成结构化汇报卡片（状态、核心成果、关键要点、后续待办），支持一键沉淀为项目级记忆与按来源会话精准回看原文。
+  - 支持配置监测模式（关闭 / 仅手动 / 实时汇报）、项目白名单/黑名单、最少触发轮次、空闲判定时长、汇报粒度、面板内 Toast 提醒开关，以及从 DSH Provider 目录选择专用轻量总结模型。
+  - 首页「助理中心」集成实时进展汇报看板（项目状态胶囊、状态筛选、未读角标、面板内新进展 Toast 提醒）及三层助理卡片入口。
+- **测试**：新增 `server/selftest_assistant_monitor.py`，全量自动化测试扩展至 20 套（11 Python + 9 Node）。
+
 ## [0.6.2] - 2026-12-29
 
 ### 修复与体验优化
