@@ -169,7 +169,7 @@ def extract_turns(events, after_seq: int, include_open: bool = False):
     result = [dict(t, closed=True) for t in turns if t["end"] and t["end"] > after_seq]
     if include_open and turns:
         last = turns[-1]
-        if not last["end"] and last["user"] and last_seq > after_seq:
+        if not last["end"] and last["user"] and last["assistant"] and last_seq > after_seq:
             result.append(dict(last, end=last_seq, closed=False))
     return result
 

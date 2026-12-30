@@ -295,6 +295,12 @@ def main() -> int:
               autosave.OPEN_TURN_IDLE_SEC >= 300.0
               and autosave.extract_turns(sample_events, -1, include_open=False) == []
               and autosave.extract_turns(sample_events, -1, include_open=True)[0].get("closed") is False)
+        user_only_events = [
+            {"seq": 1, "type": "turn/start", "data": {"turn": 2}},
+            {"seq": 2, "type": "user/message", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "写一个md格式的文档吧"}]}},
+        ]
+        check("extract_turns skips open turns that have no assistant reply yet",
+              autosave.extract_turns(user_only_events, -1, include_open=True) == [])
 
         # Verify zero-dependency urllib path works for chat + embeddings when openai package is absent
         class _MockOaiHandler(BaseHTTPRequestHandler):
