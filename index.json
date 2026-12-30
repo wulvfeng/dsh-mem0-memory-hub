@@ -73,7 +73,7 @@
           "source": {
             "type": "git",
             "url": "https://github.com/wulvfeng/dsh-mem0-memory-hub.git",
-            "commit": "ef4f2ff9ac57cccad2d8a2ff274f7963bdf5d552"
+            "commit": "2c0b6201989c2f3aa1e856a4f2de01be5de6d4d9"
           },
           "engines": {
             "dsh": "^0.3.0-rc.1 || ^0.4.0-rc.1"
