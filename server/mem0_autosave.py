@@ -69,6 +69,7 @@ _FAIL_BACKOFF_SEC = 300.0
 MIN_USER_CHARS = 8
 MIN_ASSISTANT_CHARS = 100
 ASSISTANT_MAX = 3000
+MIN_ERROR_ASSISTANT_CHARS = 300
 # Only flush an unclosed (no turn/end yet) turn after genuine inactivity so long
 # multi-tool agent turns are never captured repeatedly mid-flight.
 OPEN_TURN_IDLE_SEC = max(30.0, float(os.environ.get("MEM0_OPEN_TURN_IDLE_SEC") or 300.0))
@@ -139,6 +140,16 @@ def _text_of(parts) -> str:
     return "\n".join(out).strip()
 
 
+def _end_reason_kind(data: dict) -> str:
+    reason = (data or {}).get("reason")
+    if isinstance(reason, dict):
+        kind = str(reason.get("kind") or "").strip().lower()
+        return kind or "completed"
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip().lower()
+    return "completed"
+
+
 def extract_turns(events, after_seq: int, include_open: bool = False):
     turns = []
     current = None
@@ -147,7 +158,7 @@ def extract_turns(events, after_seq: int, include_open: bool = False):
         data = event.get("data") or {}
         seq = event.get("seq", 0)
         if kind == "turn/start":
-            current = {"turn": data.get("turn"), "start": seq, "user": [], "assistant": [], "end": 0}
+            current = {"turn": data.get("turn"), "start": seq, "user": [], "assistant": [], "end": 0, "reason": "open"}
             turns.append(current)
         elif current is None:
             continue
@@ -164,13 +175,14 @@ def extract_turns(events, after_seq: int, include_open: bool = False):
                 current["assistant"].append(text)
         elif kind == "turn/end":
             current["end"] = seq
+            current["reason"] = _end_reason_kind(data)
             current = None
     last_seq = max((e.get("seq", 0) for e in events), default=0)
     result = [dict(t, closed=True) for t in turns if t["end"] and t["end"] > after_seq]
     if include_open and turns:
         last = turns[-1]
         if not last["end"] and last["user"] and last["assistant"] and last_seq > after_seq:
-            result.append(dict(last, end=last_seq, closed=False))
+            result.append(dict(last, end=last_seq, closed=False, reason="open"))
     return result
 
 
@@ -241,7 +253,7 @@ def run_worker(session: str, cwd: str, limit: int = 3) -> int:
         for turn in turns[:max(1, int(limit or 3))]:
             user = "\n".join(turn["user"])[:USER_MAX]
             assistant = "\n".join(turn["assistant"])[:ASSISTANT_MAX]
-            if not worth_remembering(user, assistant):
+            if not is_capturable_turn(turn, user, assistant):
                 state.setdefault(session, {})["last_end"] = turn["end"]
                 save_state(state)
                 continue
@@ -435,6 +447,28 @@ def worth_remembering(user: str, assistant: str) -> bool:
     return len(user.strip()) >= MIN_USER_CHARS or len(assistant.strip()) >= MIN_ASSISTANT_CHARS
 
 
+def is_capturable_turn(turn: dict, user: str | None = None, assistant: str | None = None) -> bool:
+    """Decide whether a turn should enter long-term memory / progress reports.
+
+    - ``aborted`` (user cancelled immediately or mid-flight): skip so aborted or
+      off-track work never pollutes memory.
+    - ``error`` (rate-limit / timeout / gateway error): skip when there is no
+      substantial assistant content (>= MIN_ERROR_ASSISTANT_CHARS).
+    - ``open`` (no turn/end yet): require both user & assistant text.
+    - ``completed`` (or legacy turn/end without reason): apply worth_remembering.
+    """
+    reason = str((turn or {}).get("reason") or ("completed" if (turn or {}).get("closed", True) else "open")).strip().lower()
+    u = "\n".join(turn.get("user") or [])[:USER_MAX] if user is None else str(user)
+    a = "\n".join(turn.get("assistant") or [])[:ASSISTANT_MAX] if assistant is None else str(assistant)
+    if reason in ("aborted", "cancelled", "canceled", "interrupted"):
+        return False
+    if reason == "error":
+        return len(a.strip()) >= MIN_ERROR_ASSISTANT_CHARS
+    if reason == "open":
+        return bool(u.strip()) and bool(a.strip()) and worth_remembering(u, a)
+    return worth_remembering(u, a)
+
+
 def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
     """Distill the newest finished turns of any recently active session.
 
@@ -536,7 +570,7 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                         sess_state.pop("open_turn", None)
                     save_state(state)
                     continue
-                if not worth_remembering(user, assistant):
+                if not is_capturable_turn(turn, user, assistant):
                     done += 1
                     sess_state["last_end"] = turn["end"]
                     if is_closed:

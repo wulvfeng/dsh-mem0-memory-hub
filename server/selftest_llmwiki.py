@@ -301,6 +301,31 @@ def main() -> int:
         ]
         check("extract_turns skips open turns that have no assistant reply yet",
               autosave.extract_turns(user_only_events, -1, include_open=True) == [])
+        cancel_and_error_events = [
+            {"seq": 1, "type": "turn/start", "data": {"turn": 1}},
+            {"seq": 2, "type": "user/message", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "发完立刻取消的提问"}]}},
+            {"seq": 3, "type": "turn/end", "data": {"turn": 1, "reason": {"kind": "aborted", "reason": {"kind": "user"}}}},
+            {"seq": 4, "type": "turn/start", "data": {"turn": 2}},
+            {"seq": 5, "type": "user/message", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "跑了一会儿被用户主动取消的任务"}]}},
+            {"seq": 6, "type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "我先检查一下相关代码然后开始重构整个模块…"}]}}},
+            {"seq": 7, "type": "turn/end", "data": {"turn": 2, "reason": {"kind": "aborted", "reason": {"kind": "user"}}}},
+            {"seq": 8, "type": "turn/start", "data": {"turn": 3}},
+            {"seq": 9, "type": "user/message", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "遇到429限流仅有简短开场白"}]}},
+            {"seq": 10, "type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "I will inspect the code first."}]}}},
+            {"seq": 11, "type": "turn/end", "data": {"turn": 3, "reason": {"kind": "error", "error": {"code": "RATE_LIMIT"}}}},
+            {"seq": 12, "type": "turn/start", "data": {"turn": 4}},
+            {"seq": 13, "type": "user/message", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "正常完成的对话轮次"}]}},
+            {"seq": 14, "type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "已按要求完成修改并验证通过。"}]}}},
+            {"seq": 15, "type": "turn/end", "data": {"turn": 4, "reason": {"kind": "completed"}}},
+            {"seq": 16, "type": "turn/start", "data": {"turn": 5}},
+            {"seq": 17, "type": "user/message", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "兼容旧日志无reason字段的已完成轮次"}]}},
+            {"seq": 18, "type": "turn/end", "data": {"turn": 5}},
+        ]
+        ce_turns = autosave.extract_turns(cancel_and_error_events, -1)
+        ce_capturable = [(t["turn"], t["reason"], autosave.is_capturable_turn(t)) for t in ce_turns]
+        check("aborted and brief errored turns are skipped while completed and legacy turns are captured",
+              ce_capturable == [(1, "aborted", False), (2, "aborted", False), (3, "error", False), (4, "completed", True), (5, "completed", True)],
+              ce_capturable)
 
         # Verify zero-dependency urllib path works for chat + embeddings when openai package is absent
         class _MockOaiHandler(BaseHTTPRequestHandler):

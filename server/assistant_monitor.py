@@ -609,8 +609,11 @@ def scan_once(
                 raw_turns = raw_turns[-4:]
             valid_turns = [
                 t for t in raw_turns
-                if len(" ".join(t.get("user") or "").strip()) >= 4
-                or len(" ".join(t.get("assistant") or "").strip()) >= 60
+                if mem0_autosave.is_capturable_turn(t)
+                and (
+                    len(" ".join(t.get("user") or "").strip()) >= 4
+                    or len(" ".join(t.get("assistant") or "").strip()) >= 60
+                )
             ]
             if not valid_turns:
                 continue
@@ -740,7 +743,10 @@ def _gather_dot_context(question: str, project: str = "", memories: list[dict] |
                     ev_proj = _project_from_events(events)
                     if ev_proj:
                         proj = ev_proj
-                turns = mem0_autosave.extract_turns(events, after_seq=0, include_open=True)
+                turns = [
+                    t for t in mem0_autosave.extract_turns(events, after_seq=0, include_open=True)
+                    if mem0_autosave.is_capturable_turn(t)
+                ]
                 if turns:
                     t_last = turns[-1]
                     u_txt = _clean_snippet(" ".join(t_last.get("user") or []), 120)

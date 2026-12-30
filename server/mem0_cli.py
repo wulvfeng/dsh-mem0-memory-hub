@@ -914,7 +914,7 @@ def cmd_ingest(args) -> int:
     for turn in turns[:limit]:
         user = "\n".join(turn["user"])[:auto.USER_MAX]
         assistant = "\n".join(turn["assistant"])[:auto.ASSISTANT_MAX]
-        if not auto.worth_remembering(user, assistant):
+        if not auto.is_capturable_turn(turn, user, assistant):
             # Nothing worth storing: safe to move past this turn.
             state.setdefault(session_id, {})["last_end"] = turn["end"]
             auto.save_state(state)
@@ -1065,7 +1065,7 @@ def cmd_backfill(args) -> int:
                 break
             user = "\n".join(turn["user"])[:auto.USER_MAX]
             assistant = "\n".join(turn["assistant"])[:auto.ASSISTANT_MAX]
-            if not auto.worth_remembering(user, assistant):
+            if not auto.is_capturable_turn(turn, user, assistant):
                 # Filtered out by the same threshold sweep uses: advance.
                 state.setdefault(sid, {})["last_end"] = turn["end"]
                 auto.save_state(state)

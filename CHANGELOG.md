@@ -8,6 +8,7 @@
   - 将未闭合轮次（尚无 `turn/end`）的空闲抓取门槛由 `20s` 提高至 **`300s`**（支持 `MEM0_OPEN_TURN_IDLE_SEC` 覆盖），长耗时工具调用与思考不再在中途被反复切入记忆库；正常闭合轮次依然立即捕获。
   - 在 `autosave/state.json` 记录 `open_turn: { turn, digest }` 内容指纹，同一轮次文本未变化时跳过重复写入。
   - 未闭合轮次要求同时存在助手回复（`last["assistant"]` 非空）才允许兜底入库，避免助手尚未回答时产生孤立的纯 `**用户**：` 记录。
+  - 解析 `turn/end` 的 `data.reason.kind`（`completed / aborted / error`）并新增 `is_capturable_turn()`，统一覆盖 sweeper、hook、CLI `ingest/backfill` 与 Dot 项目助理：用户发完立刻取消或运行中主动取消（`aborted`）、以及遇 429/超时报错且无实质输出的残轮（`error`）均跳过入库与汇报，仅推进游标。
 - **补齐 `_wiki_add` 自动写入去重与同轮次就地更新**（`server/mem0_mcp_server.py`、`server/mem0_wiki.py`）：
   - 移除降级路径中 `if not auto:` 的跳过逻辑，自动写入同样执行 `find_by_text()` 精确去重；同一 `(project, session, turn)` 的 `**用户**：` 原始对话快照改为通过 `find_by_turn_raw()` 就地 `update_memory()` 更新，避免叠加多份 `.md` 文件。
   - 当同轮次后续完成 LLM 结构化提炼时，自动清理此前暂存的原始对话快照。
