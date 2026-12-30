@@ -1129,25 +1129,16 @@ def _distill_turn_to_facts(messages) -> list[dict] | None:
         "5. 严格输出 JSON：{\"facts\": [{\"text\": \"...\", \"tags\": [\"...\"], \"about\": \"user\"}]}"
     )
     try:
-        _activate_pylibs()
-        from openai import OpenAI
         # Keep max_tokens >= 4096 so thinking/reasoning models do not exhaust the budget before emitting JSON.
         eff_max_tokens = max(int(cfg.get("max_tokens") or 0), 4096)
-        client = OpenAI(api_key=api_key, base_url=base_url, timeout=25.0)
         req_msgs = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": turn_text[:4500]},
         ]
-        try:
-            resp = client.chat.completions.create(
-                model=model, messages=req_msgs, temperature=0.1, max_tokens=eff_max_tokens,
-                response_format={"type": "json_object"},
-            )
-        except Exception:
-            resp = client.chat.completions.create(
-                model=model, messages=req_msgs, temperature=0.1, max_tokens=eff_max_tokens,
-            )
-        raw = resp.choices[0].message.content or ""
+        raw = _wiki().openai_chat_completion(
+            base_url, api_key, model, req_msgs,
+            temperature=0.1, max_tokens=eff_max_tokens, timeout=25.0, json_mode=True,
+        ) or ""
     except Exception:
         return None
 
@@ -1233,6 +1224,12 @@ def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
                     )
                     if rec.get("stored") is not None:
                         stored_items.append(_wiki_item(rec["stored"]))
+                # If an earlier timeout wrote a raw fallback snapshot for this same turn,
+                # remove that temporary raw snapshot now that structured facts exist.
+                if stored_items and (scope or "") == "session" and sid and meta.get("turn") not in (None, ""):
+                    old_raw = wiki.find_by_turn_raw(sid, proj, str(meta.get("turn")))
+                    if old_raw is not None:
+                        wiki.delete_memory(str(old_raw["id"]))
                 return _json({
                     "ok": True, "distilled": True,
                     "session_id": sid or None, "project": proj or None,
@@ -1265,15 +1262,27 @@ def _wiki_add(text, metadata, session, project, scope, about, auto) -> str:
             extra["turn"] = str(meta.get("turn"))
         if base_tags:
             extra["tags"] = base_tags
-        if not auto:
-            existing = wiki.find_by_text(body, sid, proj, about=about)
-            if existing is not None:
-                return _json({"ok": True, "deduplicated": True, "session_id": sid or None,
-                              "project": proj or None, "scope": existing["meta"].get("scope"),
-                              "result": {"results": [_wiki_item(existing)]}})
+        # Always deduplicate exact-body writes (both manual and auto fallback) so a
+        # retried or open turn never creates multiple identical Markdown files.
+        existing = wiki.find_by_text(body, sid, proj, about=about)
+        if existing is not None:
+            return _json({"ok": True, "deduplicated": True, "session_id": sid or None,
+                          "project": proj or None, "scope": existing["meta"].get("scope"),
+                          "result": {"results": [_wiki_item(existing)]}})
+        # For auto-captured raw turn snapshots in the same (session, turn), update
+        # the previous open-turn snapshot in place instead of creating a second file.
+        eff_scope = scope or ("project" if proj else "session")
+        if auto and eff_scope == "session" and sid and meta.get("turn") not in (None, "") and str(body).lstrip().startswith("**用户**："):
+            prev_raw = wiki.find_by_turn_raw(sid, proj, str(meta.get("turn")), about=about or "user")
+            if prev_raw is not None:
+                updated = wiki.update_memory(str(prev_raw["id"]), text=body, patch={"tags": base_tags} if base_tags else None)
+                if updated is not None:
+                    return _json({"ok": True, "updated": True, "session_id": sid or None,
+                                  "project": proj or None, "scope": updated["meta"].get("scope"),
+                                  "result": {"results": [_wiki_item(updated)]}})
         stored = wiki.write_memory(
             body,
-            scope=scope or ("project" if proj else "session"),
+            scope=eff_scope,
             project=proj,
             session=sid,
             about=about,
@@ -1330,10 +1339,10 @@ def _probe_embedding(base_url: str, api_key: str, model: str) -> dict:
     if not base_url:
         return {"ok": False, "error": "base URL is empty"}
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=api_key or "none", base_url=base_url, timeout=8)
-        res = client.embeddings.create(model=model, input=["ok"], encoding_format="float")
-        return {"ok": True, "dims": len(res.data[0].embedding)}
+        vecs = _wiki().openai_embeddings(base_url, api_key or "none", model, ["ok"], timeout=8.0)
+        if not vecs or not vecs[0]:
+            return {"ok": False, "error": "empty embedding vector"}
+        return {"ok": True, "dims": len(vecs[0])}
     except Exception as exc:
         return {"ok": False, "error": (type(exc).__name__ + ": " + str(exc))[:220]}
 

@@ -1294,11 +1294,45 @@ def cmd_dedupe(args) -> int:
 
 
 def _wiki_dedupe(args) -> int:
-    """Exact-body dedupe inside one wiki bucket (no vectors are involved)."""
+    """Dedupe exact bodies and repeated open-turn raw snapshots in wiki buckets."""
     wiki = mem._wiki()
     rows = wiki.list_everything(limit=1000000)
+    turn_groups = {}
+    for row in rows:
+        body = str(row.get("memory") or "").strip()
+        meta = row.get("metadata") or {}
+        trn = str(meta.get("turn") or "").strip()
+        src = str(meta.get("source") or "").strip()
+        if (
+            str(meta.get("scope") or "") == "session"
+            and trn
+            and src in ("sweep", "autosave")
+            and body.startswith("**用户**：")
+        ):
+            tkey = (
+                str(meta.get("project") or ""),
+                str(meta.get("session_id") or ""),
+                str(meta.get("about") or "user"),
+                trn,
+            )
+            turn_groups.setdefault(tkey, []).append(row)
+    dupes = []
+    dropped_ids = set()
+    for members in turn_groups.values():
+        if len(members) < 2:
+            continue
+        # Keep the most complete (longest, then newest) snapshot for the same turn.
+        members.sort(
+            key=lambda r: (len(str(r.get("memory") or "")), str(r.get("updated_at") or ""), str(r.get("created_at") or ""), str(r.get("id") or "")),
+            reverse=True,
+        )
+        drop_ids = [str(r["id"]) for r in members[1:]]
+        dropped_ids.update(drop_ids)
+        dupes.append((members[0], drop_ids))
     groups = {}
     for row in rows:
+        if str(row.get("id") or "") in dropped_ids:
+            continue
         body = str(row.get("memory") or "").strip()
         if not body:
             continue
@@ -1311,7 +1345,6 @@ def _wiki_dedupe(args) -> int:
             body,
         )
         groups.setdefault(key, []).append(row)
-    dupes = []
     for members in groups.values():
         if len(members) < 2:
             continue

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -68,6 +69,9 @@ _FAIL_BACKOFF_SEC = 300.0
 MIN_USER_CHARS = 8
 MIN_ASSISTANT_CHARS = 100
 ASSISTANT_MAX = 3000
+# Only flush an unclosed (no turn/end yet) turn after genuine inactivity so long
+# multi-tool agent turns are never captured repeatedly mid-flight.
+OPEN_TURN_IDLE_SEC = max(30.0, float(os.environ.get("MEM0_OPEN_TURN_IDLE_SEC") or 300.0))
 
 
 def _log(message: str) -> None:
@@ -162,11 +166,11 @@ def extract_turns(events, after_seq: int, include_open: bool = False):
             current["end"] = seq
             current = None
     last_seq = max((e.get("seq", 0) for e in events), default=0)
-    result = [t for t in turns if t["end"] and t["end"] > after_seq]
+    result = [dict(t, closed=True) for t in turns if t["end"] and t["end"] > after_seq]
     if include_open and turns:
         last = turns[-1]
         if not last["end"] and last["user"] and last_seq > after_seq:
-            result.append(dict(last, end=last_seq))
+            result.append(dict(last, end=last_seq, closed=False))
     return result
 
 
@@ -505,7 +509,7 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                 idle = time.time() - os.path.getmtime(path)
             except OSError:
                 idle = 0
-            turns = extract_turns(events, cursor, include_open=idle > 20)
+            turns = extract_turns(events, cursor, include_open=idle >= OPEN_TURN_IDLE_SEC)
             if not turns:
                 continue
             for turn in turns:
@@ -520,9 +524,23 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                     break
                 user = "\n".join(turn["user"])[:USER_MAX]
                 assistant = "\n".join(turn["assistant"])[:ASSISTANT_MAX]
+                turn_no = str(turn.get("turn") if turn.get("turn") is not None else "")
+                is_closed = bool(turn.get("closed", True))
+                turn_digest = hashlib.sha1((user + "\0" + assistant).encode("utf-8")).hexdigest()[:16]
+                sess_state = state.setdefault(session, {})
+                prev_open = sess_state.get("open_turn") if isinstance(sess_state.get("open_turn"), dict) else None
+                # Skip when this exact turn text was already captured as an open snapshot.
+                if prev_open and str(prev_open.get("turn") or "") == turn_no and str(prev_open.get("digest") or "") == turn_digest:
+                    sess_state["last_end"] = turn["end"]
+                    if is_closed:
+                        sess_state.pop("open_turn", None)
+                    save_state(state)
+                    continue
                 if not worth_remembering(user, assistant):
                     done += 1
-                    state.setdefault(session, {})["last_end"] = turn["end"]
+                    sess_state["last_end"] = turn["end"]
+                    if is_closed:
+                        sess_state.pop("open_turn", None)
                     save_state(state)
                     continue
                 messages = []
@@ -552,7 +570,11 @@ def sweep_once(max_turns: int = 2, window_hours: int = 72) -> int:
                     _record_turn_index(session, project, turn.get("turn"), user, assistant,
                                        start_seq=int(turn.get("start") or 0),
                                        end_seq=int(turn.get("end") or 0), source="sweep")
-                    state.setdefault(session, {})["last_end"] = turn["end"]
+                    sess_state["last_end"] = turn["end"]
+                    if is_closed:
+                        sess_state.pop("open_turn", None)
+                    else:
+                        sess_state["open_turn"] = {"turn": turn_no, "digest": turn_digest}
                     save_state(state)
                     if global_settings.get("autoAgentNote") and user:
                         try:

@@ -37,6 +37,8 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1197,6 +1199,234 @@ def find_by_text(text: str, session: str, project: str, about: str = "") -> dict
     return read_memory(str(rows[0]["id"]))
 
 
+def find_by_turn_raw(session: str, project: str, turn: str, about: str = "user") -> dict | None:
+    """Find an existing auto-captured raw turn snapshot for (project, session, turn)."""
+    sid = str(session or "").strip()
+    trn = str(turn or "").strip()
+    if not sid or not trn:
+        return None
+    sync_index()
+    conn = _connect()
+    try:
+        sql = (
+            "SELECT id, body FROM memories WHERE scope = 'session' AND project = ? AND session = ? "
+            "AND turn = ? AND source IN ('sweep', 'autosave', 'backfill') "
+            "AND COALESCE(status, 'active') != 'superseded' "
+        )
+        params: list = [project or "", sid, trn]
+        if about in ABOUTS:
+            sql += "AND about = ? "
+            params.append(about)
+        sql += "ORDER BY updated_at DESC, created_at DESC, mtime DESC"
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+    for row in rows:
+        if str(row["body"] or "").lstrip().startswith("**用户**："):
+            return read_memory(str(row["id"]))
+    return None
+
+
+def dedupe_session_snapshots(yes: bool = False) -> dict:
+    """Remove duplicate auto-captured session memories while keeping the newest/fullest copy.
+
+    Targets two strictly safe classes inside scope=session (source in sweep/autosave):
+      1. Multiple raw "**用户**：..." snapshots for the same (project, session, turn).
+      2. Exact-body duplicates within the same (project, session, about).
+    """
+    sync_index()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, project, session, about, turn, source, body, created_at, updated_at, mtime "
+            "FROM memories WHERE scope = 'session' AND COALESCE(status, 'active') != 'superseded' "
+            "AND source IN ('sweep', 'autosave')"
+        ).fetchall()
+    finally:
+        conn.close()
+    raw_by_turn: dict[tuple[str, str, str, str], list[dict]] = {}
+    for r in rows:
+        rec = dict(r)
+        body = str(rec.get("body") or "").strip()
+        trn = str(rec.get("turn") or "").strip()
+        if trn and body.startswith("**用户**："):
+            key = (str(rec.get("project") or ""), str(rec.get("session") or ""), str(rec.get("about") or "user"), trn)
+            raw_by_turn.setdefault(key, []).append(rec)
+    to_delete: dict[str, dict] = {}
+    kept_ids: set[str] = set()
+    for _key, group in raw_by_turn.items():
+        if len(group) <= 1:
+            continue
+        # Keep the longest (most complete) snapshot, breaking ties by newest timestamp.
+        group.sort(key=lambda x: (len(str(x.get("body") or "")), str(x.get("updated_at") or ""), str(x.get("created_at") or ""), float(x.get("mtime") or 0.0)), reverse=True)
+        kept_ids.add(str(group[0]["id"]))
+        for dup in group[1:]:
+            to_delete[str(dup["id"])] = {"id": str(dup["id"]), "session": str(dup.get("session") or ""), "turn": str(dup.get("turn") or ""), "reason": "duplicate-turn-snapshot"}
+    # Second pass: exact identical body duplicates inside the same session (catches legacy turn="" duplicates).
+    by_exact: dict[tuple[str, str, str, str], list[dict]] = {}
+    for r in rows:
+        mid = str(r["id"])
+        if mid in to_delete:
+            continue
+        body = str(r["body"] or "").strip()
+        if not body:
+            continue
+        key = (str(r["project"] or ""), str(r["session"] or ""), str(r["about"] or "user"), body)
+        by_exact.setdefault(key, []).append(dict(r))
+    for _key, group in by_exact.items():
+        if len(group) <= 1:
+            continue
+        group.sort(key=lambda x: (1 if str(x.get("id")) in kept_ids else 0, str(x.get("updated_at") or ""), str(x.get("created_at") or ""), float(x.get("mtime") or 0.0)), reverse=True)
+        for dup in group[1:]:
+            to_delete[str(dup["id"])] = {"id": str(dup["id"]), "session": str(dup.get("session") or ""), "turn": str(dup.get("turn") or ""), "reason": "exact-body-duplicate"}
+    removed = 0
+    if yes and to_delete:
+        for mid in list(to_delete.keys()):
+            if delete_memory(mid):
+                removed += 1
+    sessions_affected = sorted({d["session"] for d in to_delete.values() if d.get("session")})
+    return {
+        "ok": True,
+        "dryRun": not bool(yes),
+        "candidates": len(to_delete),
+        "removed": removed,
+        "sessions": sessions_affected,
+    }
+
+
+def _extract_chat_content(doc: dict) -> str:
+    choices = doc.get("choices") or []
+    if not choices:
+        return ""
+    msg = choices[0].get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        parts = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+        return "\n".join(parts).strip()
+    return str(content or "").strip()
+
+
+def openai_chat_completion(
+    base_url: str | None,
+    api_key: str,
+    model: str,
+    messages: list[dict],
+    *,
+    temperature: float = 0.1,
+    max_tokens: int = 4096,
+    timeout: float = 35.0,
+    json_mode: bool = False,
+) -> str | None:
+    """Zero-dependency OpenAI-compatible /chat/completions helper via urllib."""
+    key = str(api_key or "").strip()
+    if not key:
+        return None
+    # Honor in-memory test stubs injected into sys.modules["openai"] while keeping
+    # production runs completely independent of the optional openai package.
+    stub_mod = sys.modules.get("openai")
+    if stub_mod is not None and getattr(stub_mod, "__file__", None) is None and hasattr(stub_mod, "OpenAI"):
+        try:
+            client = stub_mod.OpenAI(api_key=key, base_url=base_url, timeout=float(timeout or 35.0))
+            if json_mode:
+                try:
+                    resp = client.chat.completions.create(
+                        model=model, messages=messages, temperature=temperature,
+                        max_tokens=max_tokens, response_format={"type": "json_object"},
+                    )
+                except Exception:
+                    resp = client.chat.completions.create(
+                        model=model, messages=messages, temperature=temperature, max_tokens=max_tokens,
+                    )
+            else:
+                resp = client.chat.completions.create(
+                    model=model, messages=messages, temperature=temperature, max_tokens=max_tokens,
+                )
+            return str((resp.choices[0].message.content if resp and resp.choices else "") or "").strip()
+        except Exception:
+            return None
+    root_url = (str(base_url or "").strip() or "https://api.openai.com/v1").rstrip("/")
+    endpoint = root_url if root_url.endswith("/chat/completions") else (root_url + "/chat/completions")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + key,
+    }
+    attempts = [True, False] if json_mode else [False]
+    for use_json in attempts:
+        payload: dict = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if use_json:
+            payload["response_format"] = {"type": "json_object"}
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=float(timeout or 35.0)) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            doc = json.loads(raw)
+            return _extract_chat_content(doc)
+        except Exception:
+            if use_json:
+                continue
+            return None
+    return None
+
+
+def openai_embeddings(
+    base_url: str | None,
+    api_key: str,
+    model: str,
+    inputs: list[str],
+    *,
+    timeout: float = 8.0,
+) -> list[list[float]]:
+    """Zero-dependency OpenAI-compatible /embeddings helper via urllib."""
+    stub_mod = sys.modules.get("openai")
+    if stub_mod is not None and getattr(stub_mod, "__file__", None) is None and hasattr(stub_mod, "OpenAI"):
+        client = stub_mod.OpenAI(api_key=str(api_key or "").strip() or "none", base_url=base_url, timeout=float(timeout or 8.0))
+        resp = client.embeddings.create(model=model, input=inputs, encoding_format="float")
+        data = sorted(resp.data, key=lambda x: getattr(x, "index", 0))
+        return [[float(v) for v in item.embedding] for item in data]
+    root_url = (str(base_url or "").strip() or "https://api.openai.com/v1").rstrip("/")
+    endpoint = root_url if root_url.endswith("/embeddings") else (root_url + "/embeddings")
+    payload = {
+        "model": model,
+        "input": inputs,
+        "encoding_format": "float",
+    }
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + (str(api_key or "").strip() or "none"),
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout or 8.0)) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:180]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code}: {detail or exc.reason}") from exc
+    doc = json.loads(raw)
+    data = doc.get("data") if isinstance(doc, dict) else None
+    if not isinstance(data, list) or not data:
+        raise RuntimeError("embedding response missing data")
+    data = sorted(data, key=lambda item: int(item.get("index", 0)) if isinstance(item, dict) else 0)
+    return [[float(v) for v in (item.get("embedding") or [])] for item in data if isinstance(item, dict)]
+
+
 # --------------------------------------------------------------------------
 # read path
 # --------------------------------------------------------------------------
@@ -1550,18 +1780,13 @@ def _embed_texts(texts: list[str]) -> tuple[str, list[list[float]]] | None:
         candidates = dsh_llm.embedder_candidates(model)
         if not candidates:
             return None
-        _ensure_pylibs()
-        from openai import OpenAI
     except Exception:
         return None
     for _pkey, base_url, api_key in candidates:
         if not base_url:
             continue
         try:
-            client = OpenAI(api_key=api_key or "none", base_url=base_url, timeout=6.0)
-            resp = client.embeddings.create(model=model, input=clean, encoding_format="float")
-            data = sorted(resp.data, key=lambda x: getattr(x, "index", 0))
-            vecs = [[float(v) for v in item.embedding] for item in data]
+            vecs = openai_embeddings(base_url, api_key or "none", model, clean, timeout=6.0)
             if len(vecs) == len(clean) and all(len(v) > 0 for v in vecs):
                 return model, vecs
         except Exception:
@@ -3039,23 +3264,15 @@ def _call_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 4096,
         # on internal reasoning before emitting content; a low cap causes finish_reason='length'
         # with content=None. Keep a safe floor >= 4096.
         eff_max_tokens = max(int(max_tokens or 0), int(cfg.get("max_tokens") or 0), 4096)
-        _ensure_pylibs()
-        from openai import OpenAI
-        client = OpenAI(api_key=api_key, base_url=base_url, timeout=float(timeout or 35.0))
         msgs = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        try:
-            resp = client.chat.completions.create(
-                model=model, messages=msgs, temperature=0.1, max_tokens=eff_max_tokens,
-                response_format={"type": "json_object"},
-            )
-        except Exception:
-            resp = client.chat.completions.create(
-                model=model, messages=msgs, temperature=0.1, max_tokens=eff_max_tokens,
-            )
-        content = resp.choices[0].message.content or ""
+        content = openai_chat_completion(
+            base_url, api_key, model, msgs,
+            temperature=0.1, max_tokens=eff_max_tokens,
+            timeout=float(timeout or 35.0), json_mode=True,
+        ) or ""
         return _parse_json_obj(content)
     except Exception:
         return None

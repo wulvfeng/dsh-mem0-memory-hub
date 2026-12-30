@@ -250,6 +250,82 @@ def main() -> int:
             _restore_openai(prev)
 
         # 5. Guard when backend=mem0: wiki-only endpoints degrade gracefully without 500
+        # 4b. Duplicate prevention: auto raw fallback dedup, same-turn in-place update, open-turn throttle, & zero-openai urllib
+        import mem0_autosave as autosave
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading as _th
+
+        # Verify _wiki_add(auto=True) deduplicates exact raw snapshots and updates same-turn snapshots in place
+        os.environ["MEM0_WIKI_DISTILL"] = "0"
+        try:
+            r_dup1 = json.loads(srv.add_auto([{"role": "user", "content": "请检查长轮次重复问题"}, {"role": "assistant", "content": "第一段进度"}], session="sess-dup", project="projA", scope="session", metadata={"source": "sweep", "turn": 9}))
+            r_dup2 = json.loads(srv.add_auto([{"role": "user", "content": "请检查长轮次重复问题"}, {"role": "assistant", "content": "第一段进度"}], session="sess-dup", project="projA", scope="session", metadata={"source": "sweep", "turn": 9}))
+            r_dup3 = json.loads(srv.add_auto([{"role": "user", "content": "请检查长轮次重复问题"}, {"role": "assistant", "content": "第一段进度\n第二段完整结果"}], session="sess-dup", project="projA", scope="session", metadata={"source": "sweep", "turn": 9}))
+            id1 = (r_dup1.get("result") or {}).get("results", [{}])[0].get("id")
+            id2 = (r_dup2.get("result") or {}).get("results", [{}])[0].get("id")
+            id3 = (r_dup3.get("result") or {}).get("results", [{}])[0].get("id")
+            sess_rows = [m for m in wiki.list_everything(limit=500) if (m.get("metadata") or {}).get("session_id") == "sess-dup"]
+            check("auto raw fallback deduplicates exact body and updates same-turn snapshot in place",
+                  r_dup2.get("deduplicated") is True and r_dup3.get("updated") is True
+                  and id1 == id2 == id3 and len(sess_rows) == 1 and "第二段完整结果" in (sess_rows[0].get("memory") or ""),
+                  (r_dup2.get("deduplicated"), r_dup3.get("updated"), len(sess_rows)))
+        finally:
+            os.environ["MEM0_WIKI_DISTILL"] = "1"
+
+        # Verify dedupe_session_snapshots cleans legacy duplicate same-turn raw files while keeping the fullest copy
+        wiki.write_memory("**用户**：legacy dup\n\n**助手**：short", "session", "projA", "sess-legacy", "user", source="sweep", extra={"turn": "5"})
+        wiki.write_memory("**用户**：legacy dup\n\n**助手**：short and complete final answer", "session", "projA", "sess-legacy", "user", source="sweep", extra={"turn": "5"})
+        wiki.write_memory("不同事实 A", "session", "projA", "sess-legacy", "user", source="sweep", extra={"turn": "5"})
+        wiki.write_memory("不同事实 B", "session", "projA", "sess-legacy", "user", source="sweep", extra={"turn": "5"})
+        ded_preview = wiki.dedupe_session_snapshots(yes=False)
+        ded_done = wiki.dedupe_session_snapshots(yes=True)
+        leg_rows = [m for m in wiki.list_everything(limit=500) if (m.get("metadata") or {}).get("session_id") == "sess-legacy"]
+        check("dedupe_session_snapshots removes shorter duplicate raw turn snapshot and preserves distinct facts",
+              ded_preview.get("candidates") == 1 and ded_done.get("removed") == 1 and len(leg_rows) == 3
+              and any("complete final answer" in (m.get("memory") or "") for m in leg_rows),
+              (ded_preview, ded_done, len(leg_rows)))
+
+        # Verify extract_turns marks closed vs open and OPEN_TURN_IDLE_SEC >= 300s
+        sample_events = [
+            {"seq": 1, "type": "turn/start", "data": {"turn": 1}},
+            {"seq": 2, "type": "user/message", "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "长任务测试消息"}]}},
+            {"seq": 3, "type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "执行第一步"}]}}},
+        ]
+        check("OPEN_TURN_IDLE_SEC defaults to >= 300s and extract_turns excludes open turns when include_open=False",
+              autosave.OPEN_TURN_IDLE_SEC >= 300.0
+              and autosave.extract_turns(sample_events, -1, include_open=False) == []
+              and autosave.extract_turns(sample_events, -1, include_open=True)[0].get("closed") is False)
+
+        # Verify zero-dependency urllib path works for chat + embeddings when openai package is absent
+        class _MockOaiHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+            def do_POST(self):
+                if self.path.endswith("/embeddings"):
+                    body = json.dumps({"data": [{"index": 0, "embedding": [0.1, 0.2, 0.3, 0.4]}]}).encode("utf-8")
+                else:
+                    body = json.dumps({"choices": [{"message": {"content": json.dumps({"facts": [{"text": "零依赖提取事实", "tags": ["wiki"], "about": "user"}]}, ensure_ascii=False)}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        mock_oai = ThreadingHTTPServer(("127.0.0.1", 0), _MockOaiHandler)
+        mock_oai_port = mock_oai.server_address[1]
+        _th.Thread(target=mock_oai.serve_forever, daemon=True).start()
+        prev_oai_mod = sys.modules.pop("openai", None)
+        try:
+            chat_txt = wiki.openai_chat_completion(f"http://127.0.0.1:{mock_oai_port}/v1", "test-key", "test-model", [{"role": "user", "content": "hi"}], json_mode=True)
+            emb_probe = srv._probe_embedding(f"http://127.0.0.1:{mock_oai_port}/v1", "test-key", "bge-m3")
+            check("urllib chat and embedding probe succeed without openai package installed",
+                  bool(chat_txt and "零依赖提取事实" in chat_txt) and emb_probe.get("ok") is True and emb_probe.get("dims") == 4,
+                  (chat_txt, emb_probe))
+        finally:
+            mock_oai.shutdown()
+            mock_oai.server_close()
+            if prev_oai_mod is not None:
+                sys.modules["openai"] = prev_oai_mod
+
         os.environ["MEM0_BACKEND"] = "mem0"
         try:
             mt = get("/wiki/topics")
